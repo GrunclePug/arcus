@@ -193,7 +193,9 @@ func (a *app) load(o *opts) error {
 }
 
 func (a *app) loadPaths(paths config.Paths) error {
-	cfg, err := config.Load(filepath.Join(paths.Config, "config.toml"), paths.Home)
+	packages := system.DetectPackages(a.root)
+	arch := packages.Name() == state.Pacman
+	cfg, err := config.LoadForHost(filepath.Join(paths.Config, "config.toml"), paths.Home, arch)
 	if err != nil {
 		return err
 	}
@@ -212,7 +214,7 @@ func (a *app) loadPaths(paths config.Paths) error {
 		}
 	}
 	a.paths, a.cfg, a.modules, a.profiles = paths, cfg, modules, profiles
-	a.packages = system.Pacman{}
+	a.packages = packages
 	return nil
 }
 
@@ -286,7 +288,7 @@ func (a *app) systemHalf() *half {
 		name:  "system",
 		dir:   a.paths.SystemState,
 		layer: layer.NewSystem(a.root, a.paths.SystemState, a.dirs()),
-		kinds: []string{state.Pacman, state.Local, state.SystemUnits, state.Groups},
+		kinds: []string{a.packages.Name(), state.Local, state.SystemUnits, state.Groups},
 	}
 }
 
