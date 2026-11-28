@@ -64,7 +64,7 @@ func (a *app) cmdClean(args []string) (err error) {
 	return nil
 }
 
-// clean queries pacman and plans arcus clean.
+// clean queries the package manager and plans arcus clean.
 func (a *app) clean(in plan.Input) ([]plan.Step, error) {
 	var p plan.Installed
 	var err error
@@ -77,7 +77,15 @@ func (a *app) clean(in plan.Input) ([]plan.Step, error) {
 	if p.Unrequired, err = a.packages.Unrequired(); err != nil {
 		return nil, err
 	}
-	return plan.Clean(in, p), nil
+	steps := plan.Clean(in, p)
+	for _, s := range steps {
+		if s.Op == plan.RemoveUnlisted {
+			if err := a.packages.CheckRemove(s.Names); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return steps, nil
 }
 
 // runClean carries out the steps of arcus clean, as root.
