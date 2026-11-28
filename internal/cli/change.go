@@ -313,7 +313,7 @@ func needs(in plan.Input, st *state.State, kind string) bool {
 func (a *app) present(kind string) (map[string]bool, error) {
 	switch kind {
 	case state.Pacman, state.AUR, state.Local:
-		return system.Installed()
+		return a.packages.Installed()
 	case state.SystemUnits:
 		return system.EnabledUnits(a.root, a.unitDirs(false))
 	case state.UserUnits:
@@ -549,7 +549,7 @@ func (a *app) adoptInfo(in plan.Input, s *plan.Half) error {
 		return nil
 	}
 	var err error
-	s.Explicit, err = system.Explicit()
+	s.Explicit, err = a.packages.Explicit()
 	return err
 }
 
@@ -989,7 +989,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return err
 			}
 		case plan.MarkAdopted:
-			if err := r.PacmanMark(true, s.Names); err != nil {
+			if err := a.packages.Mark(r, true, s.Names); err != nil {
 				return err
 			}
 		case plan.HandOver:
@@ -1030,7 +1030,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	switch steps[0].Op {
 	case plan.Install:
 		if kind == state.Pacman {
-			runErr = r.PacmanInstall(all)
+			runErr = a.packages.Install(r, all)
 		} else {
 			runErr = r.AURInstall(a.cfg.AURHelper, all)
 		}
@@ -1094,14 +1094,14 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		pacman := kind == state.Pacman || kind == state.Local
 		if len(kept) > 0 {
 			if pacman {
-				err = r.PacmanMark(false, kept)
+				err = a.packages.Mark(r, false, kept)
 			} else {
 				err = r.AURMarkDeps(a.cfg.AURHelper, kept)
 			}
 		}
 		if err == nil && len(remove) > 0 {
 			if pacman {
-				err = r.PacmanRemove(remove)
+				err = a.packages.Remove(r, remove)
 			} else {
 				err = r.AURRemove(a.cfg.AURHelper, remove)
 			}

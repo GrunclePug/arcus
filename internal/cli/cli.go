@@ -20,6 +20,7 @@ import (
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/arcus/internal/system"
 )
 
 const usage = `usage: arcus <command> [flags] [arguments]
@@ -74,6 +75,7 @@ type app struct {
 	cfg      *config.Config
 	modules  module.Set
 	profiles profile.Set
+	packages system.Packages
 	rebuild  []string // own builds to build again even if unchanged
 
 	subject      string      // the history entry's subject: the command line
@@ -210,6 +212,7 @@ func (a *app) loadPaths(paths config.Paths) error {
 		}
 	}
 	a.paths, a.cfg, a.modules, a.profiles = paths, cfg, modules, profiles
+	a.packages = system.Pacman{}
 	return nil
 }
 
