@@ -44,7 +44,7 @@ func (a *app) unlisted() (*unlisted, error) {
 	if err != nil {
 		return nil, err
 	}
-	explicit, err := system.Explicit()
+	explicit, err := a.packages.Explicit()
 	if err != nil {
 		return nil, fmt.Errorf("querying packages: %w", err)
 	}
