@@ -461,9 +461,6 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 // needs when a half is releasing units. It over-approximates over leavingUnits
 // rather than duplicating S so only package plan defines staying coverage.
 func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, kind string, leaving []string) error {
-	if len(dirs) > 0 {
-		s.UnitDir = dirs[0]
-	}
 	s.UnitAlso = map[string][]string{}
 	s.UnitDisable = map[string]system.DisableImpact{}
 	s.UnitInstallable = map[string]bool{}
@@ -706,10 +703,18 @@ func (a *app) printPlan(steps []plan.Step) {
 			who = "root"
 		}
 		fmt.Fprintf(a.stdout, "%s  %s\n", who, describe(s))
+		var diffHalf *half
+		if s.Op == plan.Restack {
+			if s.Stage.Root() {
+				diffHalf = a.systemHalf()
+			} else {
+				diffHalf = a.userHalf()
+			}
+		}
 		for _, c := range s.Changes {
 			fmt.Fprintf(a.stdout, "        %s\n", c)
-			if s.Stage.Root() && c[0] == '~' {
-				a.printDiff(c[2:])
+			if diffHalf != nil && strings.HasPrefix(c, "~ ") {
+				a.printDiff(diffHalf, c[2:])
 			}
 		}
 	}

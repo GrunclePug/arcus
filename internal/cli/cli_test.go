@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	iofs "io/fs"
@@ -797,22 +798,54 @@ func TestUserUnitGlobalScopeUpgradeAndHomeDeployedUnit(t *testing.T) {
 		t.Fatalf("off removed global /etc/systemd/user link: %v", err)
 	}
 
-	// A home/-deployed user unit is not counted as enabled until enabled,
-	// survives off intact until its home/ layer is removed, and round-trips cleanly.
-	e.module("custom", "[units]\nuser = [\"custom.service\"]\n", map[string]string{
-		"home/.config/systemd/user/custom.service": "[Install]\nWantedBy=default.target\n",
+	// Home/-deployed user units in .config/systemd/user and .local/share/systemd/user
+	// are copied (while drop-ins stay linked), show diffs on edit, and round-trip cleanly.
+	e.module("custom", "[units]\nuser = [\"custom.service\", \"data-custom.service\"]\n", map[string]string{
+		"home/.config/systemd/user/custom.service":                 "[Install]\nWantedBy=default.target\n",
+		"home/.config/systemd/user/custom.service.d/override.conf": "[Service]\nEnvironment=A=1\n",
+		"home/.local/share/systemd/user/data-custom.service":       "[Install]\nWantedBy=default.target\n",
 	})
 	must(t, e.run("on", "-y", "custom"))
 	contains(t, e.sys.Units(true), "custom.service")
+	contains(t, e.sys.Units(true), "data-custom.service")
+	cfgUnit := filepath.Join(e.home, ".config/systemd/user/custom.service")
+	dataUnit := filepath.Join(e.home, ".local/share/systemd/user/data-custom.service")
+	dropIn := filepath.Join(e.home, ".config/systemd/user/custom.service.d/override.conf")
+	for _, p := range []string{cfgUnit, dataUnit} {
+		fi, err := os.Lstat(p)
+		must(t, err)
+		if !fi.Mode().IsRegular() {
+			t.Errorf("%s mode = %v, want regular file copy", p, fi.Mode())
+		}
+	}
+	if fi, err := os.Lstat(dropIn); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("drop-in %s: fi=%v err=%v, want symlink", dropIn, fi, err)
+	}
 	must(t, e.run("plan"))
 	if !strings.Contains(e.out.String(), "Nothing to do.") {
 		t.Fatalf("plan after home-unit on:\n%s", e.out.String())
 	}
 	must(t, e.run("doctor"))
+
+	// Editing a copied user unit shows a line diff in plan and updates on apply.
+	modUnit := filepath.Join(e.home, ".config/arcus/modules/custom/home/.config/systemd/user/custom.service")
+	must(t, os.WriteFile(modUnit, []byte("[Unit]\nDescription=updated\n[Install]\nWantedBy=default.target\n"), 0o644))
+	must(t, e.run("plan"))
+	if out := e.out.String(); !strings.Contains(out, "~ "+cfgUnit) || !strings.Contains(out, "+ Description=updated") {
+		t.Fatalf("plan after editing user unit missing diff:\n%s", out)
+	}
+	must(t, e.run("apply", "-y"))
+	if got, err := os.ReadFile(cfgUnit); err != nil || !strings.Contains(string(got), "Description=updated") {
+		t.Fatalf("copied user unit after apply = %q, %v", got, err)
+	}
+
 	must(t, e.run("off", "-y", "custom"))
 	lacks(t, e.sys.Units(true), "custom.service")
-	if _, err := os.Lstat(filepath.Join(e.home, ".config/systemd/user/custom.service")); !os.IsNotExist(err) {
-		t.Errorf("home-unit link left after off: %v", err)
+	lacks(t, e.sys.Units(true), "data-custom.service")
+	for _, p := range []string{cfgUnit, dataUnit} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("home-unit copy left after off (%s): %v", p, err)
+		}
 	}
 }
 
@@ -2664,7 +2697,7 @@ func TestUnitAlsoTeardown(t *testing.T) {
 		}
 	})
 
-	t.Run("user home/-deployed unit reached via Also= is refused", func(t *testing.T) {
+	t.Run("user home/-deployed unit reached via Also= survives off", func(t *testing.T) {
 		e := newEnv(t)
 		writeUnit(e, true, "a.service", "[Install]\nWantedBy=default.target\nAlso=custom.service\n")
 		e.module("stay", "", map[string]string{
@@ -2674,10 +2707,128 @@ func TestUnitAlsoTeardown(t *testing.T) {
 		must(t, e.run("on", "-y", "stay"))
 		must(t, e.run("on", "-y", "leave"))
 
-		err := e.run("off", "-y", "leave")
-		if err == nil || !strings.Contains(err.Error(), "custom.service") || !strings.Contains(err.Error(), "deployed by stay") {
-			t.Fatalf("home/-deployed Also= err = %v", err)
+		must(t, e.run("off", "-y", "leave"))
+		p := filepath.Join(e.home, ".config/systemd/user/custom.service")
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("custom.service did not survive Also= disable: fi=%v err=%v", fi, err)
 		}
+		must(t, e.run("doctor"))
+	})
+}
+
+func TestHomeUserUnitCopies(t *testing.T) {
+	t.Run("dropping unit from staying module keeps copy intact", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("svc", "[units]\nuser = [\"foo.service\"]\n", map[string]string{
+			"home/.config/systemd/user/foo.service": "[Install]\nWantedBy=default.target\n",
+		})
+		must(t, e.run("on", "-y", "svc"))
+		e.module("svc", "", nil)
+		must(t, e.run("apply", "-y"))
+		lacks(t, e.sys.Units(true), "foo.service")
+		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("foo.service missing after dropping [units].user: fi=%v err=%v", fi, err)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("disabling unit listed by another module keeps deployed copy intact", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("provider", "", map[string]string{
+			"home/.config/systemd/user/foo.service": "[Install]\nWantedBy=default.target\n",
+		})
+		e.module("enabler", "[units]\nuser = [\"foo.service\"]\n", nil)
+		must(t, e.run("on", "-y", "provider"))
+		must(t, e.run("on", "-y", "enabler"))
+		must(t, e.run("off", "-y", "enabler"))
+		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("provider copy missing after off enabler: fi=%v err=%v", fi, err)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("stacked user unit copies survive lower off and restore on upper off", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("low", "[units]\nuser = [\"foo.service\"]\n", map[string]string{
+			"home/.config/systemd/user/foo.service": "[Unit]\nDescription=low\n[Install]\nWantedBy=default.target\n",
+		})
+		e.module("high", "", map[string]string{
+			"home/.config/systemd/user/foo.service": "[Unit]\nDescription=high\n[Install]\nWantedBy=default.target\n",
+		})
+		must(t, e.run("on", "-y", "low"))
+		must(t, e.run("on", "-y", "high"))
+		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
+
+		// Lower off disables the unit while high's live copy stays intact.
+		must(t, e.run("off", "-y", "low"))
+		lacks(t, e.sys.Units(true), "foo.service")
+		if got, err := os.ReadFile(p); err != nil || !strings.Contains(string(got), "Description=high") {
+			t.Fatalf("after off low: %q, %v", got, err)
+		}
+		must(t, e.run("doctor"))
+
+		// Stack again and turn upper off while lower stays on.
+		must(t, e.run("off", "-y", "high"))
+		must(t, e.run("on", "-y", "low"))
+		must(t, e.run("on", "-y", "high"))
+		must(t, e.run("off", "-y", "high"))
+		if got, err := os.ReadFile(p); err != nil || !strings.Contains(string(got), "Description=low") {
+			t.Fatalf("after off high: %q, %v", got, err)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("ErrForeign on another file leaves copied unit intact", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("svc", "[units]\nuser = [\"foo.service\"]\n", map[string]string{
+			"home/.config/systemd/user/foo.service": "[Install]\nWantedBy=default.target\n",
+			"home/.svcrc":                           "orig\n",
+		})
+		must(t, e.run("on", "-y", "svc"))
+		rc := filepath.Join(e.home, ".svcrc")
+		must(t, os.Remove(rc))
+		must(t, os.WriteFile(rc, []byte("edited\n"), 0o644))
+		if err := e.run("off", "-y", "svc"); err == nil {
+			t.Fatal("expected ErrForeign when turning off svc")
+		}
+		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("foo.service did not survive ErrForeign abort: fi=%v err=%v", fi, err)
+		}
+	})
+
+	t.Run("legacy KindLink user unit upgrades to KindCopy on apply", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("legacy", "[units]\nuser = [\"legacy.service\"]\n", map[string]string{
+			"home/.config/systemd/user/legacy.service": "[Install]\nWantedBy=default.target\n",
+		})
+		must(t, e.run("on", "-y", "legacy"))
+
+		// Rewrite the deployed file and ledger to simulate a v0.14.0 KindLink deployment.
+		p := filepath.Join(e.home, ".config/systemd/user/legacy.service")
+		src := filepath.Join(e.home, ".config/arcus/modules/legacy/home/.config/systemd/user/legacy.service")
+		must(t, os.Remove(p))
+		must(t, os.Symlink(src, p))
+		st := layer.NewHome(e.home, filepath.Join(e.home, ".local/state/arcus"), map[string]string{"legacy": filepath.Join(e.home, ".config/arcus/modules/legacy")})
+		l, err := st.LoadLedger("legacy")
+		must(t, err)
+		l.Entries[0].Kind = layer.KindLink
+		l.Entries[0].SHA256, l.Entries[0].Mode, l.Entries[0].UID, l.Entries[0].GID = "", "", 0, 0
+		data, err := json.MarshalIndent(l, "", "  ")
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(e.home, ".local/state/arcus/ledger/legacy.json"), data, 0o644))
+
+		must(t, e.run("plan"))
+		if out := e.out.String(); !strings.Contains(out, "~ "+p) {
+			t.Fatalf("plan on legacy link should restack:\n%s", out)
+		}
+		must(t, e.run("apply", "-y"))
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("legacy unit after apply = %v, %v, want regular file copy", fi, err)
+		}
+		must(t, e.run("doctor"))
 	})
 }
 

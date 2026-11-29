@@ -23,8 +23,8 @@ const (
 
 // Deployment kinds.
 const (
-	KindLink = "link" // host path is a symlink to Src (home half)
-	KindCopy = "copy" // host path is a regular file whose content hashes to SHA256 (system half)
+	KindLink = "link" // host path is a symlink to Src
+	KindCopy = "copy" // host path is a regular file whose content hashes to SHA256
 )
 
 // Entry records one host path a module deployed onto.

@@ -43,14 +43,15 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 		} else {
 			entryFindings = append(entryFindings, s.auditDeployment(l, i, above)...)
 		}
-		srcExists, serr := statExists(e.Src)
-		if serr != nil {
-			entryFindings = append(entryFindings, fmt.Sprintf("%s: cannot inspect source %s: %v", e.Host, e.Src, serr))
-		} else if !srcExists {
+		srcInfo, serr := os.Lstat(e.Src)
+		if isAbsent(serr) {
 			entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s was deleted from the module", e.Host, e.Src))
+		} else if serr != nil {
+			entryFindings = append(entryFindings, fmt.Sprintf("%s: cannot inspect source %s: %v", e.Host, e.Src, serr))
 		} else if e.Kind == KindCopy {
-			sum, herr := hashFile(e.Src)
-			if herr != nil {
+			if !srcInfo.Mode().IsRegular() {
+				entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s is no longer a regular file", e.Host, e.Src))
+			} else if sum, herr := hashFile(e.Src); herr != nil {
 				entryFindings = append(entryFindings, fmt.Sprintf("%s: cannot inspect source %s: %v", e.Host, e.Src, herr))
 			} else if sum != e.SHA256 {
 				entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s changed since deployment", e.Host, e.Src))
@@ -215,15 +216,17 @@ func escapeGlob(p string) string {
 
 // Change is one difference between a deployed layer and its module tree.
 type Change struct {
-	Op   byte   // '+' added to the module, '-' removed from it, '~' copy source changed
+	Op   byte   // '+' added to the module, '-' removed from it, '~' copy source changed or link becoming a copy
 	Host string // the deployed (or to be deployed) path
 	Src  string // the module file
 }
 
 // Stale lists how module's layer differs from its tree: files added to or
-// removed from the module since it was turned on, and copies whose source
-// content or executable bit changed. Symlinked files follow their source by
-// themselves and are never stale. An empty result means the layer is current.
+// removed from the module since it was turned on, copies whose source content
+// or executable bit changed, and recorded links whose host path now requires a
+// copy. Other symlinked files follow their source by themselves and are never
+// stale. Non-regular files in copy paths return an error so restacking refuses
+// before tearing down active layers. An empty result means the layer is current.
 func (s *Stacker) Stale(module string) ([]Change, error) {
 	l, err := s.LoadLedger(module)
 	if err != nil {
@@ -239,14 +242,19 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		recorded[e.Src] = true
 		info, err := os.Lstat(e.Src)
 		switch {
-		case err != nil, s.inCache(e):
+		case err != nil, info.IsDir(), s.inCache(e):
 			// A cache deployed before caches were skipped goes with the next redeploy.
 			changes = append(changes, Change{'-', e.Host, e.Src})
+		case s.copyHost(e.Host) && !info.Mode().IsRegular():
+			return nil, s.nonRegularError(e.Src)
 		case e.Kind == KindCopy:
-			sum, err := hashFile(e.Src)
-			if err != nil || sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
+			if !info.Mode().IsRegular() {
+				changes = append(changes, Change{'~', e.Host, e.Src})
+			} else if sum, err := hashFile(e.Src); err != nil || sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
 				changes = append(changes, Change{'~', e.Host, e.Src})
 			}
+		case e.Kind == KindLink && s.copyHost(e.Host):
+			changes = append(changes, Change{'~', e.Host, e.Src})
 		}
 	}
 
@@ -261,6 +269,9 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		host, err := s.hostPathFor(tree, src)
 		if err != nil {
 			return err
+		}
+		if s.copyHost(host) && !d.Type().IsRegular() {
+			return s.nonRegularError(src)
 		}
 		changes = append(changes, Change{'+', host, src})
 		return nil

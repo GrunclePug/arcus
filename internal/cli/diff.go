@@ -4,24 +4,34 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/grunclepug/arcus/internal/layer"
 )
 
-// printDiff shows how a deployed system file differs from its changed
-// source, when the changed entry is the one live at that path.
-func (a *app) printDiff(hostPath string) {
-	sh := a.systemHalf()
-	st, err := sh.loadState()
+// printDiff shows how a deployed copied file differs from its changed source,
+// when the changed entry is the one live at that path.
+func (a *app) printDiff(h *half, hostPath string) {
+	st, err := h.loadState()
 	if err != nil {
 		return
 	}
 	for i := len(st.Modules) - 1; i >= 0; i-- {
-		l, err := sh.layer.LoadLedger(st.Modules[i])
+		l, err := h.layer.LoadLedger(st.Modules[i])
 		if err != nil || l == nil {
 			continue
 		}
 		for _, e := range l.Entries {
 			if e.Host != hostPath {
 				continue
+			}
+			if e.Kind != layer.KindCopy {
+				return
+			}
+			if fi, err := os.Lstat(hostPath); err != nil || !fi.Mode().IsRegular() {
+				return
+			}
+			if fi, err := os.Lstat(e.Src); err != nil || !fi.Mode().IsRegular() {
+				return
 			}
 			old, err1 := os.ReadFile(hostPath)
 			cur, err2 := os.ReadFile(e.Src)

@@ -15,7 +15,9 @@ import (
 	"github.com/grunclepug/arcus/internal/module"
 )
 
-const moduleTemplate = `# Files in home/ are linked into $HOME. Files in system/etc and
+const moduleTemplate = `# Files in home/ are linked into $HOME, except direct files in user systemd
+# unit dirs (copied like system/: module edits need 'arcus apply', and editing
+# the deployed copy blocks 'off' without -f). Files in system/etc and
 # system/usr/local are copied to /etc and /usr/local, owned by root.
 # Each own build in packages.local has its PKGBUILD in pkg/<name>/.
 description = ""

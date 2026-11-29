@@ -520,8 +520,7 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 	// first-hop parent directory inside root accepts merged-/usr targets
 	// (/lib/systemd/system) and alias-only linked units
 	// (alias.service -> /etc/systemd/system/real.service -> /opt/real.service)
-	// while ignoring external linked unit fragments (/opt/ext/custom.conf or
-	// home/-deployed units).
+	// while ignoring external linked unit fragments (/opt/ext/custom.conf).
 	dirSet := unitDirSet(root, dirs)
 	dir0Rel := toRelInRoot(root, dir0)
 	for _, e := range entries {
@@ -844,7 +843,7 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 
 // IsLinkedUnit reports whether unit has a top-level external symlink in
 // dirs[0] whose first-hop parent lies outside systemd's unit search
-// directories (such as a `systemctl link` or `home/`-deployed unit).
+// directories (such as a `systemctl link` unit).
 // `systemctl disable` removes such top-level symlinks and `systemctl enable`
 // cannot recreate them.
 func IsLinkedUnit(root string, dirs []string, unit string) (bool, error) {

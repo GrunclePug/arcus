@@ -263,10 +263,15 @@ func (a *app) dirs() map[string]string {
 }
 
 func (a *app) userHalf() *half {
+	st := layer.NewHome(a.paths.Home, a.paths.UserState, a.dirs())
+	st.CopyDirs = []string{
+		filepath.Join(a.xdg("XDG_CONFIG_HOME", ".config"), "systemd/user"),
+		filepath.Join(a.xdg("XDG_DATA_HOME", ".local/share"), "systemd/user"),
+	}
 	return &half{
 		name:  "user",
 		dir:   a.paths.UserState,
-		layer: layer.NewHome(a.paths.Home, a.paths.UserState, a.dirs()),
+		layer: st,
 		// Not AppImages: one that changed isn't gone, and its record is
 		// what tells arcus it may still act on it.
 		kinds: []string{state.AUR, state.UserUnits, state.HomeDirs, state.HomeLinks},
