@@ -6,16 +6,15 @@ import (
 	"strings"
 )
 
-// printDiff shows how a deployed system file differs from its changed
-// source, when the changed entry is the one live at that path.
-func (a *app) printDiff(hostPath string) {
-	sh := a.systemHalf()
-	st, err := sh.loadState()
+// printDiff shows how a deployed copied file differs from its changed source,
+// when the changed entry is the one live at that path.
+func (a *app) printDiff(h *half, hostPath string) {
+	st, err := h.loadState()
 	if err != nil {
 		return
 	}
 	for i := len(st.Modules) - 1; i >= 0; i-- {
-		l, err := sh.layer.LoadLedger(st.Modules[i])
+		l, err := h.layer.LoadLedger(st.Modules[i])
 		if err != nil || l == nil {
 			continue
 		}

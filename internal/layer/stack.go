@@ -37,6 +37,10 @@ type Stacker struct {
 	Target string
 	// Copy deploys copies verified by SHA-256 instead of symlinks.
 	Copy bool
+	// CopyDirs lists host directories whose direct entries are copied
+	// instead of symlinked when Copy is false (such as user systemd unit
+	// directories).
+	CopyDirs []string
 	// Allowed limits deployments to these directories below Target. Empty
 	// means anywhere below Target.
 	Allowed []string
@@ -114,6 +118,11 @@ func (s *Stacker) hostPathFor(tree, src string) (string, error) {
 		return "", fmt.Errorf("relating %q to %q: %w", src, tree, err)
 	}
 	return filepath.Join(s.Target, rel), nil
+}
+
+// copyHost reports whether host is deployed as a copy rather than a symlink.
+func (s *Stacker) copyHost(host string) bool {
+	return s.Copy || slices.Contains(s.CopyDirs, filepath.Dir(host))
 }
 
 // OwnData reports whether host lies inside arcus's own data: the state
@@ -596,9 +605,9 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		}
 
 		e := Entry{Host: host, Src: src, Kind: KindLink}
-		if s.Copy {
+		if s.copyHost(host) {
 			if !d.Type().IsRegular() {
-				problems = append(problems, fmt.Sprintf("%s: not a regular file (system files are copied, never linked)", src))
+				problems = append(problems, fmt.Sprintf("%s: not a regular file (files at this path are copied, never linked)", src))
 				return nil
 			}
 			data, err := readRegular(src)

@@ -2017,3 +2017,102 @@ func TestSymlinkedParentRefusalsGroupedByDirectory(t *testing.T) {
 		}
 	})
 }
+
+func TestCopyDirs(t *testing.T) {
+	newHomeCopy := func(t *testing.T) (*sandbox, string, string) {
+		t.Helper()
+		sb := newSandbox(t, halves[0])
+		cfgDir := filepath.Join(sb.s.Target, ".config/systemd/user")
+		dataDir := filepath.Join(sb.s.Target, ".local/share/systemd/user")
+		sb.s.CopyDirs = []string{cfgDir, dataDir}
+		return sb, cfgDir, dataDir
+	}
+	writeHomeMod := func(t *testing.T, sb *sandbox, mod, rel, content string) string {
+		t.Helper()
+		dir := sb.module(mod)
+		p := filepath.Join(dir, "home", rel)
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		must(t, os.WriteFile(p, []byte(content), 0o644))
+		return p
+	}
+
+	t.Run("copies direct children and links drop-ins and other files", func(t *testing.T) {
+		sb, cfgDir, dataDir := newHomeCopy(t)
+		writeHomeMod(t, sb, "u", ".config/systemd/user/a.service", "[Unit]\n")
+		writeHomeMod(t, sb, "u", ".local/share/systemd/user/b.service", "[Unit]\n")
+		writeHomeMod(t, sb, "u", ".config/systemd/user/a.service.d/override.conf", "[Service]\n")
+		writeHomeMod(t, sb, "u", ".bashrc", "export A=1\n")
+
+		must(t, sb.activate("u"))
+		for _, p := range []string{filepath.Join(cfgDir, "a.service"), filepath.Join(dataDir, "b.service")} {
+			if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("%s: fi=%v err=%v, want regular file copy", p, fi, err)
+			}
+		}
+		for _, p := range []string{
+			filepath.Join(cfgDir, "a.service.d/override.conf"),
+			filepath.Join(sb.s.Target, ".bashrc"),
+		} {
+			if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("%s: fi=%v err=%v, want symlink", p, fi, err)
+			}
+		}
+		stale, err := sb.s.Stale("u")
+		must(t, err)
+		if len(stale) != 0 {
+			t.Errorf("Stale after clean activate = %v, want empty", stale)
+		}
+		findings, err := sb.s.Audit("u", sb.stack)
+		must(t, err)
+		if len(findings) != 0 {
+			t.Errorf("Audit after clean activate = %v, want empty", findings)
+		}
+	})
+
+	t.Run("non-regular files refused in Activate and Stale and reported in Audit", func(t *testing.T) {
+		sb, cfgDir, _ := newHomeCopy(t)
+		dir := sb.module("bad")
+		p := filepath.Join(dir, "home/.config/systemd/user/mask.service")
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		must(t, os.Symlink("/dev/null", p))
+		if err := sb.activate("bad"); err == nil || !strings.Contains(err.Error(), "not a regular file") || strings.Contains(err.Error(), "system files") {
+			t.Fatalf("Activate symlink in CopyDirs err = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(cfgDir, "mask.service")); !os.IsNotExist(err) {
+			t.Errorf("refused activation deployed file: %v", err)
+		}
+
+		// Recorded KindCopy source replaced by symlink: Stale refuses before restack, Audit reports safely.
+		src := writeHomeMod(t, sb, "ok", ".config/systemd/user/ok.service", "[Unit]\n")
+		must(t, sb.activate("ok"))
+		must(t, os.Remove(src))
+		must(t, os.Symlink("/dev/null", src))
+		if _, err := sb.s.Stale("ok"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("Stale on recorded symlink err = %v", err)
+		}
+		findings, err := sb.s.Audit("ok", sb.stack)
+		must(t, err)
+		if len(findings) != 1 || !strings.Contains(findings[0], "no longer a regular file") {
+			t.Fatalf("Audit on non-regular KindCopy source = %v", findings)
+		}
+
+		// Restore regular file, then add a new (+) symlink in CopyDirs -> Stale refuses.
+		must(t, os.Remove(src))
+		must(t, os.WriteFile(src, []byte("[Unit]\n"), 0o644))
+		added := filepath.Join(filepath.Dir(src), "added.service")
+		must(t, os.Symlink("/dev/null", added))
+		if _, err := sb.s.Stale("ok"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("Stale on newly added symlink err = %v", err)
+		}
+		must(t, os.Remove(added))
+
+		// Replacing a deployed copy source with a directory yields '-' removal, not a non-regular error.
+		must(t, os.Remove(src))
+		must(t, os.Mkdir(src, 0o755))
+		changes, err := sb.s.Stale("ok")
+		must(t, err)
+		if len(changes) != 1 || changes[0].Op != '-' {
+			t.Fatalf("Stale after replacing source with dir = %v, want single '-'", changes)
+		}
+	})
+}

@@ -176,13 +176,14 @@ cat $(find . -type f | sort) > "$PKGDEST/$pkgname-$pkgver-$pkgrel-x86_64.pkg.tar
 // systemctlScript writes and removes real enablement symlinks inside the
 // sandboxed root/config directories read from $dir/unit-root and
 // $dir/unit-config. On disable it follows plain [Install] Also= lines
-// iteratively and removes matching instances for bare templates in Also=;
-// specifiers (%i), DefaultInstance= and top-level link removal (real
-// systemctl disable also removes external linked unit symlinks) are left to
-// the real systemctl --root tests in internal/system. Unlike real systemctl,
-// enable does not follow Also=, does not require a WantedBy= line, and
-// creates a stub [Unit] file under <root>/usr/lib/systemd/{system,user} when
-// neither the unit nor its template exists yet.
+// iteratively, removes matching instances for bare templates in Also=, and
+// removes non-mask top-level symlinks in the unit config dir (matching real
+// systemctl disable on linked units while leaving regular files intact);
+// specifiers (%i) and DefaultInstance= are left to the real systemctl tests
+// in internal/system. Unlike real systemctl, enable does not follow Also=,
+// does not require a WantedBy= line, and creates a stub [Unit] file under
+// <root>/usr/lib/systemd/{system,user} when neither the unit nor its template
+// exists yet.
 const systemctlScript = `#!/bin/sh
 dir=%DIR%
 printf 'systemctl %s\n' "$*" >> "$dir/log"
@@ -327,6 +328,9 @@ for u in "$@"; do
               queue="$nxt"
             fi
           done
+        fi
+        if [ -L "$scope/$cur" ] && [ "$(readlink "$scope/$cur")" != "/dev/null" ]; then
+          rm -f "$scope/$cur"
         fi
       done
       ;;

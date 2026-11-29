@@ -951,3 +951,67 @@ func TestDisableClosureWithSystemctl(t *testing.T) {
 		t.Errorf("expected real systemctl disable to delete external link ext.service, lstat err = %v", err)
 	}
 }
+
+func TestUserUnitCopiesWithSystemctl(t *testing.T) {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		t.Skip("systemctl is not installed")
+	}
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".config")
+	data := filepath.Join(home, ".local/share")
+	cfgUser := filepath.Join(cfg, "systemd/user")
+	dataUser := filepath.Join(data, "systemd/user")
+	writeTestFile(t, filepath.Join(cfgUser, "arcus-test-a.service"), "[Install]\nWantedBy=default.target\nAlso=arcus-test-b.service\n", 0o644)
+	writeTestFile(t, filepath.Join(cfgUser, "arcus-test-b.service"), "[Install]\nWantedBy=default.target\n", 0o644)
+	writeTestFile(t, filepath.Join(dataUser, "arcus-test-c.service"), "[Install]\nWantedBy=default.target\n", 0o644)
+
+	dirs := UnitDirs("/", cfg, data, true)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("systemctl", append([]string{"--user", "--root=/"}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + home,
+			"XDG_CONFIG_HOME=" + cfg,
+			"XDG_DATA_HOME=" + data,
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("systemctl --user %v: %v\n%s", args, err, out)
+		}
+	}
+
+	run("enable", "arcus-test-a.service", "arcus-test-c.service")
+	enabled, err := EnabledUnits("/", dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"arcus-test-a.service", "arcus-test-b.service", "arcus-test-c.service"} {
+		if !enabled[u] {
+			t.Errorf("after enable: %s not enabled (got %v)", u, enabled)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(cfgUser, "arcus-test-c.service")); !errors.Is(err, iofs.ErrNotExist) {
+		t.Errorf("enabling regular data-dir unit created unexpected config-dir pin: err = %v", err)
+	}
+
+	run("disable", "arcus-test-a.service", "arcus-test-c.service")
+	enabled, err = EnabledUnits("/", dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"arcus-test-a.service", "arcus-test-b.service", "arcus-test-c.service"} {
+		if enabled[u] {
+			t.Errorf("after disable: %s still enabled", u)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(cfgUser, "arcus-test-a.service"),
+		filepath.Join(cfgUser, "arcus-test-b.service"),
+		filepath.Join(dataUser, "arcus-test-c.service"),
+	} {
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("copied unit %s did not survive disable: fi=%v err=%v", p, fi, err)
+		}
+	}
+}

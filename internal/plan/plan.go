@@ -258,12 +258,9 @@ type Half struct {
 	// UnitLinked reports whether a unit has a top-level external symlink in
 	// dirs[0] that systemctl disable would remove.
 	UnitLinked map[string]bool
-	// UnitDir is dirs[0] for this half, used in user teardown to detect
-	// staying modules' home/-deployed unit files reached through Also=.
-	UnitDir string
-	Groups  map[string]bool // system half: the main user's groups
-	Dirs    map[string]bool // user half: home directories that exist
-	Links   map[string]bool // user half: home links that point at their target
+	Groups     map[string]bool // system half: the main user's groups
+	Dirs       map[string]bool // user half: home directories that exist
+	Links      map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
 	// want to know about: an AppImage that changed since arcus installed it.
 	Note func(string)
@@ -735,46 +732,6 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 				slices.Sort(unmanaged)
 				return nil, fmt.Errorf("disabling %s (from %s) follows Also=%s and would also disable unmanaged %s; list them in a module that stays on, or run '%s' first",
 					a, ownerOf[a], tpl, strings.Join(unmanaged, ", "), systemctlCmd(kind, "disable", unmanaged))
-			}
-		}
-	}
-
-	// In user teardown, check whether disabling any unit would remove a
-	// staying module's home/-deployed unit file through Also= (even if that
-	// module does not list the unit in [units].user, or if a bare template has
-	// no enabled instances).
-	if kind == state.UserUnits && h.Layer != nil && h.UnitDir != "" {
-		off := map[string]bool{}
-		for _, name := range h.State.Modules {
-			if !slices.Contains(in.Desired, name) {
-				off[name] = true
-			}
-		}
-		for _, a := range disabledSorted {
-			imp := h.UnitDisable[a]
-			checkPath := func(c string) error {
-				mods, err := h.Layer.LedgerCollisions(filepath.Join(h.UnitDir, c), off)
-				if err != nil {
-					return err
-				}
-				if len(mods) > 0 {
-					return fmt.Errorf("disabling %s (from %s) would remove %s deployed by %s, which systemctl --user enable cannot restore",
-						a, ownerOf[a], c, strings.Join(mods, ", "))
-				}
-				return nil
-			}
-			for _, tpl := range slices.Sorted(maps.Keys(imp.Templates)) {
-				if err := checkPath(tpl); err != nil {
-					return nil, err
-				}
-			}
-			for _, u := range imp.Units {
-				if disabled[u] {
-					continue
-				}
-				if err := checkPath(u); err != nil {
-					return nil, err
-				}
 			}
 		}
 	}
