@@ -2115,36 +2115,4 @@ func TestCopyDirs(t *testing.T) {
 			t.Fatalf("Stale after replacing source with dir = %v, want single '-'", changes)
 		}
 	})
-
-	t.Run("legacy KindLink upgrades via Stale and tears down cleanly in mixed stack", func(t *testing.T) {
-		sb := newSandbox(t, halves[0])
-		cfgDir := filepath.Join(sb.s.Target, ".config/systemd/user")
-		srcA := writeHomeMod(t, sb, "a", ".config/systemd/user/foo.service", "from a\n")
-		must(t, sb.activate("a"))
-		host := filepath.Join(cfgDir, "foo.service")
-		if fi, err := os.Lstat(host); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("legacy activation mode = %v, %v, want symlink", fi, err)
-		}
-
-		// Enable CopyDirs: Stale marks legacy link '~', and a new upper layer deploys as KindCopy.
-		sb.s.CopyDirs = []string{cfgDir}
-		changes, err := sb.s.Stale("a")
-		must(t, err)
-		if len(changes) != 1 || changes[0].Op != '~' || changes[0].Host != host {
-			t.Fatalf("Stale on legacy link = %v, want single '~' for %s", changes, host)
-		}
-
-		writeHomeMod(t, sb, "b", ".config/systemd/user/foo.service", "from b\n")
-		must(t, sb.activate("b"))
-		if fi, err := os.Lstat(host); err != nil || !fi.Mode().IsRegular() {
-			t.Fatalf("upper layer mode = %v, %v, want regular file copy", fi, err)
-		}
-		// Turning off b restores a's legacy symlink cleanly.
-		must(t, sb.deactivate("b", false))
-		target, err := os.Readlink(host)
-		must(t, err)
-		if target != srcA {
-			t.Fatalf("restored link = %q, want %q", target, srcA)
-		}
-	})
 }

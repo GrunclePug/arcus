@@ -122,20 +122,7 @@ func (s *Stacker) hostPathFor(tree, src string) (string, error) {
 
 // copyHost reports whether host is deployed as a copy rather than a symlink.
 func (s *Stacker) copyHost(host string) bool {
-	if s.Copy {
-		return true
-	}
-	dir := filepath.Dir(host)
-	return slices.ContainsFunc(s.CopyDirs, func(d string) bool {
-		return d != "" && filepath.Clean(d) == dir
-	})
-}
-
-func (s *Stacker) nonRegularError(src string) error {
-	if s.Copy {
-		return fmt.Errorf("%s: not a regular file (system files are copied, never linked)", src)
-	}
-	return fmt.Errorf("%s: not a regular file (entries directly in user unit directories are copied, never linked)", src)
+	return s.Copy || slices.Contains(s.CopyDirs, filepath.Dir(host))
 }
 
 // OwnData reports whether host lies inside arcus's own data: the state
@@ -620,7 +607,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		e := Entry{Host: host, Src: src, Kind: KindLink}
 		if s.copyHost(host) {
 			if !d.Type().IsRegular() {
-				problems = append(problems, s.nonRegularError(src).Error())
+				problems = append(problems, fmt.Sprintf("%s: not a regular file (files at this path are copied, never linked)", src))
 				return nil
 			}
 			data, err := readRegular(src)

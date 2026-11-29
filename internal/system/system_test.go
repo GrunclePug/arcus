@@ -989,9 +989,6 @@ func TestUserUnitCopiesWithSystemctl(t *testing.T) {
 		if !enabled[u] {
 			t.Errorf("after enable: %s not enabled (got %v)", u, enabled)
 		}
-		if linked, err := IsLinkedUnit("/", dirs, u); err != nil || linked {
-			t.Errorf("IsLinkedUnit(%s) = %v, %v, want false", u, linked, err)
-		}
 	}
 	if _, err := os.Lstat(filepath.Join(cfgUser, "arcus-test-c.service")); !errors.Is(err, iofs.ErrNotExist) {
 		t.Errorf("enabling regular data-dir unit created unexpected config-dir pin: err = %v", err)

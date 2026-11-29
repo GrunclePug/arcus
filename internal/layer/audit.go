@@ -246,11 +246,10 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			// A cache deployed before caches were skipped goes with the next redeploy.
 			changes = append(changes, Change{'-', e.Host, e.Src})
 		case s.copyHost(e.Host) && !info.Mode().IsRegular():
-			return nil, s.nonRegularError(e.Src)
+			return nil, fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", e.Src)
 		case e.Kind == KindCopy:
-			if !info.Mode().IsRegular() {
-				changes = append(changes, Change{'~', e.Host, e.Src})
-			} else if sum, err := hashFile(e.Src); err != nil || sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
+			sum, err := hashFile(e.Src)
+			if err != nil || sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
 				changes = append(changes, Change{'~', e.Host, e.Src})
 			}
 		case e.Kind == KindLink && s.copyHost(e.Host):
@@ -271,7 +270,7 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			return err
 		}
 		if s.copyHost(host) && !d.Type().IsRegular() {
-			return s.nonRegularError(src)
+			return fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", src)
 		}
 		changes = append(changes, Change{'+', host, src})
 		return nil

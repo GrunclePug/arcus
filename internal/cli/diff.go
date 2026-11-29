@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-
-	"github.com/grunclepug/arcus/internal/layer"
 )
 
 // printDiff shows how a deployed copied file differs from its changed source,
@@ -23,15 +21,6 @@ func (a *app) printDiff(h *half, hostPath string) {
 		for _, e := range l.Entries {
 			if e.Host != hostPath {
 				continue
-			}
-			if e.Kind != layer.KindCopy {
-				return
-			}
-			if fi, err := os.Lstat(hostPath); err != nil || !fi.Mode().IsRegular() {
-				return
-			}
-			if fi, err := os.Lstat(e.Src); err != nil || !fi.Mode().IsRegular() {
-				return
 			}
 			old, err1 := os.ReadFile(hostPath)
 			cur, err2 := os.ReadFile(e.Src)

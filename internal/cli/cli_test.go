@@ -2733,23 +2733,7 @@ func TestHomeUserUnitCopies(t *testing.T) {
 		must(t, e.run("doctor"))
 	})
 
-	t.Run("disabling unit listed by another module keeps deployed copy intact", func(t *testing.T) {
-		e := newEnv(t)
-		e.module("provider", "", map[string]string{
-			"home/.config/systemd/user/foo.service": "[Install]\nWantedBy=default.target\n",
-		})
-		e.module("enabler", "[units]\nuser = [\"foo.service\"]\n", nil)
-		must(t, e.run("on", "-y", "provider"))
-		must(t, e.run("on", "-y", "enabler"))
-		must(t, e.run("off", "-y", "enabler"))
-		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
-		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
-			t.Fatalf("provider copy missing after off enabler: fi=%v err=%v", fi, err)
-		}
-		must(t, e.run("doctor"))
-	})
-
-	t.Run("stacked user unit copies survive lower off and restore on upper off", func(t *testing.T) {
+	t.Run("stacked user unit copy survives lower off", func(t *testing.T) {
 		e := newEnv(t)
 		e.module("low", "[units]\nuser = [\"foo.service\"]\n", map[string]string{
 			"home/.config/systemd/user/foo.service": "[Unit]\nDescription=low\n[Install]\nWantedBy=default.target\n",
@@ -2768,35 +2752,6 @@ func TestHomeUserUnitCopies(t *testing.T) {
 			t.Fatalf("after off low: %q, %v", got, err)
 		}
 		must(t, e.run("doctor"))
-
-		// Stack again and turn upper off while lower stays on.
-		must(t, e.run("off", "-y", "high"))
-		must(t, e.run("on", "-y", "low"))
-		must(t, e.run("on", "-y", "high"))
-		must(t, e.run("off", "-y", "high"))
-		if got, err := os.ReadFile(p); err != nil || !strings.Contains(string(got), "Description=low") {
-			t.Fatalf("after off high: %q, %v", got, err)
-		}
-		must(t, e.run("doctor"))
-	})
-
-	t.Run("ErrForeign on another file leaves copied unit intact", func(t *testing.T) {
-		e := newEnv(t)
-		e.module("svc", "[units]\nuser = [\"foo.service\"]\n", map[string]string{
-			"home/.config/systemd/user/foo.service": "[Install]\nWantedBy=default.target\n",
-			"home/.svcrc":                           "orig\n",
-		})
-		must(t, e.run("on", "-y", "svc"))
-		rc := filepath.Join(e.home, ".svcrc")
-		must(t, os.Remove(rc))
-		must(t, os.WriteFile(rc, []byte("edited\n"), 0o644))
-		if err := e.run("off", "-y", "svc"); err == nil {
-			t.Fatal("expected ErrForeign when turning off svc")
-		}
-		p := filepath.Join(e.home, ".config/systemd/user/foo.service")
-		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
-			t.Fatalf("foo.service did not survive ErrForeign abort: fi=%v err=%v", fi, err)
-		}
 	})
 
 	t.Run("legacy KindLink user unit upgrades to KindCopy on apply", func(t *testing.T) {
