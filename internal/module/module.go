@@ -74,8 +74,16 @@ func ValidNames(field string, names []string) (ok, bad []string) {
 }
 
 // reservedNames cannot be module names: "orig" is the backup tag for host
-// originals, and the others are suffixes arcus itself puts next to host files.
-var reservedNames = map[string]bool{"orig": true, "arcus-foreign": true, "arcus-tmp": true}
+// originals, "foreign" is the aside tag for files modified after activation,
+// and the others are legacy/transient suffixes arcus puts next to host files.
+var reservedNames = map[string]bool{"orig": true, "foreign": true, "arcus-foreign": true, "arcus-tmp": true}
+
+// backupDir is the hidden directory arcus uses beside managed files for backups.
+const backupDir = ".arcus"
+
+func hasBackupDir(p string) bool {
+	return slices.Contains(strings.Split(p, "/"), backupDir)
+}
 
 // ValidateName rejects names that are unsafe as a directory name or
 // ambiguous as a backup suffix.
@@ -142,6 +150,9 @@ type Module struct {
 func Load(dir string) (*Module, error) {
 	name := filepath.Base(dir)
 	if err := ValidateName(name); err != nil {
+		if name == "foreign" {
+			return nil, fmt.Errorf("%s: %w (rename the module directory, update host.toml and profiles, then run 'arcus apply')", dir, err)
+		}
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 
@@ -201,6 +212,9 @@ func (m *Module) validate() error {
 		if !homeRelative(d) {
 			return fmt.Errorf("dirs: %q must be a relative path inside $HOME", d)
 		}
+		if hasBackupDir(d) {
+			return fmt.Errorf("dirs: %q uses reserved path component %q; rename it", d, backupDir)
+		}
 		if slices.Contains(m.Dirs[:i], d) {
 			return fmt.Errorf("dirs: %q is listed twice", d)
 		}
@@ -209,6 +223,9 @@ func (m *Module) validate() error {
 		for _, s := range []string{p, target} {
 			if !homeRelative(s) {
 				return fmt.Errorf("links: %q must be a relative path inside $HOME", s)
+			}
+			if hasBackupDir(s) {
+				return fmt.Errorf("links: %q uses reserved path component %q; rename it", s, backupDir)
 			}
 		}
 		if p == target {
@@ -278,6 +295,9 @@ func (m *Module) validateAppImages() error {
 		}
 		if !homeRelative(ai.Path) {
 			return fmt.Errorf("appimages.%s: path %q must be a relative path inside $HOME", name, ai.Path)
+		}
+		if hasBackupDir(ai.Path) {
+			return fmt.Errorf("appimages.%s: path %q uses reserved path component %q; rename it", name, ai.Path, backupDir)
 		}
 		// Not even as a directory: A.arcus-tmp/x would take the place of A's
 		// temp file.
