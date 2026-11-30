@@ -13,6 +13,7 @@ import (
 	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 const moduleTemplate = `# Files in home/ are linked into $HOME, except direct files in user systemd
@@ -31,6 +32,7 @@ dirs      = []
 pacman = []
 aur    = []
 local  = []
+apt    = []
 
 [units]
 system = []
@@ -76,6 +78,9 @@ func (a *app) cmdNew(args []string) error {
 	content := moduleTemplate
 	var u *unlisted
 	if *capture {
+		if a.packages.Name() != state.Pacman {
+			return errors.New("'arcus new -unlisted' is only available on Arch; Debian and Ubuntu mark base system packages manual, so create a module with 'arcus new <name>'")
+		}
 		var err error
 		if u, err = a.unlisted(); err != nil {
 			return err
@@ -121,14 +126,10 @@ func (a *app) cmdNew(args []string) error {
 		fmt.Fprintf(a.stdout, "Created %s.\n", dir)
 		return nil
 	}
-	pkgs := fmt.Sprintf("%d pacman, %d aur", len(u.pacman), len(u.aur))
-	if u.aptHost {
-		pkgs = fmt.Sprintf("%d apt", len(u.apt))
-	}
-	fmt.Fprintf(a.stdout, "Created %s: %s, %d units, %d groups.\n", dir, pkgs, len(u.system)+len(u.user), len(u.groups))
+	fmt.Fprintf(a.stdout, "Created %s: %d pacman, %d aur, %d units, %d groups.\n", dir, len(u.pacman), len(u.aur), len(u.system)+len(u.user), len(u.groups))
 	u.printLeftOut(a.stdout)
 	fmt.Fprintf(a.stdout, "Review it, then 'arcus on %s'.\n", name)
-	if !u.aptHost && !u.machineOn {
+	if !u.machineOn {
 		fmt.Fprintf(a.stdout, "The machine module isn't on, so the kernel, bootloader and drivers ended up in this module. "+
 			"To keep them apart, remove it with 'arcus rm %s', run 'arcus machine' and 'arcus on machine', then run this again.\n", name)
 	}

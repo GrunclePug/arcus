@@ -18,7 +18,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-for image in ubuntu:24.04 debian:13; do
+for image in ${IMAGES:-ubuntu:24.04 ubuntu:26.04 debian:13}; do
 	echo "== $image =="
 	if ! docker image inspect "$image" >/dev/null 2>&1; then
 		docker pull "$image"
@@ -44,7 +44,7 @@ printf 'original settings\n' > "$test_home/.nanorc"
 chown -R "$test_user" "$test_home"
 
 arcus() {
-	runuser -u "$test_user" -- env HOME="$test_home" /usr/local/bin/arcus "$@"
+	runuser -u "$test_user" -- env HOME="$test_home" /usr/local/bin/arcus "$@" </dev/null
 }
 status() {
 	dpkg-query -W -f '${db:Status-Abbrev}' "${1:-nano}"
@@ -167,6 +167,69 @@ test "$(dpkg-query -W -f '${db:Status-Abbrev}' coreutils)" = "ii "
 test "$(cat "$test_home/.essential")" = 'module settings'
 cmp "$test_home/before-essential.toml" "$test_home/.local/state/arcus/host.toml"
 echo "PASS: Essential coreutils refused at plan time before home teardown"
+
+module=$modules/archall
+mkdir -p "$module"
+printf '[packages]\napt = ["bash-doc"]\n' > "$module/module.toml"
+chown -R "$test_user" "$module"
+arcus on -y archall
+test "$(status bash-doc)" = "ii "
+test "$(dpkg-query -W -f '${Architecture}' bash-doc)" = "all"
+apt-mark showmanual | grep -Fx bash-doc
+arcus plan | grep -Fx 'Nothing to do.'
+arcus off -y archall
+test "$(status bash-doc 2>/dev/null || :)" != "ii "
+echo "PASS: Architecture: all package installed, marked manual, converged and removed"
+
+module=$modules/virtual
+mkdir -p "$module/home"
+printf 'module settings\n' > "$module/home/.virtual"
+chown -R "$test_user" "$module"
+for bad_pkg in awk arcus-no-such-package; do
+	printf '[packages]\napt = ["%s"]\n' "$bad_pkg" > "$module/module.toml"
+	cp "$host_file" "$test_home/before-virtual.toml"
+	if arcus on -y virtual > "$test_home/virtual.log" 2>&1; then
+		echo "expected $bad_pkg to be refused" >&2
+		exit 1
+	fi
+	grep -F "no APT candidate for $bad_pkg; list concrete packages" "$test_home/virtual.log"
+	cmp "$test_home/before-virtual.toml" "$host_file"
+	test ! -e "$test_home/.virtual"
+	test ! -L "$test_home/.virtual"
+done
+echo "PASS: virtual and unknown packages refused at plan time before teardown"
+
+apt-get -qy install --no-install-recommends busybox-static
+apt-mark auto jq busybox-static
+arcus doctor > "$test_home/doctor-before.log" 2>&1 || :
+grep -F 'Machine:' "$test_home/doctor-before.log"
+if grep -F '  ✗ ' "$test_home/doctor-before.log" | grep -Fv 'system units enabled that no module lists:'; then
+	cat "$test_home/doctor-before.log" >&2
+	exit 1
+fi
+grep -F 'no module lists these and nothing needs them: busybox-static' "$test_home/doctor-before.log"
+if grep -E 'no module lists these.*(jq|libjq1|libonig5)' "$test_home/doctor-before.log"; then
+	cat "$test_home/doctor-before.log" >&2
+	exit 1
+fi
+arcus clean -y
+apt-mark showmanual | grep -Fx jq
+test "$(status libjq1)" = "ii "
+test "$(status libonig5)" = "ii "
+test "$(status busybox-static 2>/dev/null || :)" != "ii "
+test "$(status gawk)" = "ii "
+arcus clean -n | grep -Fx 'Nothing to do.'
+arcus doctor > "$test_home/doctor-after.log" 2>&1 || :
+grep -F 'Machine:' "$test_home/doctor-after.log"
+if grep -F '  ✗ ' "$test_home/doctor-after.log" | grep -Fv 'system units enabled that no module lists:'; then
+	cat "$test_home/doctor-after.log" >&2
+	exit 1
+fi
+if grep -F 'no module lists these' "$test_home/doctor-after.log"; then
+	cat "$test_home/doctor-after.log" >&2
+	exit 1
+fi
+echo "PASS: one-pass clean promoted jq, kept libjq1/libonig5, removed busybox-static, and doctor passed"
 GUEST
 	rm -f "$work/cid"
 done

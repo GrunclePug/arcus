@@ -2,10 +2,12 @@ package system
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -47,13 +49,46 @@ func parseAptInstalled(out, native string) map[string]bool {
 	packages := map[string]bool{}
 	for line := range strings.Lines(out) {
 		fields := strings.Split(line, "\t")
-		// The second status letter is the package's installed state. The
-		// first is the desired action, which can also be 'h' for held.
-		if len(fields) == 3 && len(fields[2]) >= 2 && fields[2][1] == 'i' {
+		if len(fields) != 3 {
+			continue
+		}
+		// The second status letter is the package's installed state. Count
+		// everything except not-installed ('n') and config-files ('c') so
+		// trigger-pending and unfinished states keep ownership intact.
+		st := strings.TrimRight(fields[2], "\r\n")
+		if len(st) >= 2 && st[1] != 'n' && st[1] != 'c' {
 			packages[aptName(fields[0], fields[1], native)] = true
 		}
 	}
 	return packages
+}
+
+// parseAptUnfinished returns packages in an unfinished (unpacked,
+// half-configured, half-installed) or reinst-required dpkg state, skipping
+// harmless trigger states (W, t).
+func parseAptUnfinished(out, native string) []string {
+	var bad []string
+	for line := range strings.Lines(out) {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			continue
+		}
+		st := strings.TrimRight(fields[2], "\r\n")
+		if len(st) < 2 {
+			continue
+		}
+		reinst := len(st) >= 3 && st[2] == 'R'
+		switch st[1] {
+		case 'U', 'F', 'H':
+		default:
+			if !reinst {
+				continue
+			}
+		}
+		bad = append(bad, fmt.Sprintf("%s (%s)", aptName(fields[0], fields[1], native), strings.TrimSpace(st)))
+	}
+	slices.Sort(bad)
+	return bad
 }
 
 func aptQueryName(name, native string) string {
@@ -81,6 +116,19 @@ func (Apt) Installed() (map[string]bool, error) {
 	return parseAptInstalled(out, native), nil
 }
 
+// Unfinished returns packages left in an unfinished or reinst-required dpkg state.
+func (Apt) Unfinished() ([]string, error) {
+	native, err := aptArchitecture()
+	if err != nil {
+		return nil, err
+	}
+	out, err := aptOutput("dpkg-query", "-W", "-f", `${Package}\t${Architecture}\t${db:Status-Abbrev}\n`)
+	if err != nil {
+		return nil, err
+	}
+	return parseAptUnfinished(out, native), nil
+}
+
 func (Apt) Explicit() (map[string]bool, error) {
 	native, err := aptArchitecture()
 	if err != nil {
@@ -93,8 +141,88 @@ func (Apt) Explicit() (map[string]bool, error) {
 	return parseAptManual(out, native), nil
 }
 
-func (Apt) Unrequired() (map[string]bool, error) {
-	return aptAutoremovable()
+func (Apt) Unrequired(promote []string) (map[string]bool, error) {
+	if len(promote) == 0 {
+		return aptAutoremovable()
+	}
+	path, err := aptExtendedStatesPath()
+	if err != nil {
+		return nil, err
+	}
+	dir, file, err := copyExtendedStates(path)
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	args := append([]string{"-f", file, "-o", aptExact, "manual", "--"}, aptNames(promote)...)
+	if _, err := aptOutput("apt-mark", args...); err != nil {
+		return nil, err
+	}
+	return aptAutoremovable("-o", "Dir::State::extended_states="+file)
+}
+
+func aptExtendedStatesPath() (string, error) {
+	out, err := aptOutput("apt-config", "shell", "EXT", "Dir::State::extended_states/f")
+	if err != nil {
+		return "", err
+	}
+	return parseAptConfigShell(out, "EXT")
+}
+
+func parseAptConfigShell(out, key string) (string, error) {
+	prefix := key + "='"
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, prefix); ok && strings.HasSuffix(rest, "'") {
+			val := strings.ReplaceAll(strings.TrimSuffix(rest, "'"), `'\''`, `'`)
+			if val == "" {
+				break
+			}
+			return val, nil
+		}
+	}
+	return "", fmt.Errorf("apt-config did not report %s", key)
+}
+
+// copyExtendedStates copies src into a private temporary directory, treating a
+// missing file as empty while returning any other read error.
+func copyExtendedStates(src string) (dir, file string, err error) {
+	data, err := os.ReadFile(src)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	dir, err = os.MkdirTemp("", "arcus-apt-marks-*")
+	if err != nil {
+		return "", "", err
+	}
+	file = filepath.Join(dir, "extended_states")
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, file, nil
+}
+
+// aptSimulatedConfig writes a temporary APT config file clearing install
+// post-invoke hooks. Upstream APT runs APT::Install::Post-Invoke-Success on
+// empty transactions before checking -s, so simulations must clear it.
+func aptSimulatedConfig() (string, func(), error) {
+	f, err := os.CreateTemp("", "arcus-apt-sim-*.conf")
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	cleanup := func() { os.Remove(name) }
+	if _, err := f.WriteString("#clear APT::Install::Post-Invoke-Success;\n"); err != nil {
+		f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return name, cleanup, nil
 }
 
 func aptAutoremovable(options ...string) (map[string]bool, error) {
@@ -102,7 +230,13 @@ func aptAutoremovable(options ...string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := aptOutput("apt-get", append(options, "-s", "--no-purge", "autoremove")...)
+	cfg, cleanup, err := aptSimulatedConfig()
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	args := append(slices.Clone(options), "-s", "-c", cfg, "--no-purge", "autoremove")
+	out, err := aptOutput("apt-get", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,14 +246,27 @@ func aptAutoremovable(options ...string) (map[string]bool, error) {
 func aptSimulatedRemovals(out, native string) map[string]bool {
 	packages := map[string]bool{}
 	for line := range strings.Lines(out) {
-		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "Remv" {
+		if fields := strings.Fields(line); len(fields) >= 2 && (fields[0] == "Remv" || fields[0] == "Purg") {
 			packages[aptQueryName(fields[1], native)] = true
 		}
 	}
 	return packages
 }
 
-const aptExact = "APT::Cmd::Pattern-Only=true"
+func aptSimulatedInstalls(out, native string) map[string]bool {
+	packages := map[string]bool{}
+	for line := range strings.Lines(out) {
+		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "Inst" {
+			packages[aptQueryName(fields[1], native)] = true
+		}
+	}
+	return packages
+}
+
+const (
+	aptExact        = "APT::Cmd::Pattern-Only=true"
+	aptNoAutoKernel = "APT::Get::AutomaticRemove::Kernels=false"
+)
 
 func aptNames(names []string) []string {
 	out := make([]string, len(names))
@@ -190,18 +337,28 @@ func (Apt) checkInstall(install, remove []string) error {
 	if err != nil {
 		return err
 	}
+	native, err := aptArchitecture()
+	if err != nil {
+		return err
+	}
 	if len(remove) > 0 {
-		native, err := aptArchitecture()
-		if err != nil {
-			return err
-		}
 		removed := aptSimulatedRemovals(out, native)
 		for _, name := range remove {
-			delete(removed, aptQueryName(strings.TrimSuffix(name, ":native"), native))
+			delete(removed, aptQueryName(name, native))
 		}
 		if len(removed) > 0 {
 			return fmt.Errorf("APT would also remove %s", strings.Join(slices.Sorted(maps.Keys(removed)), " "))
 		}
+	}
+	installed := aptSimulatedInstalls(out, native)
+	var skipped []string
+	for _, name := range install {
+		if !installed[aptQueryName(name, native)] {
+			skipped = append(skipped, name)
+		}
+	}
+	if len(skipped) > 0 {
+		return fmt.Errorf("APT would not install %s", strings.Join(skipped, " "))
 	}
 	return nil
 }
@@ -209,10 +366,16 @@ func (Apt) checkInstall(install, remove []string) error {
 // checkCandidates requires concrete package names so APT can't substitute a
 // provider for a virtual name that arcus would never find in dpkg's state.
 func (Apt) checkCandidates(names []string) error {
-	args := append([]string{"-o", aptExact, "--no-all-versions", "show", "--"}, aptNames(names)...)
+	args := append([]string{"-o", aptExact, "-o", "APT::Cache::ShowVirtuals=false", "--no-all-versions", "show", "--"}, aptNames(names)...)
 	out, err := aptOutput("apt-cache", args...)
 	if err != nil {
-		return err
+		var exitErr *exec.ExitError
+		msg := err.Error()
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 100 ||
+			(!strings.Contains(msg, "E: No packages found") && !strings.Contains(msg, "Error: No packages found")) {
+			return err
+		}
+		out = ""
 	}
 	found := map[string]bool{}
 	for line := range strings.Lines(out) {
@@ -227,12 +390,12 @@ func (Apt) checkCandidates(names []string) error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("no APT candidate for %s; list concrete packages", strings.Join(missing, " "))
+		return fmt.Errorf("no APT candidate for %s; list concrete packages (run 'apt update' if package lists are stale)", strings.Join(missing, " "))
 	}
 	return nil
 }
 
-var aptInstall = []string{"-o", "APT::Get::Mark-Auto=false", "install"}
+var aptInstall = []string{"-o", "APT::Get::Mark-Auto=false", "-o", "APT::Get::Only-Upgrade=false", "install"}
 
 func (Apt) Install(r *Runner, names []string) error {
 	return aptChange(r, append([]string{"--no-remove"}, aptInstall...), names)
@@ -243,8 +406,25 @@ func (Apt) Install(r *Runner, names []string) error {
 var aptRemoval = []string{"--no-auto-remove", "--no-purge", "-o", "APT::Get::CallResolver=false", "remove"}
 
 func (Apt) checkRemove(names []string) error {
-	_, err := aptSimulate(aptRemoval, aptNames(names))
-	return err
+	out, err := aptSimulate(aptRemoval, aptNames(names))
+	if err != nil {
+		return err
+	}
+	native, err := aptArchitecture()
+	if err != nil {
+		return err
+	}
+	removed := aptSimulatedRemovals(out, native)
+	for _, name := range names {
+		delete(removed, aptQueryName(name, native))
+	}
+	if len(removed) > 0 {
+		return fmt.Errorf("APT would also remove %s", strings.Join(slices.Sorted(maps.Keys(removed)), " "))
+	}
+	if installed := aptSimulatedInstalls(out, native); len(installed) > 0 {
+		return fmt.Errorf("APT would also install %s", strings.Join(slices.Sorted(maps.Keys(installed)), " "))
+	}
+	return nil
 }
 
 func (a Apt) CheckRemove(names []string) error {
@@ -255,12 +435,19 @@ func (a Apt) CheckRemove(names []string) error {
 }
 
 func aptSimulate(op, names []string) (string, error) {
-	args := append([]string{"-s", "-y", "-o", aptExact}, op...)
+	cfg, cleanup, err := aptSimulatedConfig()
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	args := append([]string{"-s", "-y", "-c", cfg, "-o", aptExact, "-o", aptNoAutoKernel}, op...)
 	return aptOutput("apt-get", append(append(args, "--"), names...)...)
 }
 
 func aptBrokenDependencies(err error) bool {
-	return strings.Contains(err.Error(), "The following packages have unmet dependencies:\n")
+	msg := err.Error()
+	return strings.Contains(msg, "The following packages have unmet dependencies:\n") ||
+		strings.Contains(msg, "Unsatisfied dependencies:\n")
 }
 
 // release asks APT which released packages can leave without breaking installed
@@ -285,11 +472,13 @@ func (a Apt) release(names []string) ([]string, []string, error) {
 func aptSplitRelease(names []string, unrequired map[string]bool, check func([]string) error) ([]string, []string, error) {
 	// Autoremove can retain both providers of a dependency or protect a
 	// package based on its priority. Test each retained package with the
-	// safe group to distinguish those cases from an actual dependency.
-	var remove, kept []string
+	// safe group, repeating while another package joins it.
+	var remove, pending []string
 	for _, name := range names {
 		if unrequired[name] {
 			remove = append(remove, name)
+		} else {
+			pending = append(pending, name)
 		}
 	}
 	if len(remove) > 0 {
@@ -297,36 +486,42 @@ func aptSplitRelease(names []string, unrequired map[string]bool, check func([]st
 			return nil, nil, err
 		}
 	}
-	for _, name := range names {
-		if unrequired[name] {
-			continue
+	for {
+		var kept []string
+		changed := false
+		for _, name := range pending {
+			candidate := slices.Concat(remove, []string{name})
+			if err := check(candidate); err == nil {
+				remove = candidate
+				changed = true
+			} else if aptBrokenDependencies(err) {
+				kept = append(kept, name)
+			} else {
+				return nil, nil, err
+			}
 		}
-		candidate := append(remove, name)
-		if err := check(candidate); err == nil {
-			remove = candidate
-		} else if aptBrokenDependencies(err) {
-			kept = append(kept, name)
-		} else {
-			return nil, nil, err
+		if !changed || len(kept) == 0 {
+			return remove, kept, nil
 		}
+		pending = kept
 	}
-	return remove, kept, nil
 }
 
 func aptReleasedRemovals(names, install []string) (map[string]bool, error) {
-	f, err := os.CreateTemp("", "arcus-apt-marks-*")
+	dir, err := os.MkdirTemp("", "arcus-apt-marks-*")
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(f.Name())
-	if err := f.Close(); err != nil {
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "extended_states")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		return nil, err
 	}
-	args := append([]string{"-f", f.Name(), "-o", aptExact, "auto", "--"}, aptNames(names)...)
+	args := append([]string{"-f", file, "-o", aptExact, "auto", "--"}, aptNames(names)...)
 	if _, err := aptOutput("apt-mark", args...); err != nil {
 		return nil, err
 	}
-	options := []string{"-o", "Dir::State::extended_states=" + f.Name(),
+	options := []string{"-o", "Dir::State::extended_states=" + file,
 		"-o", "APT::AutoRemove::RecommendsImportant=false", "-o", "APT::AutoRemove::SuggestsImportant=false"}
 	if len(install) == 0 {
 		return aptAutoremovable(options...)
@@ -347,7 +542,7 @@ func (Apt) Remove(r *Runner, names []string) error {
 }
 
 func aptChange(r *Runner, op, names []string) error {
-	args := []string{"-o", aptExact}
+	args := []string{"-o", aptExact, "-o", aptNoAutoKernel}
 	var env []string
 	if r.NoConfirm {
 		args = append(args, "-y")

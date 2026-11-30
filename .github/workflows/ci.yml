@@ -21,9 +21,22 @@ jobs:
           go-version-file: go.mod
       - run: make lint test
 
+  apt-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu:24.04, ubuntu:26.04, debian:13]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: IMAGES=${{ matrix.image }} make apt-test
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, apt-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -59,7 +59,7 @@ func LoadForHost(path, home string, arch bool) (*Config, error) {
 	if !slices.Contains(AURHelpers, c.AURHelper) {
 		return nil, fmt.Errorf("%s: aur_helper must be one of %s, got %q", path, strings.Join(AURHelpers, ", "), c.AURHelper)
 	}
-	protected := []string{"apt", "dpkg", "sudo", "systemd"}
+	protected := []string{"apt", "dpkg", "sudo", "sudo-rs", "systemd"}
 	if arch {
 		protected = slices.Concat(DefaultProtected, []string{c.AURHelper, c.AURHelper + "-bin"})
 	}

@@ -43,7 +43,7 @@ lint:
 
 # Runs the manager in disposable Ubuntu and Debian containers. Needs Docker.
 apt-test: bin/arcus
-	test/apt/smoke.sh
+	IMAGES="${IMAGES}" test/apt/smoke.sh
 
 # Boots the Arch ISO in QEMU and runs arcus-install there.
 # Needs qemu-base and edk2-ovmf; the ISO is cached in ~/.cache/arcus/vm.

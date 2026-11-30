@@ -1611,16 +1611,9 @@ func Clean(in Input, p Installed) []Step {
 			deps = append(deps, n)
 		}
 	}
-	// Promoting an APT package can make its dependencies needed again.
-	// Recompute what's autoremovable on the next clean, after the marks.
-	var changes []string
-	if !arch && len(explicit) > 0 && len(remove) > 0 {
-		remove = nil
-		changes = []string{"Run 'arcus clean' again after marking to recheck autoremovable packages."}
-	}
 	var steps []Step
 	for _, s := range []Step{
-		{Op: MarkExplicit, Names: explicit, Changes: changes},
+		{Op: MarkExplicit, Names: explicit},
 		{Op: MarkDeps, Names: deps},
 		{Op: RemoveUnlisted, Names: remove},
 	} {
