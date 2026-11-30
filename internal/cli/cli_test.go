@@ -3063,3 +3063,66 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		must(t, e.run("doctor"))
 	})
 }
+
+func TestCrossModuleBackupCollision(t *testing.T) {
+	t.Run("refuses deploying onto active module backup without removal advice", func(t *testing.T) {
+		e := newEnv(t)
+		outside := filepath.Join(e.root, "outside")
+		must(t, os.MkdirAll(outside, 0o755))
+		must(t, os.Symlink(outside, filepath.Join(e.home, "foo")))
+
+		e.module("a", "", map[string]string{"home/foo": "from a\n"})
+		e.module("b", "", map[string]string{"home/foo.orig/rc": "from b\n"})
+		must(t, e.run("on", "-y", "a"))
+
+		err := e.run("on", "-y", "b")
+		if err == nil || !strings.Contains(err.Error(), "kept by a") {
+			t.Fatalf("on b err = %v, want backup collision naming a", err)
+		}
+		if strings.Contains(err.Error(), "remove it first") {
+			t.Errorf("on b gave removal advice:\n%v", err)
+		}
+		if got := e.hostModules(); !slices.Equal(got, []string{"a"}) {
+			t.Errorf("host modules changed on refusal: %v", got)
+		}
+	})
+
+	t.Run("conflicting swap off a frees symlink backup for b in one apply", func(t *testing.T) {
+		e := newEnv(t)
+		outside := filepath.Join(e.root, "outside")
+		must(t, os.MkdirAll(outside, 0o755))
+		must(t, os.Symlink(outside, filepath.Join(e.home, "foo")))
+
+		e.module("a", "conflicts = [\"b\"]\n", map[string]string{"home/foo": "from a\n"})
+		e.module("b", "conflicts = [\"a\"]\n", map[string]string{"home/foo.orig/rc": "from b\n"})
+		must(t, e.run("on", "-y", "a"))
+
+		must(t, e.run("on", "-y", "b"))
+		if target, err := os.Readlink(filepath.Join(e.home, "foo")); err != nil || target != outside {
+			t.Errorf("foo symlink after swap = %q, %v; want %q", target, err, outside)
+		}
+		if got := e.read("home/u/foo.orig/rc"); got != "from b\n" {
+			t.Errorf("foo.orig/rc = %q, want from b", got)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("turning off lower layer while upper keeps spliced backup still refuses b", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.WriteFile(filepath.Join(e.home, "foo"), []byte("host original\n"), 0o644))
+		e.module("a", "", map[string]string{"home/foo": "from a\n"})
+		e.module("c", "", map[string]string{"home/foo": "from c\n"})
+		e.module("b", "", map[string]string{"home/foo.orig": "from b\n"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "c"))
+
+		// Replace a with b while c stays on: a's foo.orig splices into c.
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"c\", \"b\"]\n"), 0o644))
+		if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "kept by c") {
+			t.Fatalf("apply with spliced backup err = %v, want collision naming c", err)
+		}
+		if got := e.read("home/u/foo.orig"); got != "host original\n" {
+			t.Errorf("spliced backup modified on refusal: %q", got)
+		}
+	})
+}

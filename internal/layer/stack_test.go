@@ -2379,3 +2379,161 @@ func TestSourceLookupErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
+	t.Run("exact path collision refused and backup stays intact", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("foo", "host original")
+			sb.moduleFile("a", "foo", "from a")
+			must(t, sb.activate("a"))
+			before := sb.snapshot()
+			aLedger, err := os.ReadFile(sb.s.ledgerPath("a"))
+			must(t, err)
+
+			sb.moduleFile("b", "foo.orig", "from b")
+			backup := filepath.Join(sb.host, "foo.orig")
+
+			if _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
+				t.Fatalf("Preview err = %v, want backup collision naming a without removal advice", err)
+			}
+			if err := sb.activate("b"); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
+				t.Fatalf("Activate err = %v, want backup collision naming a without removal advice", err)
+			}
+			assertSame(t, before, sb.snapshot())
+			if got, err := os.ReadFile(sb.s.ledgerPath("a")); err != nil || string(got) != string(aLedger) {
+				t.Fatalf("a's ledger changed on refusal: %v", err)
+			}
+
+			// Turning a off restores the original and frees foo.orig for b.
+			must(t, sb.deactivate("a", false))
+			if got := sb.read("foo"); got != "host original" {
+				t.Fatalf("foo = %q, want host original restored", got)
+			}
+			must(t, sb.activate("b"))
+			if got := sb.read("foo.orig"); got != "from b" {
+				t.Fatalf("foo.orig = %q, want from b", got)
+			}
+		})
+	})
+
+	t.Run("backup-as-parent symlink collision refuses without removal advice", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			outside := filepath.Join(sb.root, "outside")
+			must(t, os.MkdirAll(outside, 0o755))
+			must(t, os.Symlink(outside, filepath.Join(sb.host, "foo")))
+
+			sb.moduleFile("a", "foo", "from a")
+			must(t, sb.activate("a"))
+			before := sb.snapshot()
+
+			sb.moduleFile("b", "foo.orig/rc", "from b")
+			backup := filepath.Join(sb.host, "foo.orig")
+			for name, err := range map[string]error{
+				"Preview":  func() error { _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); return err }(),
+				"Activate": sb.activate("b"),
+			} {
+				if err == nil {
+					t.Fatalf("%s succeeded deploying below a's symlink backup", name)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "kept by a") || !strings.Contains(msg, backup) {
+					t.Errorf("%s err = %q, want backup collision naming a and %s", name, msg, backup)
+				}
+				if strings.Contains(msg, "is a symlink") || strings.Contains(msg, "remove it first") {
+					t.Errorf("%s err gave dangerous symlink removal advice:\n%s", name, msg)
+				}
+			}
+			assertSame(t, before, sb.snapshot())
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+				t.Fatalf("wrote into outside dir %s: %v %v", outside, entries, err)
+			}
+		})
+	})
+
+	t.Run("ancestor collision refused even when recorded backup is missing from disk", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("dir/foo", "host original")
+			sb.moduleFile("a", "dir/foo", "from a")
+			must(t, sb.activate("a"))
+			// Remove dir externally so host no longer has a directory at dir.
+			must(t, os.RemoveAll(filepath.Join(sb.host, "dir")))
+
+			sb.moduleFile("b", "dir", "file at dir")
+			if err := sb.activate("b"); err == nil || !strings.Contains(err.Error(), "kept by a") {
+				t.Fatalf("Activate ancestor collision err = %v, want backup collision naming a", err)
+			}
+		})
+	})
+
+	t.Run("orphan ledger backup refused and normal stacking unaffected", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("foo", "host original")
+			sb.moduleFile("a", "foo", "from a")
+			must(t, sb.activate("a"))
+
+			// Normal stacking over foo still works.
+			sb.moduleFile("top", "foo", "from top")
+			must(t, sb.activate("top"))
+			if !exists(filepath.Join(sb.host, "foo.a")) {
+				t.Fatal("normal stacking did not back up a's file as foo.a")
+			}
+
+			// Even if a is omitted from activeStack (orphan), b cannot deploy onto foo.orig.
+			sb.moduleFile("b", "foo.orig", "from b")
+			if err := sb.s.Activate(context.Background(), "b", nil); err == nil || !strings.Contains(err.Error(), "kept by a") {
+				t.Fatalf("Activate onto orphan backup err = %v, want backup collision naming a", err)
+			}
+		})
+	})
+
+	t.Run("Preview accounts for departing layers and splice hand-over", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			outside := filepath.Join(sb.root, "outside")
+			must(t, os.MkdirAll(outside, 0o755))
+			must(t, os.Symlink(outside, filepath.Join(sb.host, "foo")))
+
+			sb.moduleFile("a", "foo", "from a")
+			must(t, sb.activate("a"))
+
+			// Turning a off frees foo.orig (even though it's currently a symlink on disk).
+			sb.moduleFile("b", "foo.orig/rc", "from b")
+			entries, err := sb.s.Preview("b", nil, sb.stack, nil, map[string]bool{"a": true})
+			if err != nil {
+				t.Fatalf("Preview with a turning off failed: %v", err)
+			}
+			if len(entries) != 1 || entries[0].Backup != "" {
+				t.Fatalf("Preview entries = %+v, want single clean deploy with no backup", entries)
+			}
+
+			// Add c on top of a on foo (c backs up a's file as foo.a).
+			// Now turning only a off splices foo.orig into c and removes foo.a.
+			sb.moduleFile("c", "foo", "from c")
+			must(t, sb.activate("c"))
+
+			if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "kept by c") || strings.Contains(err.Error(), "remove it first") {
+				t.Fatalf("Preview with spliced backup err = %v, want collision naming c", err)
+			}
+
+			// Meanwhile foo.a is removed when a tears down, so deploying foo.a is allowed.
+			sb.moduleFile("d", "foo.a", "from d")
+			if entries, err := sb.s.Preview("d", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err != nil {
+				t.Fatalf("Preview onto departing spliced-out backup foo.a failed: %v", err)
+			} else if len(entries) != 1 || entries[0].Backup != "" {
+				t.Fatalf("Preview onto foo.a entries = %+v, want no backup", entries)
+			}
+		})
+	})
+
+	t.Run("Preview frees spliced-out backup when lower departing layer had no backup", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "foo", "from a")
+		sb.moduleFile("c", "foo", "from c")
+		must(t, sb.activate("a")) // no backup
+		must(t, sb.activate("c")) // backs up a's file as foo.a
+
+		sb.moduleFile("b", "foo.a", "from b")
+		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err != nil {
+			t.Fatalf("Preview onto foo.a when a had no backup failed: %v", err)
+		}
+	})
+}

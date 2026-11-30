@@ -4,6 +4,7 @@
 package layer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -194,7 +195,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 	}
 
 	// Phase 1: plan and pre-flight every path before touching anything.
-	plan, err := s.planActivation(module, below, true, nil)
+	plan, err := s.planActivation(module, below, activeStack, true, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -296,12 +297,15 @@ func deploy(e Entry) error {
 // running the same pre-flight checks except the write-permission one, so the
 // user can preview the root half. Entries with a Backup replace an existing
 // file. Paths in freed count as empty: steps that run first remove them.
-func (s *Stacker) Preview(module string, activeStack []string, freed map[string]bool) ([]Entry, error) {
+// currentStack is the live stack before this run's teardowns and off names the
+// modules in currentStack that tear down before module activates; together
+// they project which recorded backups stay protected and which depart.
+func (s *Stacker) Preview(module string, activeStack, currentStack []string, freed, off map[string]bool) ([]Entry, error) {
 	below, err := s.loadStack(activeStack)
 	if err != nil {
 		return nil, err
 	}
-	return s.planActivation(module, below, false, freed)
+	return s.planActivation(module, below, currentStack, false, freed, off)
 }
 
 // Frees adds to freed the paths that taking module's entries for hosts off
@@ -553,7 +557,162 @@ func (s *Stacker) LedgerCollisions(host string, exclude map[string]bool) ([]stri
 	return hits, nil
 }
 
-func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess bool, freed map[string]bool) ([]Entry, error) {
+type backupRef struct {
+	module  string
+	path    string
+	aliases []string
+}
+
+type backupInventory struct {
+	kept      []backupRef
+	departing map[string]bool
+	reserved  map[string]bool
+}
+
+func (s *Stacker) reserveHost(reserved map[string]bool, host string) {
+	reserved[host] = true
+	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+		reserved[dir] = true
+	}
+}
+
+func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
+	for _, b := range kept {
+		if collidesAny(hostAliases, b.aliases) {
+			return b, true
+		}
+	}
+	return backupRef{}, false
+}
+
+// backupInventory loads all other ledgers on disk once and computes:
+//   - kept: recorded backups that stay protected when module activates;
+//   - departing: backups currently on disk that teardown restores or removes
+//     before module activates (Preview only, when off is non-empty);
+//   - reserved: paths Pass 2 must avoid when picking new backup names.
+//
+// When off is non-empty, stack layers in currentStack are projected bottom to
+// top with teardownEntry's splice rule: a departing layer's backup transfers
+// to the next surviving layer above it for the same host, and is only freed if
+// no surviving layer deploys that host. Non-stack (orphan/interrupted) ledgers
+// are never removed by off and always stay in kept.
+func (s *Stacker) backupInventory(module string, currentStack []string, off map[string]bool) (*backupInventory, error) {
+	inv := &backupInventory{
+		departing: map[string]bool{},
+		reserved:  map[string]bool{},
+	}
+	names, err := s.ListLedgers()
+	if err != nil {
+		return nil, err
+	}
+	ledgers := make(map[string]*Ledger, len(names))
+	for _, name := range names {
+		if name == HoldLedger || name == module {
+			continue
+		}
+		l, err := s.LoadLedger(name)
+		if err != nil {
+			return nil, err
+		}
+		if l != nil {
+			ledgers[name] = l
+		}
+	}
+
+	addKept := func(owner, backup string) {
+		if backup == "" {
+			return
+		}
+		inv.kept = append(inv.kept, backupRef{module: owner, path: backup, aliases: s.hostAliases(backup)})
+		inv.reserved[backup] = true
+	}
+
+	if len(off) == 0 {
+		for _, name := range names {
+			l := ledgers[name]
+			if l == nil {
+				continue
+			}
+			for _, e := range l.Entries {
+				s.reserveHost(inv.reserved, e.Host)
+				addKept(name, e.Backup)
+			}
+		}
+		return inv, nil
+	}
+
+	inStack := make(map[string]bool, len(currentStack))
+	for _, name := range currentStack {
+		inStack[name] = true
+	}
+	for _, name := range names {
+		if inStack[name] {
+			continue
+		}
+		l := ledgers[name]
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			s.reserveHost(inv.reserved, e.Host)
+			addKept(name, e.Backup)
+		}
+	}
+
+	carried := map[string]string{}
+	hasCarried := map[string]bool{}
+	for _, name := range currentStack {
+		l := ledgers[name]
+		if l == nil {
+			continue
+		}
+		if off[name] {
+			for _, e := range l.Entries {
+				if !hasCarried[e.Host] {
+					carried[e.Host] = e.Backup
+					hasCarried[e.Host] = true
+				}
+			}
+			continue
+		}
+		for _, e := range l.Entries {
+			s.reserveHost(inv.reserved, e.Host)
+			effBackup := e.Backup
+			if hasCarried[e.Host] {
+				effBackup = carried[e.Host]
+				delete(carried, e.Host)
+				delete(hasCarried, e.Host)
+			}
+			addKept(name, effBackup)
+		}
+	}
+
+	slices.SortFunc(inv.kept, func(a, b backupRef) int {
+		if c := cmp.Compare(a.module, b.module); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+
+	keptPaths := make(map[string]bool, len(inv.kept))
+	for _, b := range inv.kept {
+		keptPaths[b.path] = true
+	}
+	for _, name := range currentStack {
+		l := ledgers[name]
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			if e.Backup != "" && !keptPaths[e.Backup] {
+				inv.departing[e.Backup] = true
+			}
+		}
+	}
+	return inv, nil
+}
+
+func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []string, checkAccess bool, freed, off map[string]bool) ([]Entry, error) {
 	tree := s.tree(module)
 	if tree == "" {
 		return nil, fmt.Errorf("module %q does not exist", module)
@@ -569,6 +728,11 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		return nil, nil // nothing to deploy in this half
 	}
 
+	inv, err := s.backupInventory(module, currentStack, off)
+	if err != nil {
+		return nil, err
+	}
+
 	// Non-root previews of the system half cannot inspect root-only
 	// directories such as /etc/sudoers.d; root checks strictly in exec-system.
 	unprivSystemPreview := !checkAccess && s.Copy && os.Geteuid() != 0
@@ -581,7 +745,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 	var symlinkHits []symlinkHit
 	var lookupErrs []string
 	var problems []string
-	reserved := map[string]bool{}
+	reserved := inv.reserved
 
 	err = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 		if err != nil {
@@ -603,9 +767,18 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 			problems = append(problems, fmt.Sprintf("%s: outside the allowed directories (%s)", host, strings.Join(s.Allowed, ", ")))
 			return nil
 		}
-		if dir, perr := s.parentLink(host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, host})
+		if hit, ok := backupCollision(s.hostAliases(host), inv.kept); ok {
+			problems = append(problems, fmt.Sprintf("%s: collides with backup %s kept by %s", host, hit.path, hit.module))
 			return nil
+		}
+		parentCleared := false
+		if dir, perr := s.parentLink(host); dir != "" {
+			if !checkAccess && (freed[dir] || inv.departing[dir]) {
+				parentCleared = true
+			} else {
+				symlinkHits = append(symlinkHits, symlinkHit{dir, host})
+				return nil
+			}
 		} else if perr != nil && !(unprivSystemPreview && errors.Is(perr, iofs.ErrPermission)) {
 			lookupErrs = append(lookupErrs, perr.Error())
 			return nil
@@ -636,23 +809,22 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		}
 
 		needBackup := false
-		if info, lerr := os.Lstat(host); lerr == nil && !freed[host] {
-			if info.IsDir() {
-				problems = append(problems, fmt.Sprintf("%s: module provides a file but the host has a directory", host))
+		if !parentCleared {
+			if info, lerr := os.Lstat(host); lerr == nil && !freed[host] && !inv.departing[host] {
+				if info.IsDir() {
+					problems = append(problems, fmt.Sprintf("%s: module provides a file but the host has a directory", host))
+					return nil
+				}
+				needBackup = true
+			} else if lerr != nil && !isAbsent(lerr) && !(unprivSystemPreview && errors.Is(lerr, iofs.ErrPermission)) {
+				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting %s: %v", host, lerr))
 				return nil
 			}
-			needBackup = true
-		} else if lerr != nil && !isAbsent(lerr) && !(unprivSystemPreview && errors.Is(lerr, iofs.ErrPermission)) {
-			lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting %s: %v", host, lerr))
-			return nil
 		}
 
 		// Reserve this host path and every ancestor below Target so no backup
 		// picked in pass 2 can occupy a path this activation deploys at or under.
-		reserved[host] = true
-		for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
-			reserved[dir] = true
-		}
+		s.reserveHost(reserved, host)
 		candidates = append(candidates, candidate{entry: e, needBackup: needBackup})
 		return nil
 	})
@@ -664,33 +836,8 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		return nil, fmt.Errorf("pre-flight failed for %q, nothing was changed:\n  %s", module, strings.Join(all, "\n  "))
 	}
 
-	// Pass 2: assign backup names avoiding planned hosts/ancestors, backups
-	// already referenced by ledgers on disk, and backups chosen earlier in this pass.
-	needAnyBackup := slices.ContainsFunc(candidates, func(c candidate) bool { return c.needBackup })
-	if needAnyBackup {
-		names, err := s.ListLedgers()
-		if err != nil {
-			return nil, err
-		}
-		for _, name := range names {
-			if name == HoldLedger {
-				continue
-			}
-			l, err := s.LoadLedger(name)
-			if err != nil {
-				return nil, err
-			}
-			if l == nil {
-				continue
-			}
-			for _, e := range l.Entries {
-				if e.Backup != "" {
-					reserved[e.Backup] = true
-				}
-			}
-		}
-	}
-
+	// Pass 2: assign backup names avoiding planned hosts/ancestors, surviving
+	// ledgers' hosts and backups, and backups chosen earlier in this pass.
 	plan := make([]Entry, len(candidates))
 	for i, c := range candidates {
 		e := c.entry
