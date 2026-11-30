@@ -1556,20 +1556,26 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	// New layers are previewed against the layers below them, which runs
 	// the pre-flight checks now and shows which existing files get
 	// replaced. Kept layers above a new one are off when it goes on.
+	offBase := make(map[string]bool, len(p.off))
+	for _, s := range p.off {
+		offBase[s.Module] = true
+	}
 	for j := from; j < len(target); j++ {
 		name := target[j]
 		if slices.Contains(kept, name) {
 			continue
 		}
 		free := maps.Clone(freed)
+		off := maps.Clone(offBase)
 		for _, above := range target[j+1:] {
 			if slices.Contains(kept[from:], above) {
+				off[above] = true
 				if err := h.Layer.Frees(above, nil, free); err != nil {
 					return p, err
 				}
 			}
 		}
-		entries, err := h.Layer.Preview(name, target[:j], free)
+		entries, err := h.Layer.Preview(name, target[:j], h.State.Modules, free, off)
 		if err != nil {
 			return p, err
 		}
