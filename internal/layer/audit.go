@@ -192,11 +192,14 @@ func (s *Stacker) attrDrift(e Entry, loc string) (string, bool) {
 	return "", false
 }
 
-// DanglingBackups looks next to every host path any known module can deploy
-// for files named <path>.orig, <path>.<module> or <path>.<tag>.<N> that no
-// ledger references. These are leftovers of crashes. The scan is bounded to
-// those paths; it never crawls the target.
-func (s *Stacker) DanglingBackups() ([]string, error) {
+// DanglingBackups inspects every host path known modules can deploy (plus any
+// host path recorded in a ledger) for unreferenced backups and leftover -f
+// asides in both the grouped layout (<dir>/.arcus/<file>/<tag>[.N] and
+// foreign[.N]) and legacy sidecars (<host>.<tag>[.N], <host>.arcus-foreign[.N]
+// and buried <host>.<tag>[.N].arcus-foreign[.N]). The scan is bounded to those
+// paths; it never crawls the target, never follows symlinks, and skips
+// unreadable directories silently.
+func (s *Stacker) DanglingBackups() (dangling, foreignAsides []string, err error) {
 	tags := map[string]bool{"orig": true}
 	modules := make([]string, 0, len(s.Dirs))
 	for p := range s.Dirs {
@@ -206,17 +209,22 @@ func (s *Stacker) DanglingBackups() ([]string, error) {
 	slices.Sort(modules)
 
 	referenced := map[string]bool{}
+	var ledgerHosts []string
 	ledgers, err := s.ListLedgers()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, name := range ledgers {
+		if name == HoldLedger {
+			continue
+		}
 		tags[name] = true
 		l, err := s.LoadLedger(name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, e := range l.Entries {
+			ledgerHosts = append(ledgerHosts, e.Host)
 			if e.Backup != "" {
 				referenced[e.Backup] = true
 			}
@@ -230,34 +238,107 @@ func (s *Stacker) DanglingBackups() ([]string, error) {
 	}
 
 	seen := map[string]bool{}
-	var dangling []string
+	reported := map[string]bool{}
+	dirCache := map[string][]iofs.DirEntry{}
+	readDirCached := func(dir string) []iofs.DirEntry {
+		if entries, ok := dirCache[dir]; ok {
+			return entries
+		}
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			dirCache[dir] = nil
+			return nil
+		}
+		dirCache[dir] = entries
+		return entries
+	}
+	scanHost := func(host string) {
+		if seen[host] {
+			return
+		}
+		seen[host] = true
+		if dir, perr := s.parentLink(host); dir != "" || perr != nil {
+			return
+		}
+
+		// Legacy sidecars beside host: <host>.arcus-foreign[.N],
+		// <host>.<tag>[.N].arcus-foreign[.N], and <host>.<tag>[.N].
+		parent := filepath.Dir(host)
+		for _, de := range readDirCached(parent) {
+			full := filepath.Join(parent, de.Name())
+			if referenced[full] || reported[full] {
+				continue
+			}
+			if isLegacyForeignAside(host, full, tags) {
+				reported[full] = true
+				foreignAsides = append(foreignAsides, full)
+				continue
+			}
+			if tag, grouped, ok := parseBackupPath(host, full); ok && !grouped && tags[tag] {
+				reported[full] = true
+				dangling = append(dangling, full)
+			}
+		}
+
+		// Grouped bucket: <dir>/.arcus/<base>/<tag>[.N] and foreign[.N].
+		// Explicitly Lstat .arcus and .arcus/<base> so symlinks are never followed.
+		for _, dir := range []string{backupRoot(host), backupBucket(host)} {
+			info, lerr := os.Lstat(dir)
+			if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return
+			}
+		}
+		bucket := backupBucket(host)
+		bucketEntries, rerr := os.ReadDir(bucket)
+		if rerr != nil {
+			return
+		}
+		for _, de := range bucketEntries {
+			full := filepath.Join(bucket, de.Name())
+			if referenced[full] || reported[full] {
+				continue
+			}
+			tag, grouped, ok := parseBackupPath(host, full)
+			if !ok || !grouped {
+				continue
+			}
+			if tag == ForeignTag {
+				reported[full] = true
+				foreignAsides = append(foreignAsides, full)
+			} else if tags[tag] {
+				reported[full] = true
+				dangling = append(dangling, full)
+			}
+		}
+	}
+
 	for _, p := range modules {
 		tree := s.tree(p)
 		err := walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 			if err != nil || src == tree || d.IsDir() {
 				return err
 			}
-			host, err := s.hostPathFor(tree, src)
-			if err != nil || seen[host] {
-				return err
+			rel, rerr := filepath.Rel(tree, src)
+			if rerr != nil || hasBackupDirComponent(rel) {
+				return rerr
 			}
-			seen[host] = true
-			if dir, perr := s.parentLink(host); dir != "" || perr != nil {
-				return nil
+			host, herr := s.hostPathFor(tree, src)
+			if herr != nil {
+				return herr
 			}
-			matches, _ := filepath.Glob(escapeGlob(host) + ".*")
-			for _, m := range matches {
-				if !referenced[m] && tags[backupTag(strings.TrimPrefix(m, host+"."))] {
-					dangling = append(dangling, m)
-				}
-			}
+			scanHost(host)
 			return nil
 		})
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		if err != nil && !isAbsent(err) {
+			return nil, nil, err
 		}
 	}
-	return dangling, nil
+	for _, host := range ledgerHosts {
+		scanHost(host)
+	}
+	slices.Sort(dangling)
+	slices.Sort(foreignAsides)
+	return dangling, foreignAsides, nil
 }
 
 // backupTag strips an optional numeric collision suffix: "orig.2" -> "orig".
@@ -266,11 +347,6 @@ func backupTag(suffix string) string {
 		return suffix[:i]
 	}
 	return suffix
-}
-
-func escapeGlob(p string) string {
-	r := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
-	return r.Replace(p)
 }
 
 // Change is one difference between a deployed layer and its module tree.
