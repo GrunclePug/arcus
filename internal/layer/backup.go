@@ -9,9 +9,24 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/grunclepug/arcus/internal/atomicfile"
 )
+
+const atRemovedir = 0x200 // Linux AT_REMOVEDIR for unlinkat(2)
+
+func rmdirAt(dirfd int, name string) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), atRemovedir)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 const (
 	// BackupDir is the hidden folder placed beside managed files to group their
@@ -155,7 +170,10 @@ func (s *Stacker) ensureBackupDir(host string) error {
 		}
 		f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
-			return created, fmt.Errorf("backup directory %q is not a real directory: %w", dir, err)
+			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				return created, fmt.Errorf("backup directory %q is not a real directory: %w", dir, err)
+			}
+			return created, fmt.Errorf("opening backup directory %q: %w", dir, err)
 		}
 		defer f.Close()
 		fi, err := f.Stat()
@@ -215,39 +233,55 @@ func (s *Stacker) ensureBackupDir(host string) error {
 }
 
 // pruneBackupDirs opportunistically removes empty <dir>/.arcus/<base> and
-// <dir>/.arcus directories for host via plain rmdir, never following symlinks
-// and never failing teardown.
+// <dir>/.arcus directories for host using no-follow directory descriptors and
+// unlinkat(AT_REMOVEDIR), never following symlinks and never failing teardown.
 func (s *Stacker) pruneBackupDirs(host string) {
 	if dir, err := s.parentLink(host); dir != "" || err != nil {
 		return
 	}
-	for _, dir := range []string{backupBucket(host), backupRoot(host)} {
-		info, err := os.Lstat(dir)
-		if err != nil {
-			if errors.Is(err, iofs.ErrNotExist) {
-				continue
-			}
-			return
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return
-		}
-		err = syscall.Rmdir(dir)
-		if err == nil {
-			if serr := atomicfile.SyncDir(filepath.Dir(dir)); serr != nil {
-				s.Warn("syncing %s: %v", filepath.Dir(dir), serr)
-			}
-			s.crashPoint()
-			continue
-		}
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
-		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTDIR) {
-			return
-		}
-		s.Warn("pruning backup directory %s: %v", dir, err)
+	parent := filepath.Dir(host)
+	parentF, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
 		return
+	}
+	defer parentF.Close()
+
+	rootFD, err := syscall.Openat(int(parentF.Fd()), BackupDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	rootF := os.NewFile(uintptr(rootFD), backupRoot(host))
+
+	bucketErr := rmdirAt(int(rootF.Fd()), filepath.Base(host))
+	switch {
+	case bucketErr == nil:
+		if serr := rootF.Sync(); serr != nil {
+			s.Warn("syncing %s: %v", backupRoot(host), serr)
+		}
+		_ = rootF.Close()
+		s.crashPoint()
+	case errors.Is(bucketErr, syscall.ENOENT):
+		_ = rootF.Close()
+	case errors.Is(bucketErr, syscall.ENOTEMPTY), errors.Is(bucketErr, syscall.EEXIST), errors.Is(bucketErr, syscall.ENOTDIR):
+		_ = rootF.Close()
+		return
+	default:
+		_ = rootF.Close()
+		s.Warn("pruning backup directory %s: %v", backupBucket(host), bucketErr)
+		return
+	}
+
+	rootErr := rmdirAt(int(parentF.Fd()), BackupDir)
+	switch {
+	case rootErr == nil:
+		if serr := parentF.Sync(); serr != nil {
+			s.Warn("syncing %s: %v", parent, serr)
+		}
+		s.crashPoint()
+	case errors.Is(rootErr, syscall.ENOENT), errors.Is(rootErr, syscall.ENOTEMPTY), errors.Is(rootErr, syscall.EEXIST), errors.Is(rootErr, syscall.ENOTDIR):
+		return
+	default:
+		s.Warn("pruning backup directory %s: %v", backupRoot(host), rootErr)
 	}
 }
 
@@ -271,8 +305,10 @@ func buriedLoc(e Entry, above []*Ledger) string {
 
 // checkEntryPaths verifies e.Host, e.Backup, and any buried deployment path
 // (from above) have no symlinked ancestor and no non-directory obstructing
-// .arcus or .arcus/<base> before planStep probes or opens them.
-func (s *Stacker) checkEntryPaths(e Entry, above []*Ledger) (linkDir, affected string, err error) {
+// .arcus or .arcus/<base> before planStep probes or opens them. When
+// checkOwner is true (mutating system-half paths), existing backup directories
+// must also be owned by the effective uid and not group- or world-writable.
+func (s *Stacker) checkEntryPaths(e Entry, above []*Ledger, checkOwner bool) (linkDir, affected string, err error) {
 	paths := []string{e.Host}
 	if loc := buriedLoc(e, above); loc != "" {
 		paths = append(paths, loc)
@@ -294,7 +330,7 @@ func (s *Stacker) checkEntryPaths(e Entry, above []*Ledger) (linkDir, affected s
 		}
 	}
 	if groupedPath != "" {
-		if dir, berr := s.checkBackupDirs(e.Host, false); dir != "" {
+		if dir, berr := s.checkBackupDirs(e.Host, checkOwner); dir != "" {
 			return dir, groupedPath, nil
 		} else if berr != nil {
 			return "", groupedPath, berr
