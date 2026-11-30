@@ -483,38 +483,20 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 	// Pass 1: *.wants, *.requires, *.upholds directories (stat-only, so a
 	// root-only 0600 unit file in /etc/systemd/system never breaks non-root
 	// callers).
-	for _, e := range entries {
-		if !e.IsDir() || !isDepDir(e.Name()) {
-			continue
+	if err := walkDepLinks(root, dir0, entries, func(name, _ string, devNull, _ bool) error {
+		if devNull || IsTemplate(name) {
+			return nil
 		}
-		depDir := filepath.Join(dir0, e.Name())
-		subs, err := os.ReadDir(depDir)
+		_, st, err := unitFile(root, dirs, name)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for _, sub := range subs {
-			if sub.Type()&iofs.ModeSymlink == 0 {
-				continue
-			}
-			name := sub.Name()
-			if IsTemplate(name) {
-				continue
-			}
-			_, _, depDevNull, rerr := resolveInRoot(root, filepath.Join(depDir, name))
-			if depDevNull {
-				continue
-			}
-			if rerr != nil && !isBrokenLink(rerr) {
-				return nil, rerr
-			}
-			_, st, err := unitFile(root, dirs, name)
-			if err != nil {
-				return nil, err
-			}
-			if st == unitFound {
-				enabled[name] = true
-			}
+		if st == unitFound {
+			enabled[name] = true
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	// Pass 2: top-level non-template alias symlinks in dirs[0]. Resolving the
@@ -603,6 +585,216 @@ func topLinkFirstHop(root, dir0Rel, linkPath string, dirSet map[string]bool) (ta
 	}
 	inTree = pfi.IsDir() && (dirSet[resolvedParent] || dirSet[parentPath])
 	return filepath.Base(firstRel), inTree, true, nil
+}
+
+func walkDepLinks(root, dir0 string, entries []iofs.DirEntry, fn func(name, linkPath string, devNull, broken bool) error) error {
+	for _, e := range entries {
+		if !e.IsDir() || !isDepDir(e.Name()) {
+			continue
+		}
+		depDir := filepath.Join(dir0, e.Name())
+		subs, err := os.ReadDir(depDir)
+		if err != nil {
+			return err
+		}
+		for _, sub := range subs {
+			if sub.Type()&iofs.ModeSymlink == 0 {
+				continue
+			}
+			linkPath := filepath.Join(depDir, sub.Name())
+			_, _, depDevNull, rerr := resolveInRoot(root, linkPath)
+			broken := isBrokenLink(rerr)
+			if rerr != nil && !broken && !errors.Is(rerr, iofs.ErrPermission) {
+				return rerr
+			}
+			if err := fn(sub.Name(), linkPath, depDevNull, broken); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// DanglingUnitLink is a broken systemd enablement or unit symlink in a
+// scope's configuration directory (dirs[0]).
+type DanglingUnitLink struct {
+	Path   string
+	Target string
+}
+
+// DanglingUnitLinks returns dangling systemd symlinks in dirs[0] (from
+// UnitDirs), sorted by Path:
+//   - Inside *.wants, *.requires and *.upholds directories: non-mask
+//     unit-typed symlinks whose target is broken inside root and whose unit
+//     name does not resolve to an existing or masked unit in dirs (skipping
+//     relocated working units, masked units such as apt-get remove leftovers,
+//     and working units outside UnitDirs such as system.attached or /run).
+//   - At top level in dirs[0]: non-mask unit-typed symlinks whose target does
+//     not resolve inside root (broken aliases and external linked units).
+//
+// Symlinked dependency directories, /dev/null masks, drop-in directories and
+// targets behind unreadable external directories are skipped.
+func DanglingUnitLinks(root string, dirs []string) ([]DanglingUnitLink, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	root = cleanRoot(root)
+	dir0, fi, devNull, err := resolveInRoot(root, dirs[0])
+	if errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || devNull {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir0)
+	if err != nil {
+		return nil, err
+	}
+
+	var out []DanglingUnitLink
+	add := func(linkPath string) error {
+		target, err := os.Readlink(linkPath)
+		if errors.Is(err, iofs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out = append(out, DanglingUnitLink{Path: linkPath, Target: target})
+		return nil
+	}
+
+	if err := walkDepLinks(root, dir0, entries, func(name, linkPath string, devNull, broken bool) error {
+		if devNull || !broken || !isUnitFileName(name) {
+			return nil
+		}
+		_, st, err := unitFile(root, dirs, name)
+		if errors.Is(err, iofs.ErrPermission) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st == unitNotFound || st == unitBroken {
+			return add(linkPath)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	for _, e := range entries {
+		if e.Type()&iofs.ModeSymlink == 0 || !isUnitFileName(e.Name()) {
+			continue
+		}
+		linkPath := filepath.Join(dir0, e.Name())
+		_, _, topDevNull, rerr := resolveInRoot(root, linkPath)
+		if topDevNull || rerr == nil || errors.Is(rerr, iofs.ErrPermission) {
+			continue
+		}
+		if isBrokenLink(rerr) {
+			if err := add(linkPath); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		return nil, rerr
+	}
+
+	slices.SortFunc(out, func(a, b DanglingUnitLink) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out, nil
+}
+
+func isUnitFileName(name string) bool {
+	if name == "" || name[0] == '.' {
+		return false
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 {
+		return false
+	}
+	switch name[dot:] {
+	case ".service", ".socket", ".device", ".mount", ".automount", ".swap", ".target", ".path", ".timer", ".slice", ".scope":
+		return true
+	}
+	return false
+}
+
+// IndirectEnabled inspects candidates (not already in enabled) whose [Install]
+// section contains only Also= (no WantedBy=, RequiredBy=, UpheldBy=, or Alias=)
+// and whose installable Also= closure (DisableClosure's ByEnable) is non-empty:
+//   - all holds those whose installable Also= targets are all present in enabled
+//     (used for additions, adoption and convergence checks);
+//   - any holds those with at least one installable Also= target present in
+//     enabled (a superset of all, used for teardown, hand-over and ownership
+//     pruning so turning off a partially disabled wrapper still cleans up its
+//     remaining targets).
+//
+// systemd reports "indirect" even when those targets are disabled, so
+// distinguishing full vs partial target presence gives both clean convergence
+// and clean teardown. Missing or masked auxiliary targets are ignored when
+// other installable targets exist, matching systemctl enable; cycles and
+// static-only closures never count as enabled. Unreadable (permission denied)
+// unit files are skipped, matching EnabledUnits' alias pass.
+func IndirectEnabled(root string, dirs []string, enabled map[string]bool, candidates []string) (all, any map[string]bool, err error) {
+	root = cleanRoot(root)
+	all = map[string]bool{}
+	any = map[string]bool{}
+	seen := map[string]bool{}
+	for _, u := range candidates {
+		if u == "" || seen[u] || enabled[u] || IsTemplate(u) {
+			continue
+		}
+		seen[u] = true
+		path, st, err := unitFile(root, dirs, u)
+		if err != nil {
+			if errors.Is(err, iofs.ErrPermission) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if st != unitFound {
+			continue
+		}
+		inst, err := readInstall(path, instanceOf(u), false)
+		if err != nil {
+			if errors.Is(err, iofs.ErrPermission) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if inst.hasDirectInstall() || len(inst.also) == 0 {
+			continue
+		}
+		imp, err := DisableClosure(root, dirs, nil, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(imp.ByEnable) == 0 {
+			continue
+		}
+		allEnabled := true
+		anyEnabled := false
+		for _, target := range imp.ByEnable {
+			if enabled[target] {
+				anyEnabled = true
+			} else {
+				allEnabled = false
+			}
+		}
+		if anyEnabled {
+			any[u] = true
+		}
+		if allEnabled {
+			all[u] = true
+		}
+	}
+	return all, any, nil
 }
 
 func isDepDir(name string) bool {
@@ -766,7 +958,7 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 		}
 		if !it.start {
 			if tpl {
-				if st != unitMasked {
+				if st != unitMasked && st != unitBroken {
 					if tplSeen[u] == nil {
 						tplSeen[u] = map[string]bool{}
 					}
@@ -918,6 +1110,7 @@ type unitStatus int
 const (
 	unitNotFound unitStatus = iota
 	unitMasked
+	unitBroken
 	unitFound
 )
 
@@ -925,7 +1118,8 @@ const (
 // precedence: exact unit name across dirs, then Template(unit) across dirs if
 // not found. Stat-only: never opens file contents. A mask (/dev/null or 0-byte
 // file), broken/looping symlink, or non-regular file in a higher-priority dir
-// returns unitMasked immediately and shadows lower dirs and the template.
+// returns unitMasked or unitBroken immediately and shadows lower dirs and the
+// template.
 func unitFile(root string, dirs []string, unit string) (string, unitStatus, error) {
 	path, st, err := lookupUnit(root, dirs, unit)
 	if err != nil || st != unitNotFound {
@@ -959,8 +1153,11 @@ func lookupUnit(root string, dirs []string, name string) (string, unitStatus, er
 		}
 		if fi.Mode()&iofs.ModeSymlink != 0 {
 			resolved, rfi, devNull, rerr := resolveInRoot(root, p)
-			if devNull || isBrokenLink(rerr) {
+			if devNull {
 				return "", unitMasked, nil
+			}
+			if isBrokenLink(rerr) {
+				return "", unitBroken, nil
 			}
 			if rerr != nil {
 				return "", unitNotFound, rerr
@@ -1002,6 +1199,19 @@ func toRelInRoot(root, p string) string {
 	return p
 }
 
+func stripRootPrefix(root, p string) string {
+	if root == "/" {
+		return p
+	}
+	if p == root {
+		return "/"
+	}
+	if strings.HasPrefix(p, root+string(filepath.Separator)) {
+		return "/" + p[len(root)+1:]
+	}
+	return p
+}
+
 func fromRelInRoot(root, rel string) string {
 	rel = filepath.Clean(rel)
 	if root == "/" {
@@ -1013,33 +1223,43 @@ func fromRelInRoot(root, rel string) string {
 	return filepath.Join(root, rel)
 }
 
-func splitPath(rel string) []string {
-	rel = strings.Trim(filepath.Clean(rel), "/")
-	if rel == "" || rel == "." {
-		return nil
+func splitRawPath(p string) []string {
+	var parts []string
+	for s := range strings.SplitSeq(p, "/") {
+		if s == "" || s == "." {
+			continue
+		}
+		parts = append(parts, s)
 	}
-	return strings.Split(rel, "/")
+	return parts
 }
 
 // resolveInRoot resolves every symlink component of p inside root (up to 40
-// hops), clamping relative escapes and prefixing unprefixed absolute targets
-// with root so sandboxed roots never touch the host filesystem. Any symlink
+// hops) in filesystem order without collapsing missing/.. segments beforehand,
+// clamping relative escapes and prefixing unprefixed absolute targets with
+// root so sandboxed roots never touch the host filesystem. Any symlink
 // resolving to /dev/null (directly or via relative ..) returns devNull = true.
 func resolveInRoot(root, p string) (resolved string, info os.FileInfo, devNull bool, err error) {
 	root = cleanRoot(root)
-	rel := toRelInRoot(root, p)
-	if rel == "/dev/null" {
-		return "/dev/null", nil, true, nil
-	}
+	rel := stripRootPrefix(root, p)
 	const maxHops = 40
 	hops := 0
 	cur := "/"
-	parts := splitPath(rel)
+	wantDir := strings.HasSuffix(p, "/")
+	parts := splitRawPath(rel)
 	for len(parts) > 0 {
 		comp := parts[0]
 		parts = parts[1:]
+		if comp == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		// Match /dev/null even in sandboxed roots that don't have a /dev directory.
+		if !wantDir && cur == "/" && comp == "dev" && len(parts) == 1 && parts[0] == "null" {
+			return "/dev/null", nil, true, nil
+		}
 		nextRel := filepath.Join(cur, comp)
-		if nextRel == "/dev/null" {
+		if !wantDir && nextRel == "/dev/null" && len(parts) == 0 {
 			return "/dev/null", nil, true, nil
 		}
 		host := fromRelInRoot(root, nextRel)
@@ -1056,21 +1276,24 @@ func resolveInRoot(root, p string) (resolved string, info os.FileInfo, devNull b
 			if rerr != nil {
 				return "", nil, false, rerr
 			}
-			var targetRel string
+			if len(parts) == 0 && strings.HasSuffix(target, "/") {
+				wantDir = true
+			}
+			var targetParts []string
 			if filepath.IsAbs(target) {
-				targetRel = toRelInRoot(root, target)
+				targetParts = splitRawPath(stripRootPrefix(root, target))
+				cur = "/"
 			} else {
-				targetRel = filepath.Clean(filepath.Join(cur, target))
+				targetParts = splitRawPath(target)
 			}
-			if targetRel == "/dev/null" {
-				return "/dev/null", nil, true, nil
-			}
-			cur = "/"
-			parts = append(splitPath(targetRel), parts...)
+			parts = append(targetParts, parts...)
 			continue
 		}
 		cur = nextRel
 		if len(parts) == 0 {
+			if wantDir && !fi.IsDir() {
+				return "", nil, false, &os.PathError{Op: "stat", Path: host, Err: syscall.ENOTDIR}
+			}
 			return host, fi, false, nil
 		}
 		if !fi.IsDir() {
@@ -1081,6 +1304,9 @@ func resolveInRoot(root, p string) (resolved string, info os.FileInfo, devNull b
 	fi, lerr := os.Lstat(host)
 	if lerr != nil {
 		return "", nil, false, lerr
+	}
+	if wantDir && !fi.IsDir() {
+		return "", nil, false, &os.PathError{Op: "stat", Path: host, Err: syscall.ENOTDIR}
 	}
 	return host, fi, false, nil
 }
@@ -1094,11 +1320,66 @@ type installSection struct {
 	defaultInstance string
 }
 
+func (s installSection) hasDirectInstall() bool {
+	if len(s.wantedBy) > 0 || len(s.requiredBy) > 0 || len(s.upheldBy) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(s.alias, func(a string) bool { return a != "" })
+}
+
 func (s installSection) installableFor(unit string) bool {
 	if len(s.wantedBy) > 0 || len(s.requiredBy) > 0 || len(s.upheldBy) > 0 {
 		return true
 	}
 	return instanceOf(unit) == "" && slices.ContainsFunc(s.alias, func(a string) bool { return a != "" })
+}
+
+// hasLineContinuation reports whether s ends with an odd number of backslashes
+// (a systemd.syntax(7) continuation, rather than an escaped backslash).
+func hasLineContinuation(s string) bool {
+	n := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
+}
+
+// logicalLines joins systemd.syntax(7) backslash-continued lines, skipping
+// comment lines (including comments embedded inside a continuation).
+func logicalLines(data string) []string {
+	var lines []string
+	var buf strings.Builder
+	continuing := false
+	for raw := range strings.Lines(data) {
+		trimmed := strings.TrimRight(raw, "\r\n")
+		t := strings.TrimSpace(trimmed)
+		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+			continue
+		}
+		if !continuing && t == "" {
+			continue
+		}
+		if hasLineContinuation(trimmed) {
+			buf.WriteString(trimmed[:len(trimmed)-1])
+			buf.WriteByte(' ')
+			continuing = true
+			continue
+		}
+		if continuing {
+			buf.WriteString(trimmed)
+			lines = append(lines, strings.TrimSpace(buf.String()))
+			buf.Reset()
+			continuing = false
+		} else {
+			lines = append(lines, t)
+		}
+	}
+	if continuing {
+		if s := strings.TrimSpace(buf.String()); s != "" {
+			lines = append(lines, s)
+		}
+	}
+	return lines
 }
 
 // readInstall reads the [Install] section of path. When isTemplate is true,
@@ -1113,11 +1394,7 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 	var s installSection
 	curInst := initialInst
 	install := false
-	for line := range strings.Lines(string(data)) {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
+	for _, line := range logicalLines(string(data)) {
 		if strings.HasPrefix(line, "[") {
 			install = line == "[Install]"
 			continue

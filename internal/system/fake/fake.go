@@ -180,10 +180,12 @@ cat $(find . -type f | sort) > "$PKGDEST/$pkgname-$pkgver-$pkgrel-x86_64.pkg.tar
 // removes non-mask top-level symlinks in the unit config dir (matching real
 // systemctl disable on linked units while leaving regular files intact);
 // specifiers (%i) and DefaultInstance= are left to the real systemctl tests
-// in internal/system. Unlike real systemctl, enable does not follow Also=,
-// does not require a WantedBy= line, and creates a stub [Unit] file under
-// <root>/usr/lib/systemd/{system,user} when neither the unit nor its template
-// exists yet.
+// in internal/system. On enable, units whose existing [Install] section has
+// only Also= (no WantedBy=, RequiredBy=, UpheldBy=, or Alias=) recursively
+// enable their Also= targets without creating a link for the wrapper itself;
+// other units do not follow Also=, do not require WantedBy=, and create a stub
+// [Unit] file under <root>/usr/lib/systemd/{system,user} when neither the unit
+// nor its template exists yet.
 const systemctlScript = `#!/bin/sh
 dir=%DIR%
 printf 'systemctl %s\n' "$*" >> "$dir/log"
@@ -223,11 +225,23 @@ find_file() {
   fi
   return 1
 }
-has_file() {
-  find_file "$1" >/dev/null 2>&1
+resolve_file() {
+  p=$1
+  hops=0
+  while [ -L "$p" ] && [ "$hops" -lt 20 ]; do
+    t=$(readlink "$p")
+    case $t in
+      /dev/null) return 1 ;;
+      "$root"/*) p=$t ;;
+      /*) p="$root$t" ;;
+      *) p="$(dirname "$p")/$t" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  [ -f "$p" ] && printf '%s\n' "$p"
 }
 read_also() {
-  [ -f "$1" ] || return 0
+  rf=$(resolve_file "$1") || return 0
   awk '
     /^[ \t]*[#;]/ || /^[ \t]*$/ { next }
     /^[ \t]*\[/ { sec = $0; gsub(/^[ \t]+|[ \t]+$/, "", sec); next }
@@ -242,7 +256,43 @@ read_also() {
         }
       }
     }
-  ' "$1"
+  ' "$rf"
+}
+is_also_only() {
+  rf=$(resolve_file "$1") || return 1
+  awk '
+    /^[ \t]*[#;]/ || /^[ \t]*$/ { next }
+    /^[ \t]*\[/ { sec = $0; gsub(/^[ \t]+|[ \t]+$/, "", sec); next }
+    sec == "[Install]" {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^Also[ \t]*=/) {
+        sub(/^Also[ \t]*=[ \t]*/, "", line)
+        n = split(line, a, /[ \t]+/)
+        for (i = 1; i <= n; i++) {
+          if (a[i] != "" && index(a[i], "%") == 0) has_also = 1
+        }
+      } else if (line ~ /^(WantedBy|RequiredBy|UpheldBy|Alias)[ \t]*=/) {
+        key = line
+        sub(/[ \t]*=.*/, "", key)
+        val = line
+        sub(/^[^=]*=[ \t]*/, "", val)
+        sub(/[ \t]+$/, "", val)
+        direct[key] = (val != "")
+      }
+    }
+    END {
+      has_direct = direct["WantedBy"] || direct["RequiredBy"] || direct["UpheldBy"] || direct["Alias"]
+      exit !(has_also && !has_direct)
+    }
+  ' "$rf"
+}
+target_for() {
+  p=$1
+  case $p in
+    "$root"/*) printf '/%s\n' "${p#"$root"/}" ;;
+    *) printf '%s\n' "$p" ;;
+  esac
 }
 for u in "$@"; do
   case $u in -*) continue ;; esac
@@ -271,12 +321,74 @@ for u in "$@"; do
         printf 'fake systemctl: bare template %s\n' "$u" >&2
         exit 1
       fi
-      if ! has_file "$u" && ! has_file "$tpl"; then
-        mkdir -p "$lib"
-        printf '[Unit]\n' > "$lib/$tpl"
-      fi
-      mkdir -p "$scope/$wants"
-      ln -sfn "$target_prefix/$tpl" "$scope/$wants/$u"
+      queue="$u"
+      seen=" "
+      from_also=0
+      while [ -n "$queue" ]; do
+        cur=${queue%% *}
+        if [ "$cur" = "$queue" ]; then
+          queue=""
+        else
+          queue=${queue#"$cur "}
+        fi
+        [ -n "$cur" ] || continue
+        case $seen in *" $cur "*) continue ;; esac
+        seen="$seen$cur "
+        if [ -f "$dir/fail-enable" ] && grep -qx "$cur" "$dir/fail-enable"; then
+          exit 1
+        fi
+        cur_tpl=$cur
+        cur_bare=0
+        case $cur in
+          *@*.*)
+            crest=${cur#*@}
+            csuf=.${crest##*.}
+            if [ "$crest" = "$csuf" ]; then
+              cur_bare=1
+            else
+              cur_tpl="${cur%%@*}@${csuf}"
+            fi
+            ;;
+        esac
+        if [ "$cur_bare" = 1 ]; then
+          continue
+        fi
+        uf=$(find_file "$cur") || uf=$(find_file "$cur_tpl") || uf=""
+        if [ -n "$uf" ] && is_also_only "$uf"; then
+          from_also=1
+          for nxt in $(read_also "$uf"); do
+            case $seen in *" $nxt "*) continue ;; esac
+            if [ -n "$queue" ]; then
+              queue="$queue $nxt"
+            else
+              queue="$nxt"
+            fi
+          done
+          continue
+        fi
+        if [ -z "$uf" ]; then
+          if [ "$cur" != "$u" ]; then
+            continue
+          fi
+          mkdir -p "$lib"
+          printf '[Unit]\n' > "$lib/$cur_tpl"
+          link_target="$target_prefix/$cur_tpl"
+        else
+          link_target=$(target_for "$uf")
+        fi
+        mkdir -p "$scope/$wants"
+        ln -sfn "$link_target" "$scope/$wants/$cur"
+        if [ "$from_also" = 1 ] && [ -n "$uf" ]; then
+          for nxt in $(read_also "$uf"); do
+            case $seen in *" $nxt "*) continue ;; esac
+            if [ -n "$queue" ]; then
+              queue="$queue $nxt"
+            else
+              queue="$nxt"
+            fi
+          done
+        fi
+      done
       ;;
     disable)
       queue="$u"
@@ -552,23 +664,37 @@ func (s *System) SetUnits(user bool, units ...string) {
 		s.t.Fatal(err)
 	}
 
-	hasFile := func(name string) bool {
+	findFile := func(name string) string {
 		for _, d := range search {
-			if _, err := os.Lstat(filepath.Join(d, name)); err == nil {
-				return true
+			p := filepath.Join(d, name)
+			if _, err := os.Lstat(p); err == nil {
+				return p
 			}
 		}
-		return false
+		return ""
+	}
+	targetFor := func(p string) string {
+		if rel, ok := strings.CutPrefix(p, filepath.Clean(s.Root)+string(filepath.Separator)); ok {
+			return "/" + filepath.ToSlash(rel)
+		}
+		return p
 	}
 	for _, u := range units {
 		tpl := fakeTemplate(u)
-		if !hasFile(u) && !hasFile(tpl) {
+		uf := findFile(u)
+		if uf == "" {
+			uf = findFile(tpl)
+		}
+		linkTarget := targetPrefix + "/" + tpl
+		if uf == "" {
 			if err := os.MkdirAll(lib, 0o755); err != nil {
 				s.t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(lib, tpl), []byte("[Unit]\n"), 0o644); err != nil {
 				s.t.Fatal(err)
 			}
+		} else {
+			linkTarget = targetFor(uf)
 		}
 		wantsDir := filepath.Join(scope, wants)
 		if err := os.MkdirAll(wantsDir, 0o755); err != nil {
@@ -576,7 +702,7 @@ func (s *System) SetUnits(user bool, units ...string) {
 		}
 		link := filepath.Join(wantsDir, u)
 		_ = os.Remove(link)
-		if err := os.Symlink(targetPrefix+"/"+tpl, link); err != nil {
+		if err := os.Symlink(linkTarget, link); err != nil {
 			s.t.Fatal(err)
 		}
 	}
