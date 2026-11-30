@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1527,4 +1528,26 @@ func TestUnitAlsoRemovals(t *testing.T) {
 			t.Errorf("not-installable err = %v", err)
 		}
 	})
+}
+
+func TestLayerStepsHasTreeError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode bits")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "mod")
+	if err := os.MkdirAll(filepath.Join(dir, "home"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	st := &state.State{}
+	l := layer.NewHome(filepath.Join(root, "home"), filepath.Join(root, "state"), map[string]string{"mod": dir})
+	mods := module.Set{"mod": {Name: "mod", Dir: dir}}
+	if _, err := User(Input{Desired: []string{"mod"}, Modules: mods}, Half{State: st, Layer: l}); err == nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("User() err = %v, want permission error from HasTree", err)
+	}
 }

@@ -102,13 +102,19 @@ func (s *Stacker) tree(module string) string {
 }
 
 // HasTree reports whether module has anything for this half to deploy.
-func (s *Stacker) HasTree(module string) bool {
+func (s *Stacker) HasTree(module string) (bool, error) {
 	tree := s.tree(module)
 	if tree == "" {
-		return false
+		return false, nil
 	}
 	info, err := os.Stat(tree)
-	return err == nil && info.IsDir()
+	if err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspecting %s: %w", tree, err)
+	}
+	return info.IsDir(), nil
 }
 
 // hostPathFor maps a file inside a module tree onto the target.
@@ -552,7 +558,14 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 	if tree == "" {
 		return nil, fmt.Errorf("module %q does not exist", module)
 	}
-	if _, err := os.Stat(tree); errors.Is(err, iofs.ErrNotExist) {
+	info, err := os.Stat(tree)
+	if err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return nil, nil // nothing to deploy in this half
+		}
+		return nil, fmt.Errorf("inspecting %s: %w", tree, err)
+	}
+	if !info.IsDir() {
 		return nil, nil // nothing to deploy in this half
 	}
 
@@ -570,11 +583,11 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 	var problems []string
 	reserved := map[string]bool{}
 
-	err := walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
+	err = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if src == tree || d.IsDir() {
 			return nil
 		}
 		host, err := s.hostPathFor(tree, src)
