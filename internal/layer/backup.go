@@ -146,7 +146,13 @@ func (s *Stacker) checkBackupDirs(host string, checkOwner bool) (symlinkDir stri
 // the parent's gid (never uid) is inherited. Parent directories are fsynced.
 func (s *Stacker) ensureBackupDir(host string) error {
 	parent := filepath.Dir(host)
-	parentInfo, err := os.Lstat(parent)
+	var parentInfo os.FileInfo
+	var err error
+	if parent == filepath.Clean(s.Target) {
+		parentInfo, err = os.Stat(parent)
+	} else {
+		parentInfo, err = os.Lstat(parent)
+	}
 	if err != nil {
 		return fmt.Errorf("inspecting %q: %w", parent, err)
 	}
@@ -240,7 +246,11 @@ func (s *Stacker) pruneBackupDirs(host string) {
 		return
 	}
 	parent := filepath.Dir(host)
-	parentF, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	flags := os.O_RDONLY | syscall.O_DIRECTORY
+	if parent != filepath.Clean(s.Target) {
+		flags |= syscall.O_NOFOLLOW
+	}
+	parentF, err := os.OpenFile(parent, flags, 0)
 	if err != nil {
 		return
 	}

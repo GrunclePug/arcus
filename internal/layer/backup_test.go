@@ -672,6 +672,14 @@ func TestDeactivateRefusesReadOnlyBackupBucketBeforeRemovingLiveFile(t *testing.
 				}
 				sb.wantEntries("p", 1)
 
+				if err := sb.s.Rollback("p"); err == nil {
+					t.Fatalf("Rollback succeeded with %04o backup bucket", mode)
+				}
+				if got := sb.read("rc"); got != "from p" {
+					t.Fatalf("live rc was removed or altered by Rollback despite %04o backup bucket: %q", mode, got)
+				}
+				sb.wantEntries("p", 1)
+
 				must(t, os.Chmod(bucket, 0o755))
 				must(t, sb.deactivate("p", false))
 				if got := sb.read("rc"); got != "original" {
@@ -784,5 +792,46 @@ func TestCrashInsideForceDeactivateAndMidLoopObstruction(t *testing.T) {
 			assertSame(t, before, sb.snapshot())
 			sb.assertNoLedgers()
 		})
+	}
+}
+
+func TestSymlinkedTargetTopLevelBackupAndPrune(t *testing.T) {
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	must(t, os.MkdirAll(realHome, 0o755))
+	linkHome := filepath.Join(root, "link-home")
+	must(t, os.Symlink(realHome, linkHome))
+
+	modDir := filepath.Join(root, "modules", "shell")
+	must(t, os.MkdirAll(filepath.Join(modDir, "home"), 0o755))
+	must(t, os.WriteFile(filepath.Join(modDir, "home", ".bashrc"), []byte("from shell\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(realHome, ".bashrc"), []byte("original\n"), 0o644))
+
+	s := NewHome(linkHome, filepath.Join(root, "state"), map[string]string{"shell": modDir})
+	must(t, s.Activate(context.Background(), "shell", nil))
+
+	if data, err := os.ReadFile(filepath.Join(linkHome, ".bashrc")); err != nil || string(data) != "from shell\n" {
+		t.Fatalf(".bashrc = %q (%v), want from shell", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(linkHome, BackupDir, ".bashrc", "orig")); err != nil || string(data) != "original\n" {
+		t.Fatalf("backup = %q (%v), want original", data, err)
+	}
+
+	// Normal deactivate restores original and prunes .arcus even though linkHome is a symlink.
+	must(t, s.Deactivate(context.Background(), "shell", []string{"shell"}, false))
+	if data, err := os.ReadFile(filepath.Join(linkHome, ".bashrc")); err != nil || string(data) != "original\n" {
+		t.Fatalf("restored .bashrc = %q (%v), want original", data, err)
+	}
+	if exists(filepath.Join(linkHome, BackupDir)) {
+		t.Fatal("empty .arcus left behind under symlinked Target")
+	}
+
+	// Forced -f deactivate also succeeds under symlinked Target.
+	must(t, s.Activate(context.Background(), "shell", nil))
+	must(t, os.Remove(filepath.Join(linkHome, ".bashrc")))
+	must(t, os.WriteFile(filepath.Join(linkHome, ".bashrc"), []byte("edited\n"), 0o644))
+	must(t, s.Deactivate(context.Background(), "shell", []string{"shell"}, true))
+	if data, err := os.ReadFile(filepath.Join(linkHome, BackupDir, ".bashrc", ForeignTag)); err != nil || string(data) != "edited\n" {
+		t.Fatalf("foreign aside = %q (%v), want edited", data, err)
 	}
 }
