@@ -39,7 +39,7 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 		// Below a symlinked parent or obstructed backup dir the deployment
 		// can't be judged, and teardown refuses; the module's source can still
 		// be checked.
-		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+		if dir, affected, perr := s.checkEntryPaths(e, above, false); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 		} else if perr != nil {
 			msg, isNote := s.classifyInspect(affected, perr)
@@ -381,6 +381,8 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			changes = append(changes, Change{'-', e.Host, e.Src})
 			continue
 		}
+		relHost, rerr := filepath.Rel(s.Target, e.Host)
+		reservedHost := rerr == nil && hasBackupDirComponent(relHost)
 		info, err := os.Lstat(e.Src)
 		switch {
 		case isAbsent(err):
@@ -389,10 +391,7 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			return nil, fmt.Errorf("inspecting source %s: %w", e.Src, err)
 		case info.IsDir():
 			changes = append(changes, Change{'-', e.Host, e.Src})
-		case func() bool {
-			rel, rerr := filepath.Rel(s.Target, e.Host)
-			return rerr == nil && hasBackupDirComponent(rel)
-		}():
+		case reservedHost:
 			return nil, fmt.Errorf("%s: path uses reserved directory %q; rename it", e.Src, BackupDir)
 		case (s.copyHost(e.Host) || e.Kind == KindCopy) && !info.Mode().IsRegular():
 			return nil, fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", e.Src)

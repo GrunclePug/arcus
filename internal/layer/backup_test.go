@@ -135,9 +135,10 @@ func TestEnsureCheckAndPruneBackupDir(t *testing.T) {
 		}
 		must(t, os.Remove(backupRoot(host)))
 
-		// Symlink-to-dir at .arcus.
+		// Symlink-to-dir at .arcus containing an empty dir matching filepath.Base(host).
 		outside := filepath.Join(sb.root, "outside")
-		must(t, os.MkdirAll(outside, 0o755))
+		outsideBucket := filepath.Join(outside, filepath.Base(host))
+		must(t, os.MkdirAll(outsideBucket, 0o755))
 		must(t, os.Symlink(outside, backupRoot(host)))
 		if link, err := sb.s.checkBackupDirs(host, true); link != backupRoot(host) || err != nil {
 			t.Fatalf("checkBackupDirs(symlink .arcus) = %q, %v; want symlink hit", link, err)
@@ -145,10 +146,10 @@ func TestEnsureCheckAndPruneBackupDir(t *testing.T) {
 		if err := sb.s.ensureBackupDir(host); err == nil {
 			t.Fatal("ensureBackupDir succeeded over symlink .arcus")
 		}
-		// pruneBackupDirs never removes or follows a symlink .arcus.
+		// pruneBackupDirs never follows a symlink .arcus or removes directories inside its target.
 		sb.s.pruneBackupDirs(host)
-		if !exists(backupRoot(host)) || !exists(outside) {
-			t.Fatal("pruneBackupDirs touched symlink .arcus")
+		if !exists(backupRoot(host)) || !exists(outsideBucket) {
+			t.Fatal("pruneBackupDirs followed symlink .arcus and touched target")
 		}
 		must(t, os.Remove(backupRoot(host)))
 
@@ -261,21 +262,31 @@ func TestBackupDirObstructionsRefused(t *testing.T) {
 	})
 
 	t.Run("CheckRename refuses obstructed grouped backup", func(t *testing.T) {
-		eachHalf(t, func(t *testing.T, sb *sandbox) {
-			sb.moduleFile("old", "rc", "from old")
-			sb.moduleFile("top", "rc", "from top")
-			must(t, sb.activate("old"))
-			must(t, sb.activate("top"))
-			host := filepath.Join(sb.host, "rc")
-			must(t, os.RemoveAll(backupRoot(host)))
-			must(t, os.WriteFile(backupRoot(host), []byte("file"), 0o644))
+		for _, kind := range []string{"file", "symlink"} {
+			t.Run(kind, func(t *testing.T) {
+				eachHalf(t, func(t *testing.T, sb *sandbox) {
+					sb.moduleFile("old", "rc", "from old")
+					sb.moduleFile("top", "rc", "from top")
+					must(t, sb.activate("old"))
+					must(t, sb.activate("top"))
+					host := filepath.Join(sb.host, "rc")
+					obstruct(t, sb, backupRoot(host), kind)
 
-			oldDir := sb.s.Dirs["old"]
-			newDir := filepath.Join(filepath.Dir(oldDir), "new")
-			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "not a directory") {
-				t.Fatalf("CheckRename err = %v, want not-a-directory refusal", err)
-			}
-		})
+					oldDir := sb.s.Dirs["old"]
+					newDir := filepath.Join(filepath.Dir(oldDir), "new")
+					err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack)
+					if err == nil {
+						t.Fatalf("CheckRename succeeded with %s obstructing .arcus", kind)
+					}
+					if kind == "file" && !strings.Contains(err.Error(), "not a directory") {
+						t.Fatalf("CheckRename err = %v, want not-a-directory refusal", err)
+					}
+					if kind == "symlink" && !strings.Contains(err.Error(), "is a symlink") {
+						t.Fatalf("CheckRename err = %v, want symlink refusal", err)
+					}
+				})
+			})
+		}
 	})
 }
 
@@ -580,4 +591,198 @@ func TestDanglingBackupsDualLayoutAndForeignAsides(t *testing.T) {
 			t.Fatalf("got dangling=%v foreign=%v, want empty", dangling, foreign)
 		}
 	})
+}
+
+func TestPruneDoesNotFollowSymlinkedArcusOnDeactivate(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		// Entry with no backup (e.Backup == ""): Deactivate still runs
+		// pruneBackupDirs and must never follow sub/.arcus -> outside to
+		// remove outside/rc.
+		sb.moduleFile("p", "sub/rc", "from p")
+		must(t, sb.activate("p"))
+
+		outside := filepath.Join(sb.root, "outside")
+		outsideChild := filepath.Join(outside, "rc")
+		must(t, os.MkdirAll(outsideChild, 0o755))
+		must(t, os.Symlink(outside, filepath.Join(sb.host, "sub", BackupDir)))
+
+		must(t, sb.deactivate("p", false))
+		if !exists(outsideChild) {
+			t.Fatal("Deactivate pruned empty directory through symlinked .arcus")
+		}
+		if !exists(filepath.Join(sb.host, "sub", BackupDir)) {
+			t.Fatal("Deactivate removed symlinked .arcus")
+		}
+		sb.assertNoLedgers()
+	})
+}
+
+func TestSystemTeardownAndRollbackRefuseWritableBackupDir(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	sb.hostFile("rc", "original")
+	sb.moduleFile("p", "rc", "from p")
+	must(t, sb.activate("p"))
+
+	arcusDir := filepath.Join(sb.host, BackupDir)
+	must(t, os.Chmod(arcusDir, 0o775))
+	t.Cleanup(func() { _ = os.Chmod(arcusDir, 0o755) })
+
+	for _, force := range []bool{false, true} {
+		if err := sb.deactivate("p", force); err == nil || !strings.Contains(err.Error(), "group/world writable") {
+			t.Fatalf("Deactivate(force=%v) on 0775 .arcus err = %v", force, err)
+		}
+		sb.wantEntries("p", 1)
+	}
+	if err := sb.s.Rollback("p"); err == nil || !strings.Contains(err.Error(), "group/world writable") {
+		t.Fatalf("Rollback on 0775 .arcus err = %v", err)
+	}
+	sb.wantEntries("p", 1)
+	if got := sb.read("rc"); got != "from p" {
+		t.Fatalf("live file changed on refusal: %q", got)
+	}
+
+	must(t, os.Chmod(arcusDir, 0o755))
+	must(t, sb.deactivate("p", false))
+	if got := sb.read("rc"); got != "original" {
+		t.Fatalf("rc = %q, want original", got)
+	}
+	sb.assertNoLedgers()
+}
+
+func TestDeactivateRefusesReadOnlyBackupBucketBeforeRemovingLiveFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode bits")
+	}
+	for _, mode := range []os.FileMode{0o555, 0o300} {
+		t.Run(mode.String(), func(t *testing.T) {
+			eachHalf(t, func(t *testing.T, sb *sandbox) {
+				sb.hostFile("rc", "original")
+				sb.moduleFile("p", "rc", "from p")
+				must(t, sb.activate("p"))
+
+				bucket := filepath.Join(sb.host, BackupDir, "rc")
+				must(t, os.Chmod(bucket, mode))
+				t.Cleanup(func() { _ = os.Chmod(bucket, 0o755) })
+
+				if err := sb.deactivate("p", false); err == nil {
+					t.Fatalf("Deactivate succeeded with %04o backup bucket", mode)
+				}
+				if got := sb.read("rc"); got != "from p" {
+					t.Fatalf("live rc was removed or altered despite %04o backup bucket: %q", mode, got)
+				}
+				sb.wantEntries("p", 1)
+
+				must(t, os.Chmod(bucket, 0o755))
+				must(t, sb.deactivate("p", false))
+				if got := sb.read("rc"); got != "original" {
+					t.Fatalf("rc = %q, want original restored", got)
+				}
+				sb.assertNoLedgers()
+			})
+		})
+	}
+}
+
+func TestSameHostMixedLegacyOriginalUnderGroupedUpperBackup(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("h", "ORIGINAL")
+		sb.moduleFile("a", "h", "from a")
+		sb.moduleFile("b", "h", "from b")
+		before := sb.snapshot()
+
+		must(t, sb.activate("a"))
+		// Rewrite a's backup to a pre-0.17.0 legacy sidecar h.orig.
+		aL, err := sb.s.LoadLedger("a")
+		must(t, err)
+		legacy := filepath.Join(sb.host, "h.orig")
+		must(t, os.Rename(aL.Entries[0].Backup, legacy))
+		sb.s.pruneBackupDirs(aL.Entries[0].Host)
+		aL.Entries[0].Backup = legacy
+		must(t, sb.s.saveLedger(aL))
+
+		// Stack b on top of the SAME host path h -> grouped .arcus/h/a.
+		must(t, sb.activate("b"))
+		if got := sb.read(".arcus/h/a"); got != "from a" {
+			t.Fatalf(".arcus/h/a = %q, want from a", got)
+		}
+
+		// Deactivate a first: splices legacy h.orig into b and removes .arcus/h/a + empty .arcus.
+		must(t, sb.deactivate("a", false))
+		if exists(filepath.Join(sb.host, BackupDir)) {
+			t.Fatal("empty .arcus left behind after splicing out grouped upper backup")
+		}
+		if got := sb.read("h"); got != "from b" {
+			t.Fatalf("h = %q, want from b", got)
+		}
+
+		// Deactivate b: restores legacy h.orig back to h.
+		must(t, sb.deactivate("b", false))
+		assertSame(t, before, sb.snapshot())
+		sb.assertNoLedgers()
+	})
+}
+
+func TestCrashInsideForceDeactivateAndMidLoopObstruction(t *testing.T) {
+	for _, h := range halves {
+		t.Run(h.name+"/force-deactivate-crash-points", func(t *testing.T) {
+			for n := 1; ; n++ {
+				sb := newSandbox(t, h)
+				sb.hostFile("fresh", "ORIGINAL")
+				sb.moduleFile("a", "fresh", "from a")
+				must(t, sb.activate("a"))
+				must(t, os.Remove(filepath.Join(sb.host, "fresh")))
+				sb.hostFile("fresh", "USER EDIT")
+
+				crashed, err := runUntilCrash(sb, n, func() error { return sb.deactivate("a", true) })
+				must(t, err)
+				if !crashed {
+					if n == 1 {
+						t.Fatal("no crash points hit")
+					}
+					break
+				}
+				must(t, sb.deactivate("a", true))
+				if got := sb.read("fresh"); got != "ORIGINAL" {
+					t.Fatalf("crash %d: fresh = %q, want ORIGINAL", n, got)
+				}
+				if got := sb.read(".arcus/fresh/foreign"); got != "USER EDIT" {
+					t.Fatalf("crash %d: foreign aside = %q, want USER EDIT", n, got)
+				}
+				if exists(filepath.Join(sb.host, ".arcus/fresh/foreign.1")) {
+					t.Fatalf("crash %d: duplicate foreign.1 aside created on retry", n)
+				}
+				sb.assertNoLedgers()
+			}
+		})
+
+		t.Run(h.name+"/activate-mid-loop-backup-obstruction-rolls-back", func(t *testing.T) {
+			sb := newSandbox(t, h)
+			sb.hostFile("dir1/f1", "orig 1")
+			sb.hostFile("dir2/f2", "orig 2")
+			sb.moduleFile("p", "dir1/f1", "from p 1")
+			sb.moduleFile("p", "dir2/f2", "from p 2")
+			before := sb.snapshot()
+
+			// Obstruct dir2/.arcus right after dir1/f1 is deployed (mid-loop).
+			dir2Arcus := filepath.Join(sb.host, "dir2", BackupDir)
+			obstructed := false
+			sb.s.crashHook = func() {
+				if !obstructed && exists(filepath.Join(sb.host, "dir1", BackupDir, "f1", "orig")) {
+					obstructed = true
+					_ = os.WriteFile(dir2Arcus, []byte("mid-loop blocker"), 0o644)
+				}
+			}
+			err := sb.activate("p")
+			sb.s.crashHook = nil
+			if !obstructed {
+				t.Fatal("mid-loop hook never fired")
+			}
+			if err == nil || !strings.Contains(err.Error(), "not a directory") {
+				t.Fatalf("Activate err = %v, want mid-loop not-a-directory refusal", err)
+			}
+			must(t, os.Remove(dir2Arcus))
+			assertSame(t, before, sb.snapshot())
+			sb.assertNoLedgers()
+		})
+	}
 }

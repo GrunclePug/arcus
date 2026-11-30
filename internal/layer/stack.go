@@ -1103,7 +1103,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
-		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+		if dir, affected, perr := s.checkEntryPaths(e, above, s.Copy); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
@@ -1115,14 +1115,38 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 			lookupErrs = append(lookupErrs, perr.Error())
 			continue
 		}
+		if st.finished {
+			continue
+		}
+		if st.remove || st.cache || (st.foreign && force) {
+			if werr := verifyRenameDir(st.loc); werr != nil {
+				lookupErrs = append(lookupErrs, werr.Error())
+				continue
+			}
+		}
 		if st.next == nil && e.Backup != "" {
-			if _, berr := statExists(e.Backup); berr != nil {
+			backupExists, berr := statExists(e.Backup)
+			if berr != nil {
 				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
 				continue
+			}
+			if backupExists && !(st.foreign && !force) {
+				if werr := verifyRenameDir(e.Backup); werr != nil {
+					lookupErrs = append(lookupErrs, werr.Error())
+					continue
+				}
+				if werr := verifyRenameDir(e.Host); werr != nil {
+					lookupErrs = append(lookupErrs, werr.Error())
+					continue
+				}
 			}
 		}
 		if st.foreign {
 			if force {
+				if s.OwnData(backupRoot(e.Host)) {
+					lookupErrs = append(lookupErrs, fmt.Sprintf("%s: refusing to place backups inside arcus's own data", backupRoot(e.Host)))
+					continue
+				}
 				if dir, berr := s.checkBackupDirs(e.Host, s.Copy); dir != "" {
 					symlinkHits = append(symlinkHits, symlinkHit{dir, backupBucket(e.Host)})
 					continue
@@ -1130,7 +1154,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 					lookupErrs = append(lookupErrs, berr.Error())
 					continue
 				}
-				if werr := VerifyWritePrivilege(backupPath(e.Host, ForeignTag)); werr != nil {
+				if werr := verifyExistingDirForRename(backupPath(e.Host, ForeignTag)); werr != nil {
 					lookupErrs = append(lookupErrs, werr.Error())
 					continue
 				}
@@ -1178,7 +1202,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 
 func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool) error {
 	e := l.Entries[idx]
-	if dir, affected, err := s.checkEntryPaths(e, above); dir != "" {
+	if dir, affected, err := s.checkEntryPaths(e, above, s.Copy); dir != "" {
 		return errors.New(formatSymlinkGroups([]symlinkHit{{dir, affected}}, teardownSymlinkAdvice)[0])
 	} else if err != nil {
 		return err
@@ -1449,7 +1473,7 @@ func (s *Stacker) Rollback(module string) error {
 	for i := len(l.Entries) - 1; i >= 0; i-- {
 		e := l.Entries[i]
 		// Before planStep, whose view through a symlink or obstructed .arcus can't be trusted.
-		if dir, affected, perr := s.checkEntryPaths(e, nil); dir != "" {
+		if dir, affected, perr := s.checkEntryPaths(e, nil, s.Copy); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
@@ -1498,6 +1522,37 @@ func verifyRenameDir(path string) error {
 		return fmt.Errorf("opening %q for fsync: %w", dir, err)
 	}
 	return d.Close()
+}
+
+// verifyExistingDirForRename checks write+exec and fsync readability on the
+// nearest existing ancestor directory of path (used when intermediate backup
+// directories may not exist yet).
+func verifyExistingDirForRename(path string) error {
+	if err := VerifyWritePrivilege(path); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("cannot place %q: ancestor %q is not a directory", path, dir)
+			}
+			d, oerr := os.Open(dir)
+			if oerr != nil {
+				return fmt.Errorf("opening %q for fsync: %w", dir, oerr)
+			}
+			return d.Close()
+		}
+		if !errors.Is(err, iofs.ErrNotExist) {
+			return fmt.Errorf("inspecting %q: %w", dir, err)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return err
+		}
+		dir = parent
+	}
 }
 
 // sameRenamedLedger reports whether newL is the exact result of renaming oldL
@@ -1668,7 +1723,7 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 		if e.Kind != KindLink {
 			continue
 		}
-		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+		if dir, affected, perr := s.checkEntryPaths(e, above, s.Copy); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
