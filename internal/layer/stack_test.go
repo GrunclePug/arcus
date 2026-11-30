@@ -172,7 +172,7 @@ func TestSingleLayerRoundTrip(t *testing.T) {
 		if got := sb.read("foot/foot.ini"); got != "from A" {
 			t.Fatalf("foot.ini = %q", got)
 		}
-		if got := sb.read("foot/foot.ini.orig"); got != "host original" {
+		if got := sb.read("foot/.arcus/foot.ini/orig"); got != "host original" {
 			t.Fatalf("backup = %q", got)
 		}
 
@@ -330,8 +330,8 @@ func TestPreexistingOrigFileIsNotConfused(t *testing.T) {
 }
 
 // A file edited after deployment blocks teardown; -f moves it to
-// <path>.arcus-foreign and never deletes it. For the system half this is also
-// "a changed hash blocks teardown" (same-size edit).
+// <dir>/.arcus/<file>/foreign and never deletes it. For the system half this
+// is also "a changed hash blocks teardown" (same-size edit).
 func TestForeignModificationIsProtected(t *testing.T) {
 	eachHalf(t, func(t *testing.T, sb *sandbox) {
 		sb.hostFile("g.cfg", "ORIGINAL")
@@ -346,7 +346,7 @@ func TestForeignModificationIsProtected(t *testing.T) {
 		if !errors.Is(err, ErrForeign) {
 			t.Fatalf("want ErrForeign, got %v", err)
 		}
-		if sb.read("g.cfg") != "BBBB" || sb.read("g.cfg.orig") != "ORIGINAL" {
+		if sb.read("g.cfg") != "BBBB" || sb.read(".arcus/g.cfg/orig") != "ORIGINAL" {
 			t.Fatal("refused teardown must not change anything")
 		}
 
@@ -354,8 +354,8 @@ func TestForeignModificationIsProtected(t *testing.T) {
 		if sb.read("g.cfg") != "ORIGINAL" {
 			t.Errorf("original not restored: %q", sb.read("g.cfg"))
 		}
-		if sb.read("g.cfg.arcus-foreign") != "BBBB" {
-			t.Errorf("user edit not preserved: %q", sb.read("g.cfg.arcus-foreign"))
+		if sb.read(".arcus/g.cfg/foreign") != "BBBB" {
+			t.Errorf("user edit not preserved: %q", sb.read(".arcus/g.cfg/foreign"))
 		}
 		if len(sb.warns) == 0 {
 			t.Error("moving a file aside must warn")
@@ -459,6 +459,10 @@ func (sb *sandbox) assertLedgerCovers(before, pristine map[string]string) {
 		must(sb.t, err)
 		for _, e := range l.Entries {
 			known[e.Host], known[e.Backup] = true, true
+			if e.Backup != "" {
+				known[backupRoot(e.Host)] = true
+				known[backupBucket(e.Host)] = true
+			}
 		}
 		for _, d := range l.CreatedDirs {
 			known[d] = true
@@ -672,8 +676,8 @@ func TestRenameRelinksAndRetagsBackups(t *testing.T) {
 		must(t, sb.activate("old"))
 		must(t, sb.activate("oldx"))
 		must(t, sb.activate("top"))
-		if sb.read("f.old") != "old" || sb.read("g.oldx") != "oldx" {
-			t.Fatalf("expected backups tagged with owner, got %q, %q", sb.read("f.old"), sb.read("g.oldx"))
+		if sb.read(".arcus/f/old") != "old" || sb.read(".arcus/g/oldx") != "oldx" {
+			t.Fatalf("expected backups tagged with owner, got %q, %q", sb.read(".arcus/f/old"), sb.read(".arcus/g/oldx"))
 		}
 
 		oldDir, newDir := sb.s.Dirs["old"], filepath.Join(sb.profDir, "new")
@@ -683,11 +687,11 @@ func TestRenameRelinksAndRetagsBackups(t *testing.T) {
 		must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
 		sb.stack = []string{"new", "oldx", "top"}
 
-		if sb.read("f.new") != "old" {
-			t.Errorf("backup not retagged / relinked: %q", sb.read("f.new"))
+		if sb.read(".arcus/f/new") != "old" {
+			t.Errorf("backup not retagged / relinked: %q", sb.read(".arcus/f/new"))
 		}
-		if sb.read("g.oldx") != "oldx" {
-			t.Errorf("unrelated backup g.oldx was touched: %q", sb.read("g.oldx"))
+		if sb.read(".arcus/g/oldx") != "oldx" {
+			t.Errorf("unrelated backup .arcus/g/oldx was touched: %q", sb.read(".arcus/g/oldx"))
 		}
 		must(t, sb.deactivate("new", false))
 		must(t, sb.deactivate("top", false))
@@ -1293,8 +1297,8 @@ func TestRemovingDirsLeavesOtherThingsAlone(t *testing.T) {
 		sb.moduleFile("c", "foo", "from c")
 		must(t, sb.activate("c"))
 		must(t, sb.s.Release())
-		if got, orig := sb.read("foo"), sb.read("foo.orig"); got != "from c" || orig != "user data" {
-			t.Errorf("foo = %q, foo.orig = %q", got, orig)
+		if got, orig := sb.read("foo"), sb.read(".arcus/foo/orig"); got != "from c" || orig != "user data" {
+			t.Errorf("foo = %q, .arcus/foo/orig = %q", got, orig)
 		}
 		must(t, sb.deactivate("c", false))
 		if got := sb.read("foo"); got != "user data" {
@@ -1522,8 +1526,8 @@ func TestTeardownRefusesASymlinkedParentWithAnEdit(t *testing.T) {
 		if got := sb.read("foo/rc"); got != "original" {
 			t.Fatalf("rc = %q, want the original back", got)
 		}
-		if got := sb.read("foo/rc.arcus-foreign"); got != "edited" {
-			t.Fatalf("rc.arcus-foreign = %q, want the edit kept", got)
+		if got := sb.read("foo/.arcus/rc/foreign"); got != "edited" {
+			t.Fatalf("foo/.arcus/rc/foreign = %q, want the edit kept", got)
 		}
 	})
 }
@@ -1755,7 +1759,7 @@ func TestTeardownRefusesLookupError(t *testing.T) {
 		sb.hostFile("conf", "original")
 		sb.moduleFile("p", "conf", "from p")
 		must(t, sb.activate("p"))
-		must(t, os.Remove(filepath.Join(sb.host, "conf.orig")))
+		must(t, os.Remove(filepath.Join(sb.host, ".arcus/conf/orig")))
 		conf := filepath.Join(sb.host, "conf")
 		must(t, os.Chmod(conf, 0))
 		t.Cleanup(func() { _ = os.Chmod(conf, 0o644) })
@@ -1833,8 +1837,8 @@ func TestRenameRefusesSymlinkedParent(t *testing.T) {
 			delete(sb.s.Dirs, "old")
 			must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
 			sb.stack[0] = "new"
-			if !exists(filepath.Join(sb.host, "foo/rc.new")) {
-				t.Fatal("backup was not renamed to .new")
+			if !exists(filepath.Join(sb.host, "foo/.arcus/rc/new")) {
+				t.Fatal("backup was not renamed to .arcus/rc/new")
 			}
 		})
 	})
@@ -1861,13 +1865,19 @@ func TestRenameRefusesSymlinkedParent(t *testing.T) {
 
 	t.Run("overlong arcus-tmp path caught in CheckRename", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
-		// 244 bytes: legal with ".arcus-tmp" (254) and ".old" (248),
-		// but ".old.arcus-tmp" (258) exceeds NAME_MAX.
+		// Legacy sidecar backup at 248 bytes (<244>.old): legal on its own,
+		// but "<244>.old.arcus-tmp" (258) exceeds NAME_MAX.
 		longName := strings.Repeat("a", 244)
 		sb.moduleFile("old", longName, "from old")
 		sb.moduleFile("top", longName, "from top")
 		must(t, sb.activate("old"))
 		must(t, sb.activate("top"))
+		topL, err := sb.s.LoadLedger("top")
+		must(t, err)
+		legacy := filepath.Join(sb.host, longName+".old")
+		must(t, os.Rename(topL.Entries[0].Backup, legacy))
+		topL.Entries[0].Backup = legacy
+		must(t, sb.s.saveLedger(topL))
 
 		oldDir := sb.s.Dirs["old"]
 		newDir := filepath.Join(filepath.Dir(oldDir), "new")
@@ -2046,8 +2056,8 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			if got := sb.read("foo.orig/rc"); got != "rc from p" {
 				t.Fatalf("foo.orig/rc = %q", got)
 			}
-			if target, err := os.Readlink(filepath.Join(sb.host, "foo.orig.1")); err != nil || target != outside {
-				t.Fatalf("backup foo.orig.1 = %q (%v), want symlink to %s", target, err, outside)
+			if target, err := os.Readlink(filepath.Join(sb.host, ".arcus/foo/orig")); err != nil || target != outside {
+				t.Fatalf("backup .arcus/foo/orig = %q (%v), want symlink to %s", target, err, outside)
 			}
 			if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
 				t.Fatalf("DanglingBackups = %v (%v), want empty", dangling, err)
@@ -2057,7 +2067,7 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			if target, err := os.Readlink(filepath.Join(sb.host, "foo")); err != nil || target != outside {
 				t.Fatalf("restored foo = %q (%v), want symlink to %s", target, err, outside)
 			}
-			if exists(filepath.Join(sb.host, "foo.orig")) || exists(filepath.Join(sb.host, "foo.orig.1")) {
+			if exists(filepath.Join(sb.host, "foo.orig")) || exists(filepath.Join(sb.host, ".arcus")) {
 				t.Fatal("leftovers remain after deactivate")
 			}
 			sb.assertNoLedgers()
@@ -2077,8 +2087,8 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			if got := sb.read("foo.orig"); got != "orig from p" {
 				t.Fatalf("foo.orig = %q", got)
 			}
-			if got := sb.read("foo.orig.1"); got != "original" {
-				t.Fatalf("foo.orig.1 = %q", got)
+			if got := sb.read(".arcus/foo/orig"); got != "original" {
+				t.Fatalf(".arcus/foo/orig = %q", got)
 			}
 			if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
 				t.Fatalf("DanglingBackups = %v (%v), want empty", dangling, err)
@@ -2096,18 +2106,18 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			sb.hostFile("foo", "old orig")
 			sb.moduleFile("a", "foo", "from a")
 			must(t, sb.activate("a"))
-			// Remove a's deployment and its recorded backup foo.orig from disk,
+			// Remove a's deployment and its recorded backup .arcus/foo/orig from disk,
 			// then activate b without a in below (e.g. a is an orphan ledger)
-			// so b's ownerTag is "orig" and would otherwise reuse foo.orig.
+			// so b's ownerTag is "orig" and would otherwise reuse .arcus/foo/orig.
 			must(t, os.Remove(filepath.Join(sb.host, "foo")))
-			must(t, os.Remove(filepath.Join(sb.host, "foo.orig")))
+			must(t, os.Remove(filepath.Join(sb.host, ".arcus/foo/orig")))
 			sb.hostFile("foo", "new host")
 			sb.moduleFile("b", "foo", "from b")
 			must(t, sb.s.Activate(context.Background(), "b", nil))
 
 			l, err := sb.s.LoadLedger("b")
 			must(t, err)
-			if l.Entries[0].Backup == filepath.Join(sb.host, "foo.orig") {
+			if l.Entries[0].Backup == filepath.Join(sb.host, ".arcus/foo/orig") {
 				t.Fatalf("b reused backup path %s still referenced by a's ledger", l.Entries[0].Backup)
 			}
 		})
@@ -2434,17 +2444,32 @@ func TestSourceLookupErrors(t *testing.T) {
 }
 
 func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
+	// moveBackupToLegacy rewrites a module's recorded backup to a pre-0.17.0
+	// sidecar path (and removes any empty .arcus dirs left behind) so legacy
+	// cross-layer backup collision checks remain covered under the grouped layout.
+	moveBackupToLegacy := func(t *testing.T, sb *sandbox, mod string, legacyRel string) string {
+		t.Helper()
+		l, err := sb.s.LoadLedger(mod)
+		must(t, err)
+		dst := filepath.Join(sb.host, legacyRel)
+		must(t, os.Rename(l.Entries[0].Backup, dst))
+		sb.s.pruneBackupDirs(l.Entries[0].Host)
+		l.Entries[0].Backup = dst
+		must(t, sb.s.saveLedger(l))
+		return dst
+	}
+
 	t.Run("exact path collision refused and backup stays intact", func(t *testing.T) {
 		eachHalf(t, func(t *testing.T, sb *sandbox) {
 			sb.hostFile("foo", "host original")
 			sb.moduleFile("a", "foo", "from a")
 			must(t, sb.activate("a"))
+			backup := moveBackupToLegacy(t, sb, "a", "foo.orig")
 			before := sb.snapshot()
 			aLedger, err := os.ReadFile(sb.s.ledgerPath("a"))
 			must(t, err)
 
 			sb.moduleFile("b", "foo.orig", "from b")
-			backup := filepath.Join(sb.host, "foo.orig")
 
 			if _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
 				t.Fatalf("Preview err = %v, want backup collision naming a without removal advice", err)
@@ -2477,10 +2502,10 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 
 			sb.moduleFile("a", "foo", "from a")
 			must(t, sb.activate("a"))
+			backup := moveBackupToLegacy(t, sb, "a", "foo.orig")
 			before := sb.snapshot()
 
 			sb.moduleFile("b", "foo.orig/rc", "from b")
-			backup := filepath.Join(sb.host, "foo.orig")
 			for name, err := range map[string]error{
 				"Preview":  func() error { _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); return err }(),
 				"Activate": sb.activate("b"),
@@ -2523,15 +2548,16 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 			sb.hostFile("foo", "host original")
 			sb.moduleFile("a", "foo", "from a")
 			must(t, sb.activate("a"))
+			moveBackupToLegacy(t, sb, "a", "foo.orig")
 
-			// Normal stacking over foo still works.
+			// Normal stacking over foo still works (using grouped backup .arcus/foo/a).
 			sb.moduleFile("top", "foo", "from top")
 			must(t, sb.activate("top"))
-			if !exists(filepath.Join(sb.host, "foo.a")) {
-				t.Fatal("normal stacking did not back up a's file as foo.a")
+			if !exists(filepath.Join(sb.host, ".arcus/foo/a")) {
+				t.Fatal("normal stacking did not back up a's file as .arcus/foo/a")
 			}
 
-			// Even if a is omitted from activeStack (orphan), b cannot deploy onto foo.orig.
+			// Even if a is omitted from activeStack (orphan), b cannot deploy onto a's legacy backup foo.orig.
 			sb.moduleFile("b", "foo.orig", "from b")
 			if err := sb.s.Activate(context.Background(), "b", nil); err == nil || !strings.Contains(err.Error(), "kept by a") {
 				t.Fatalf("Activate onto orphan backup err = %v, want backup collision naming a", err)
@@ -2547,6 +2573,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 
 			sb.moduleFile("a", "foo", "from a")
 			must(t, sb.activate("a"))
+			moveBackupToLegacy(t, sb, "a", "foo.orig")
 
 			// Turning a off frees foo.orig (even though it's currently a symlink on disk).
 			sb.moduleFile("b", "foo.orig/rc", "from b")
@@ -2558,10 +2585,11 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 				t.Fatalf("Preview entries = %+v, want single clean deploy with no backup", entries)
 			}
 
-			// Add c on top of a on foo (c backs up a's file as foo.a).
+			// Add c on top of a on foo (with legacy backup foo.a).
 			// Now turning only a off splices foo.orig into c and removes foo.a.
 			sb.moduleFile("c", "foo", "from c")
 			must(t, sb.activate("c"))
+			moveBackupToLegacy(t, sb, "c", "foo.a")
 
 			if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "kept by c") || strings.Contains(err.Error(), "remove it first") {
 				t.Fatalf("Preview with spliced backup err = %v, want collision naming c", err)
@@ -2582,7 +2610,8 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		sb.moduleFile("a", "foo", "from a")
 		sb.moduleFile("c", "foo", "from c")
 		must(t, sb.activate("a")) // no backup
-		must(t, sb.activate("c")) // backs up a's file as foo.a
+		must(t, sb.activate("c"))
+		moveBackupToLegacy(t, sb, "c", "foo.a")
 
 		sb.moduleFile("b", "foo.a", "from b")
 		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err != nil {
@@ -2597,7 +2626,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		sb.moduleFile("a", "foo", "from a")
 		must(t, sb.activate("a")) // no backup
 
-		// c stacks a symlink-to-dir over a's foo (backing up a's foo as foo.a).
+		// c stacks a symlink-to-dir over a's foo (backing up a's foo as .arcus/foo/a).
 		cFoo := filepath.Join(sb.module("c"), "home/etc/foo")
 		must(t, os.MkdirAll(filepath.Dir(cFoo), 0o755))
 		must(t, os.Symlink(outside, cFoo))
@@ -2612,8 +2641,8 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 			t.Fatalf("Preview through surviving upper symlink err = %v, want symlink refusal", err)
 		}
 
-		// On a clean swap where a backed up bar -> bar.orig, Preview for a new module
-		// replacing bar reuses departing bar.orig instead of advertising bar.orig.1.
+		// On a clean swap where a backed up bar -> .arcus/bar/orig, Preview for a new module
+		// replacing bar reuses departing .arcus/bar/orig instead of advertising orig.1.
 		sb2 := newSandbox(t, halves[0])
 		sb2.hostFile("bar", "host original")
 		sb2.moduleFile("a", "bar", "from a")
@@ -2621,25 +2650,34 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		sb2.moduleFile("b", "bar", "from b")
 		entries, err := sb2.s.Preview("b", nil, sb2.stack, nil, map[string]bool{"a": true})
 		must(t, err)
-		wantBackup := filepath.Join(sb2.host, "bar.orig")
+		wantBackup := filepath.Join(sb2.host, ".arcus/bar/orig")
 		if len(entries) != 1 || entries[0].Backup != wantBackup {
 			t.Fatalf("Preview swap backup = %+v, want %q", entries, wantBackup)
 		}
 	})
 
 	t.Run("Pass 2 avoids other ledgers' host paths and symlink-aliased backups", func(t *testing.T) {
-		// Missing host file recorded in another ledger is still reserved in Pass 2.
+		// Missing host file recorded in another ledger (e.g. a pre-0.17.0
+		// ledger whose host path sits at .arcus/foo/orig) is still reserved in Pass 2.
 		sb := newSandbox(t, halves[0])
-		sb.moduleFile("a", "foo.orig", "from a")
-		must(t, sb.activate("a"))
-		must(t, os.Remove(filepath.Join(sb.host, "foo.orig")))
+		must(t, sb.s.saveLedger(&Ledger{
+			Version: LedgerVersion,
+			Module:  "a",
+			Status:  StatusActive,
+			Entries: []Entry{{
+				Host: filepath.Join(sb.host, ".arcus/foo/orig"),
+				Src:  filepath.Join(sb.module("a"), "home/etc/.arcus/foo/orig"),
+				Kind: KindLink,
+			}},
+		}))
+		sb.stack = []string{"a"}
 		sb.hostFile("foo", "host original")
 		sb.moduleFile("b", "foo", "from b")
 		must(t, sb.activate("b"))
 		l, err := sb.s.LoadLedger("b")
 		must(t, err)
-		if want := filepath.Join(sb.host, "foo.orig.1"); len(l.Entries) != 1 || l.Entries[0].Backup != want {
-			t.Fatalf("b backup = %+v, want %q (skipping a's recorded host foo.orig)", l.Entries, want)
+		if want := filepath.Join(sb.host, ".arcus/foo/orig.1"); len(l.Entries) != 1 || l.Entries[0].Backup != want {
+			t.Fatalf("b backup = %+v, want %q (skipping a's recorded host .arcus/foo/orig)", l.Entries, want)
 		}
 
 		// Symlink-aliased recorded backup missing from disk is still reserved in Pass 2.
@@ -2650,15 +2688,15 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		realDir := filepath.Join(sb2.host, "real")
 		must(t, os.Rename(filepath.Join(sb2.host, "alias"), realDir))
 		must(t, os.Symlink(realDir, filepath.Join(sb2.host, "alias")))
-		must(t, os.Remove(filepath.Join(realDir, "foo.orig")))
+		must(t, os.Remove(filepath.Join(realDir, ".arcus/foo/orig")))
 
 		sb2.hostFile("real/foo", "new original")
 		sb2.moduleFile("b", "real/foo", "from b")
 		must(t, sb2.activate("b"))
 		l2, err := sb2.s.LoadLedger("b")
 		must(t, err)
-		if want := filepath.Join(sb2.host, "real/foo.orig.1"); len(l2.Entries) != 1 || l2.Entries[0].Backup != want {
-			t.Fatalf("b aliased backup = %+v, want %q (avoiding a's alias/foo.orig)", l2.Entries, want)
+		if want := filepath.Join(sb2.host, "real/.arcus/foo/orig.1"); len(l2.Entries) != 1 || l2.Entries[0].Backup != want {
+			t.Fatalf("b aliased backup = %+v, want %q (avoiding a's alias/.arcus/foo/orig)", l2.Entries, want)
 		}
 	})
 }
@@ -2734,7 +2772,7 @@ func TestAuditReportsVisibleModeDriftOnUnreadableCopy(t *testing.T) {
 	conf := filepath.Join(sb.host, "app.conf")
 	must(t, os.Chmod(conf, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(conf, 0o644) })
-	must(t, os.Remove(filepath.Join(sb.host, "app.conf.orig")))
+	must(t, os.Remove(filepath.Join(sb.host, ".arcus/app.conf/orig")))
 
 	findings, notes, err := sb.s.Audit("p", sb.stack)
 	must(t, err)

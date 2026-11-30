@@ -94,10 +94,10 @@ func isLegacyForeignAside(host, path string, tags map[string]bool) bool {
 // directories are allowed. A symlink obstruction is returned as symlinkDir so
 // callers can group it with parentLink hits.
 func (s *Stacker) checkBackupDirs(host string, checkOwner bool) (symlinkDir string, err error) {
-	for _, dir := range []string{backupRoot(host), backupBucket(host)} {
+	for i, dir := range []string{backupRoot(host), backupBucket(host)} {
 		info, lerr := os.Lstat(dir)
 		if lerr != nil {
-			if errors.Is(lerr, iofs.ErrNotExist) {
+			if errors.Is(lerr, iofs.ErrNotExist) || (i == 0 && errors.Is(lerr, syscall.ENOTDIR)) {
 				return "", nil
 			}
 			if errors.Is(lerr, syscall.ENOTDIR) {
@@ -223,7 +223,13 @@ func (s *Stacker) pruneBackupDirs(host string) {
 	}
 	for _, dir := range []string{backupBucket(host), backupRoot(host)} {
 		info, err := os.Lstat(dir)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if err != nil {
+			if errors.Is(err, iofs.ErrNotExist) {
+				continue
+			}
+			return
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return
 		}
 		err = syscall.Rmdir(dir)
@@ -234,10 +240,65 @@ func (s *Stacker) pruneBackupDirs(host string) {
 			s.crashPoint()
 			continue
 		}
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, syscall.ENOENT) {
+			continue
+		}
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTDIR) {
 			return
 		}
 		s.Warn("pruning backup directory %s: %v", dir, err)
 		return
 	}
+}
+
+// buriedLoc returns the upper layer's Backup path holding e's displaced
+// deployment, or "" if e is topmost or already spliced out.
+func buriedLoc(e Entry, above []*Ledger) string {
+	for _, a := range above {
+		if a == nil {
+			continue
+		}
+		if j := a.find(e.Host); j >= 0 {
+			loc := a.Entries[j].Backup
+			if e.Backup != "" && loc == e.Backup {
+				return ""
+			}
+			return loc
+		}
+	}
+	return ""
+}
+
+// checkEntryPaths verifies e.Host, e.Backup, and any buried deployment path
+// (from above) have no symlinked ancestor and no non-directory obstructing
+// .arcus or .arcus/<base> before planStep probes or opens them.
+func (s *Stacker) checkEntryPaths(e Entry, above []*Ledger) (linkDir, affected string, err error) {
+	paths := []string{e.Host}
+	if loc := buriedLoc(e, above); loc != "" {
+		paths = append(paths, loc)
+	}
+	if e.Backup != "" {
+		paths = append(paths, e.Backup)
+	}
+	groupedPath := ""
+	for _, p := range paths {
+		if dir, perr := s.parentLink(p); dir != "" {
+			return dir, p, nil
+		} else if perr != nil {
+			return "", p, perr
+		}
+		if p != e.Host && groupedPath == "" {
+			if _, grouped, ok := parseBackupPath(e.Host, p); ok && grouped {
+				groupedPath = p
+			}
+		}
+	}
+	if groupedPath != "" {
+		if dir, berr := s.checkBackupDirs(e.Host, false); dir != "" {
+			return dir, groupedPath, nil
+		} else if berr != nil {
+			return "", groupedPath, berr
+		}
+	}
+	return "", "", nil
 }

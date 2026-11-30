@@ -246,6 +246,11 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			return fmt.Errorf("host path %q changed during activation", e.Host)
 		}
 		if e.Backup != "" {
+			if dir, berr := s.checkBackupDirs(e.Host, s.Copy); dir != "" {
+				return errors.New(formatSymlinkGroups([]symlinkHit{{dir, e.Backup}}, activateSymlinkAdvice)[0])
+			} else if berr != nil {
+				return berr
+			}
 			backupExists, err := statExists(e.Backup)
 			if err != nil {
 				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
@@ -272,6 +277,9 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			}
 		}
 		if e.Backup != "" {
+			if err := s.ensureBackupDir(e.Host); err != nil {
+				return fmt.Errorf("preparing backup directory for %q: %w", e.Host, err)
+			}
 			if err := renameDurable(e.Host, e.Backup); err != nil {
 				return fmt.Errorf("backing up %q to %q: %w", e.Host, e.Backup, err)
 			}
@@ -607,7 +615,7 @@ func (s *Stacker) isReserved(reserved map[string]bool, path string) bool {
 	return false
 }
 
-func (s *Stacker) uniqueBackupPath(base string, reserved, vacant map[string]bool) (string, error) {
+func (s *Stacker) uniqueBackupPath(base string, reserved, vacant map[string]bool, tolerateEACCES bool) (string, error) {
 	for i := 0; ; i++ {
 		candidate := base
 		if i > 0 {
@@ -621,6 +629,9 @@ func (s *Stacker) uniqueBackupPath(base string, reserved, vacant map[string]bool
 		}
 		ok, err := statExists(candidate)
 		if err != nil {
+			if tolerateEACCES && errors.Is(err, iofs.ErrPermission) {
+				return candidate, nil
+			}
 			return "", fmt.Errorf("checking %q: %w", candidate, err)
 		}
 		if !ok {
@@ -816,6 +827,14 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 		if src == tree || d.IsDir() {
 			return nil
 		}
+		rel, err := filepath.Rel(tree, src)
+		if err != nil {
+			return err
+		}
+		if hasBackupDirComponent(rel) {
+			problems = append(problems, fmt.Sprintf("%s: path uses reserved directory %q; rename it", src, BackupDir))
+			return nil
+		}
 		host, err := s.hostPathFor(tree, src)
 		if err != nil {
 			return err
@@ -883,6 +902,25 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 				return nil
 			}
 		}
+		if needBackup {
+			if s.OwnData(backupRoot(host)) {
+				problems = append(problems, fmt.Sprintf("%s: refusing to place backups inside arcus's own data", backupRoot(host)))
+				return nil
+			}
+			if dir, berr := s.checkBackupDirs(host, checkAccess && s.Copy); dir != "" {
+				symlinkHits = append(symlinkHits, symlinkHit{dir, backupBucket(host)})
+				return nil
+			} else if berr != nil && !(unprivSystemPreview && errors.Is(berr, iofs.ErrPermission)) {
+				problems = append(problems, berr.Error())
+				return nil
+			}
+			if checkAccess {
+				if err := VerifyWritePrivilege(backupPath(host, "orig")); err != nil {
+					problems = append(problems, err.Error())
+					return nil
+				}
+			}
+		}
 
 		// Reserve this host path and every ancestor below Target so no backup
 		// picked in pass 2 can occupy a path this activation deploys at or under.
@@ -909,7 +947,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 	for i, c := range candidates {
 		e := c.entry
 		if c.needBackup {
-			backup, err := s.uniqueBackupPath(e.Host+"."+ownerTag(e.Host, below), reserved, vacant)
+			backup, err := s.uniqueBackupPath(backupPath(e.Host, ownerTag(e.Host, below)), reserved, vacant, unprivSystemPreview)
 			if err != nil {
 				return nil, err
 			}
@@ -1041,9 +1079,9 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 
 // Deactivate removes module's layer. activeStack is the full current stack
 // (containing module). In force mode, files that were modified after
-// activation are moved aside to <path>.arcus-foreign[.N] instead of blocking;
-// arcus never deletes data it did not create, except a home-half bytecode
-// cache Python rewrote over one arcus deployed.
+// activation are moved aside to <dir>/.arcus/<name>/foreign[.N] instead of
+// blocking; arcus never deletes data it did not create, except a home-half
+// bytecode cache Python rewrote over one arcus deployed.
 func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []string, force bool) error {
 	pos := slices.Index(activeStack, module)
 	if pos < 0 {
@@ -1059,14 +1097,14 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		return fmt.Errorf("module %q is on but has no ledger; run 'arcus doctor'", module)
 	}
 
-	// Pre-flight: refuse before mutating anything if a path lies below a
-	// symlinked parent or cannot be looked up (neither is overridden by -f),
-	// or if unforced and foreign.
+	// Pre-flight: refuse before mutating anything if a path or backup dir lies
+	// below a symlinked parent, is obstructed, or cannot be looked up (none of
+	// which is overridden by -f), or if unforced and foreign.
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
+		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
@@ -1084,6 +1122,19 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 			}
 		}
 		if st.foreign {
+			if force {
+				if dir, berr := s.checkBackupDirs(e.Host, s.Copy); dir != "" {
+					symlinkHits = append(symlinkHits, symlinkHit{dir, backupBucket(e.Host)})
+					continue
+				} else if berr != nil {
+					lookupErrs = append(lookupErrs, berr.Error())
+					continue
+				}
+				if werr := VerifyWritePrivilege(backupPath(e.Host, ForeignTag)); werr != nil {
+					lookupErrs = append(lookupErrs, werr.Error())
+					continue
+				}
+			}
 			foreign = append(foreign, st.loc)
 		}
 	}
@@ -1105,10 +1156,12 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("deactivation of %q interrupted, re-run it or 'arcus doctor -fix' to finish: %w", module, err)
 		}
+		host := l.Entries[i].Host
 		s.crashPoint()
 		if err := s.teardownEntry(l, i, above, force); err != nil {
 			return err
 		}
+		s.pruneBackupDirs(host)
 		s.crashPoint()
 		l.Entries = l.Entries[:i]
 		if err := s.saveLedger(l); err != nil {
@@ -1125,7 +1178,9 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 
 func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool) error {
 	e := l.Entries[idx]
-	if err := s.symlinkProblem(e.Host); err != nil {
+	if dir, affected, err := s.checkEntryPaths(e, above); dir != "" {
+		return errors.New(formatSymlinkGroups([]symlinkHit{{dir, affected}}, teardownSymlinkAdvice)[0])
+	} else if err != nil {
 		return err
 	}
 	st, err := s.planStep(l, idx, above)
@@ -1146,7 +1201,10 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 		}
 		s.crashPoint()
 	case st.foreign:
-		aside, err := uniquePath(st.loc+".arcus-foreign", nil)
+		if err := s.ensureBackupDir(e.Host); err != nil {
+			return fmt.Errorf("preparing backup directory for %q: %w", e.Host, err)
+		}
+		aside, err := uniquePath(backupPath(e.Host, ForeignTag), nil)
 		if err != nil {
 			return fmt.Errorf("choosing aside path for %q: %w", st.loc, err)
 		}
@@ -1389,9 +1447,10 @@ func (s *Stacker) Rollback(module string) error {
 	var symlinkHits []symlinkHit
 	var problems []string
 	for i := len(l.Entries) - 1; i >= 0; i-- {
-		// Before planStep, whose view through the link can't be trusted.
-		if dir, perr := s.parentLink(l.Entries[i].Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, l.Entries[i].Host})
+		e := l.Entries[i]
+		// Before planStep, whose view through a symlink or obstructed .arcus can't be trusted.
+		if dir, affected, perr := s.checkEntryPaths(e, nil); dir != "" {
+			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
 			problems = append(problems, perr.Error())
@@ -1410,6 +1469,7 @@ func (s *Stacker) Rollback(module string) error {
 			problems = append(problems, err.Error())
 			continue
 		}
+		s.pruneBackupDirs(e.Host)
 		l.Entries = append(l.Entries[:i], l.Entries[i+1:]...)
 		if err := s.saveLedger(l); err != nil {
 			return err
@@ -1558,7 +1618,7 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 		}
 		refsOld := false
 		for _, e := range other.Entries {
-			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); ok && backupTag(tag) == oldName {
+			if tag, _, ok := parseBackupPath(e.Host, e.Backup); ok && tag == oldName {
 				refsOld = true
 				break
 			}
@@ -1608,8 +1668,8 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 		if e.Kind != KindLink {
 			continue
 		}
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
+		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
@@ -1634,7 +1694,8 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 			continue
 		}
 		for _, e := range other.Entries {
-			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); !ok || backupTag(tag) != oldName {
+			tag, grouped, ok := parseBackupPath(e.Host, e.Backup)
+			if !ok || tag != oldName {
 				continue
 			}
 			if dir, perr := s.parentLink(e.Backup); dir != "" {
@@ -1643,6 +1704,15 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 			} else if perr != nil {
 				lookupErrs = append(lookupErrs, perr.Error())
 				continue
+			}
+			if grouped {
+				if dir, berr := s.checkBackupDirs(e.Host, s.Copy); dir != "" {
+					symlinkHits = append(symlinkHits, symlinkHit{dir, e.Backup})
+					continue
+				} else if berr != nil {
+					lookupErrs = append(lookupErrs, berr.Error())
+					continue
+				}
 			}
 			backupExists, berr := statExists(e.Backup)
 			if berr != nil {
@@ -1654,7 +1724,7 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 					lookupErrs = append(lookupErrs, werr.Error())
 				}
 			}
-			if _, uerr := uniquePath(e.Host+"."+newName, nil); uerr != nil {
+			if _, uerr := uniquePath(retagBackupBase(e.Host, e.Backup, newName), nil); uerr != nil {
 				lookupErrs = append(lookupErrs, uerr.Error())
 			}
 		}
@@ -1723,11 +1793,11 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 		dirty := false
 		for i := range other.Entries {
 			e := &other.Entries[i]
-			// Only ".<old>" or ".<old>.<N>".
-			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); !ok || backupTag(tag) != oldName {
+			// Retag in-place for both grouped (.arcus/<base>/<old>[.N]) and legacy (<host>.<old>[.N]).
+			if tag, _, ok := parseBackupPath(e.Host, e.Backup); !ok || tag != oldName {
 				continue
 			}
-			fresh, err := uniquePath(e.Host+"."+newName, nil)
+			fresh, err := uniquePath(retagBackupBase(e.Host, e.Backup, newName), nil)
 			if err != nil {
 				return err
 			}
