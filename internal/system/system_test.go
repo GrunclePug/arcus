@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/grunclepug/arcus/internal/system/fake"
@@ -519,6 +520,16 @@ func TestResolveInRoot(t *testing.T) {
 	if err != nil || devNull || resolved != filepath.Join(root, "etc/target") {
 		t.Fatalf("parent symlink: resolved=%q devNull=%v err=%v", resolved, devNull, err)
 	}
+	// Nonexistent intermediate component before .. must fail (not collapse away).
+	makeTestLink(t, "/etc/missing/../target", filepath.Join(root, "broken-dotdot"))
+	if _, _, _, err := resolveInRoot(root, filepath.Join(root, "broken-dotdot")); !isBrokenLink(err) {
+		t.Fatalf("missing/.. symlink err = %v, want broken link", err)
+	}
+	// Trailing slash on a regular file must fail with ENOTDIR.
+	makeTestLink(t, "/etc/target/", filepath.Join(root, "broken-slash"))
+	if _, _, _, err := resolveInRoot(root, filepath.Join(root, "broken-slash")); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("trailing slash on file err = %v, want ENOTDIR", err)
+	}
 }
 
 func TestEnabledUnitsWithSystemctl(t *testing.T) {
@@ -1012,6 +1023,328 @@ func TestUserUnitCopiesWithSystemctl(t *testing.T) {
 		fi, err := os.Lstat(p)
 		if err != nil || !fi.Mode().IsRegular() {
 			t.Errorf("copied unit %s did not survive disable: fi=%v err=%v", p, fi, err)
+		}
+	}
+}
+
+func TestIndirectEnabled(t *testing.T) {
+	root := t.TempDir()
+	dirs := UnitDirs(root, filepath.Join(root, "home/u/.config"), filepath.Join(root, "home/u/.local/share"), false)
+	etcDir, libDir := dirs[0], dirs[2]
+	write := func(dir, name, content string) {
+		t.Helper()
+		writeTestFile(t, filepath.Join(dir, name), content, 0o644)
+	}
+
+	write(libDir, "a.socket", "[Install]\nWantedBy=sockets.target\n")
+	write(libDir, "b.socket", "[Install]\nWantedBy=sockets.target\n")
+	write(libDir, "static.service", "[Unit]\nDescription=static\n")
+	write(libDir, "main.service", "[Install]\nWantedBy=multi-user.target\nAlso=b.socket\n")
+	write(libDir, "masked.socket", "[Install]\nWantedBy=sockets.target\n")
+	makeTestLink(t, "/dev/null", filepath.Join(etcDir, "masked.socket"))
+
+	// Simple, multi-target (including backslash continuation), chained, and target-with-Also wrappers.
+	write(libDir, "single.service", "[Install]\nAlso=a.socket\n")
+	write(libDir, "multi.service", "[Install]\nAlso=a.socket \\\n# comment inside continuation\n     b.socket\n")
+	write(libDir, "chain-top.service", "[Install]\nAlso=chain-mid.service\n")
+	write(libDir, "chain-mid.service", "[Install]\nAlso=a.socket\n")
+	write(libDir, "deep.service", "[Install]\nAlso=main.service\n")
+
+	// Missing/masked auxiliary targets alongside real target vs empty closures & cycles.
+	write(libDir, "aux.service", "[Install]\nAlso=a.socket missing.service masked.socket static.service\n")
+	write(libDir, "only-static.service", "[Install]\nAlso=static.service\n")
+	write(libDir, "only-missing.service", "[Install]\nAlso=missing.service\n")
+	write(libDir, "only-masked.service", "[Install]\nAlso=masked.socket\n")
+	write(libDir, "cyc1.service", "[Install]\nAlso=cyc2.service\n")
+	write(libDir, "cyc2.service", "[Install]\nAlso=cyc1.service\n")
+
+	// Non-Also-only units (direct WantedBy or instance Alias) must not count as indirect.
+	write(libDir, "direct.service", "[Install]\nWantedBy=multi-user.target\nAlso=a.socket\n")
+	write(libDir, "inst-alias@.service", "[Install]\nAlias=ia@%i.service\nAlso=a.socket\n")
+
+	// Also=-only template instance and Also= to bare template with DefaultInstance=.
+	write(libDir, "inst-wrap@.service", "[Install]\nAlso=worker@%i.service\n")
+	write(libDir, "worker@.service", "[Install]\nWantedBy=multi-user.target\n")
+	write(libDir, "tpl@.service", "[Install]\nWantedBy=multi-user.target\nDefaultInstance=def\n")
+	write(etcDir, "tpl@def.service", "[Unit]\nDescription=override without Install\n")
+	write(libDir, "tpl-wrap.service", "[Install]\nAlso=tpl@.service\n")
+
+	// Masked wrapper itself must not count as indirect.
+	write(libDir, "masked-wrap.service", "[Install]\nAlso=a.socket\n")
+	makeTestLink(t, "/dev/null", filepath.Join(etcDir, "masked-wrap.service"))
+
+	candidates := []string{
+		"single.service", "multi.service", "chain-top.service", "chain-mid.service",
+		"deep.service", "aux.service", "only-static.service", "only-missing.service",
+		"only-masked.service", "cyc1.service", "direct.service", "inst-alias@one.service",
+		"inst-wrap@one.service", "tpl-wrap.service", "masked-wrap.service", "tpl@.service",
+		"a.socket", // already directly enabled
+	}
+
+	// Only a.socket enabled: multi stays out of all until b.socket is enabled,
+	// but is already in any because a.socket is enabled.
+	enabled := map[string]bool{
+		"a.socket":           true,
+		"worker@one.service": true,
+		"tpl@def.service":    true,
+	}
+	gotAll, gotAny, err := IndirectEnabled(root, dirs, enabled, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAll := []string{"aux.service", "chain-mid.service", "chain-top.service", "inst-wrap@one.service", "single.service", "tpl-wrap.service"}
+	wantAny := []string{"aux.service", "chain-mid.service", "chain-top.service", "inst-wrap@one.service", "multi.service", "single.service", "tpl-wrap.service"}
+	if !slices.Equal(keys(gotAll), wantAll) {
+		t.Errorf("IndirectEnabled all (partial) = %v\nwant %v", keys(gotAll), wantAll)
+	}
+	if !slices.Equal(keys(gotAny), wantAny) {
+		t.Errorf("IndirectEnabled any (partial) = %v\nwant %v", keys(gotAny), wantAny)
+	}
+
+	// Enable b.socket and main.service too: multi and deep now count in both all and any.
+	enabled["b.socket"] = true
+	enabled["main.service"] = true
+	gotAll, gotAny, err = IndirectEnabled(root, dirs, enabled, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFull := []string{"aux.service", "chain-mid.service", "chain-top.service", "deep.service", "inst-wrap@one.service", "multi.service", "single.service", "tpl-wrap.service"}
+	if !slices.Equal(keys(gotAll), wantFull) || !slices.Equal(keys(gotAny), wantFull) {
+		t.Errorf("IndirectEnabled (full) all=%v any=%v\nwant %v", keys(gotAll), keys(gotAny), wantFull)
+	}
+
+	// Unreadable 0000 unit file is skipped gracefully for non-root callers.
+	if os.Geteuid() != 0 {
+		secret := filepath.Join(etcDir, "secret-wrap.service")
+		writeTestFile(t, secret, "[Install]\nAlso=a.socket\n", 0o600)
+		if err := os.Chmod(secret, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(secret, 0o644) })
+		gotSecretAll, gotSecretAny, err := IndirectEnabled(root, dirs, enabled, []string{"secret-wrap.service"})
+		if err != nil || len(gotSecretAll) != 0 || len(gotSecretAny) != 0 {
+			t.Errorf("IndirectEnabled(0000) = %v, %v, %v; want empty, empty, nil", gotSecretAll, gotSecretAny, err)
+		}
+	}
+}
+
+func TestIndirectEnabledWithSystemctl(t *testing.T) {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		t.Skip("systemctl is not installed")
+	}
+	root := t.TempDir()
+	dirs := UnitDirs(root, filepath.Join(root, "home/u/.config"), filepath.Join(root, "home/u/.local/share"), false)
+	etcDir, libDir := dirs[0], dirs[2]
+
+	writeTestFile(t, filepath.Join(libDir, "a.socket"), "[Unit]\n[Install]\nWantedBy=sockets.target\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "b.socket"), "[Unit]\n[Install]\nWantedBy=sockets.target\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "masked.socket"), "[Unit]\n[Install]\nWantedBy=sockets.target\n", 0o644)
+	makeTestLink(t, "/dev/null", filepath.Join(etcDir, "masked.socket"))
+	writeTestFile(t, filepath.Join(libDir, "mid.service"), "[Unit]\nDescription=escaped trailing backslash \\\\\n[Install]\nAlso=a.socket \\\n# continuation comment\n     b.socket\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "swallowed.service"), "[Unit]\nDescription=continued line \\\\\\\n[Install]\nAlso=a.socket\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "wrap.service"), "[Unit]\n[Install]\nAlso=mid.service\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "wrap-aux.service"), "[Unit]\n[Install]\nAlso=a.socket missing.service masked.socket\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "tpl@.service"), "[Unit]\n[Install]\nWantedBy=multi-user.target\nDefaultInstance=one\n", 0o644)
+	writeTestFile(t, filepath.Join(etcDir, "tpl@one.service"), "[Unit]\nDescription=no install override\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "wrap-tpl.service"), "[Unit]\n[Install]\nAlso=tpl@.service\n", 0o644)
+
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("systemctl", append([]string{"--root=" + root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("systemctl %v: %v\n%s", args, err, out)
+		}
+	}
+
+	cands := []string{"wrap.service", "wrap-aux.service", "wrap-tpl.service", "swallowed.service"}
+	run("enable", "wrap.service", "wrap-aux.service", "wrap-tpl.service")
+	direct, err := EnabledUnits(root, dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indAll, indAny, err := IndirectEnabled(root, dirs, direct, cands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"wrap-aux.service", "wrap-tpl.service", "wrap.service"}; !slices.Equal(keys(indAll), want) || !slices.Equal(keys(indAny), want) {
+		t.Fatalf("after enable: all=%v any=%v, want %v (direct=%v)", keys(indAll), keys(indAny), want, keys(direct))
+	}
+
+	// Disabling b.socket drops wrap.service out of all while keeping it in any.
+	run("disable", "b.socket")
+	direct, err = EnabledUnits(root, dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indAll, indAny, err = IndirectEnabled(root, dirs, direct, cands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantAll := []string{"wrap-aux.service", "wrap-tpl.service"}; !slices.Equal(keys(indAll), wantAll) {
+		t.Fatalf("after disabling b.socket: all = %v, want %v", keys(indAll), wantAll)
+	}
+	if wantAny := []string{"wrap-aux.service", "wrap-tpl.service", "wrap.service"}; !slices.Equal(keys(indAny), wantAny) {
+		t.Fatalf("after disabling b.socket: any = %v, want %v", keys(indAny), wantAny)
+	}
+
+	// Re-enabling wrap.service restores b.socket; disabling wrap.service removes both sockets.
+	run("enable", "wrap.service")
+	run("disable", "wrap.service")
+	direct, err = EnabledUnits(root, dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if direct["a.socket"] || direct["b.socket"] {
+		t.Fatalf("after disable wrap.service: sockets still enabled: %v", keys(direct))
+	}
+	indAll, indAny, err = IndirectEnabled(root, dirs, direct, cands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"wrap-tpl.service"}; !slices.Equal(keys(indAll), want) || !slices.Equal(keys(indAny), want) {
+		t.Fatalf("after disable wrap.service: all=%v any=%v, want %v", keys(indAll), keys(indAny), want)
+	}
+}
+
+func TestDanglingUnitLinks(t *testing.T) {
+	root := t.TempDir()
+	cfg := filepath.Join(root, "home/u/.config")
+	data := filepath.Join(root, "home/u/.local/share")
+	sysDirs := UnitDirs(root, cfg, data, false)
+	userDirs := UnitDirs(root, cfg, data, true)
+	etcSys := sysDirs[0]
+	localSys := sysDirs[1]
+	libSys := sysDirs[len(sysDirs)-1]
+
+	// Missing dirs[0] and nil dirs return empty without error.
+	if got, err := DanglingUnitLinks(root, sysDirs); err != nil || len(got) != 0 {
+		t.Fatalf("missing dir: %v, %v", got, err)
+	}
+	if got, err := DanglingUnitLinks(root, nil); err != nil || len(got) != 0 {
+		t.Fatalf("nil dirs: %v, %v", got, err)
+	}
+
+	// Valid vendor units, working unit outside UnitDirs (system.attached), and non-unit target.
+	writeTestFile(t, filepath.Join(libSys, "ok.service"), "[Install]\nWantedBy=multi-user.target\n", 0o644)
+	writeTestFile(t, filepath.Join(libSys, "moved.service"), "[Install]\nWantedBy=multi-user.target\n", 0o644)
+	writeTestFile(t, filepath.Join(libSys, "wg-quick@.service"), "[Install]\nWantedBy=multi-user.target\n", 0o644)
+	writeTestFile(t, filepath.Join(root, "etc/systemd/system.attached/att.service"), "[Install]\nWantedBy=multi-user.target\n", 0o644)
+	writeTestFile(t, filepath.Join(root, "etc/realfile"), "not a unit\n", 0o644)
+
+	// SHOULD BE REPORTED:
+	// - dep dirs: broken target + unitNotFound or unitBroken (including deleted enabled linked unit & broken lower-dir symlink)
+	// - top-level: broken unit-typed symlinks (including missing/.. traversal)
+	wantPaths := []string{
+		filepath.Join(etcSys, "autovt@.service"),
+		filepath.Join(etcSys, "broken-dotdot.service"),
+		filepath.Join(etcSys, "broken-slash.service"),
+		filepath.Join(etcSys, "default.target"),
+		filepath.Join(etcSys, "del-linked.service"),
+		filepath.Join(etcSys, "display-manager.service"),
+		filepath.Join(etcSys, "ext-gone.service"),
+		filepath.Join(etcSys, "loop-a.service"),
+		filepath.Join(etcSys, "loop-b.service"),
+		filepath.Join(etcSys, "multi-user.target.requires/req-gone.service"),
+		filepath.Join(etcSys, "multi-user.target.upholds/uph-gone.service"),
+		filepath.Join(etcSys, "multi-user.target.wants/del-linked.service"),
+		filepath.Join(etcSys, "multi-user.target.wants/gone.service"),
+		filepath.Join(etcSys, "multi-user.target.wants/gone@.service"),
+		filepath.Join(etcSys, "multi-user.target.wants/lower-broken.service"),
+	}
+	makeTestLink(t, "/usr/lib/systemd/system/gone@.service", filepath.Join(etcSys, "autovt@.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/missing/../ok.service", filepath.Join(etcSys, "broken-dotdot.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/ok.service/", filepath.Join(etcSys, "broken-slash.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/missing.target", filepath.Join(etcSys, "default.target"))
+	makeTestLink(t, "/opt/deleted/del-linked.service", filepath.Join(etcSys, "del-linked.service"))
+	makeTestLink(t, "/opt/deleted/del-linked.service", filepath.Join(etcSys, "multi-user.target.wants/del-linked.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/gdm.service", filepath.Join(etcSys, "display-manager.service"))
+	makeTestLink(t, "/opt/deleted/ext-gone.service", filepath.Join(etcSys, "ext-gone.service"))
+	makeTestLink(t, "loop-b.service", filepath.Join(etcSys, "loop-a.service"))
+	makeTestLink(t, "loop-a.service", filepath.Join(etcSys, "loop-b.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/req-gone.service", filepath.Join(etcSys, "multi-user.target.requires/req-gone.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/uph-gone.service", filepath.Join(etcSys, "multi-user.target.upholds/uph-gone.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/gone.service", filepath.Join(etcSys, "multi-user.target.wants/gone.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/gone@.service", filepath.Join(etcSys, "multi-user.target.wants/gone@.service"))
+	makeTestLink(t, "/opt/deleted/lower-broken.service", filepath.Join(localSys, "lower-broken.service"))
+	makeTestLink(t, "/usr/local/lib/systemd/system/lower-broken.service", filepath.Join(etcSys, "multi-user.target.wants/lower-broken.service"))
+
+	// SHOULD BE SKIPPED:
+	// - valid link, relocated working unit (unitFound), existing bare template
+	makeTestLink(t, "/usr/lib/systemd/system/ok.service", filepath.Join(etcSys, "multi-user.target.wants/ok.service"))
+	makeTestLink(t, "/usr/local/lib/systemd/system/moved.service", filepath.Join(etcSys, "multi-user.target.wants/moved.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/wg-quick@.service", filepath.Join(etcSys, "multi-user.target.wants/wg-quick@.service"))
+	// - working unit outside UnitDirs (system.attached), existing target, and non-unit name in .wants
+	makeTestLink(t, "/etc/systemd/system.attached/att.service", filepath.Join(etcSys, "multi-user.target.wants/att.service"))
+	makeTestLink(t, "/etc/realfile", filepath.Join(etcSys, "multi-user.target.wants/stray.service"))
+	makeTestLink(t, "/nonexistent/readme", filepath.Join(etcSys, "multi-user.target.wants/README"))
+	// - Debian/Ubuntu apt-get remove mask pattern (broken .wants target + top-level /dev/null mask)
+	makeTestLink(t, "/dev/null", filepath.Join(etcSys, "apt-removed.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/apt-removed.service", filepath.Join(etcSys, "multi-user.target.wants/apt-removed.service"))
+	// - chained /dev/null mask and dep-dir /dev/null mask
+	makeTestLink(t, "/dev/null", filepath.Join(root, "opt/to-null"))
+	makeTestLink(t, "/opt/to-null", filepath.Join(etcSys, "chain-mask.service"))
+	makeTestLink(t, "/dev/null", filepath.Join(etcSys, "multi-user.target.wants/dep-mask.service"))
+	// - broken non-unit top-level symlinks (drop-in dir, dotfile) and symlinked .wants dir
+	makeTestLink(t, "/nonexistent/dropin", filepath.Join(etcSys, "ok.service.d"))
+	makeTestLink(t, "/nonexistent/hidden", filepath.Join(etcSys, ".hidden.service"))
+	makeTestLink(t, "/usr/lib/systemd/system/in-linked-wants.service", filepath.Join(root, "opt/fakewants/in-linked-wants.service"))
+	makeTestLink(t, "/opt/fakewants", filepath.Join(etcSys, "linked.target.wants"))
+
+	// Unreadable external targets (top-level and dep-dir, including broken .wants
+	// hitting EACCES in unitFile) are skipped without aborting the scan.
+	if os.Geteuid() != 0 {
+		privDir := filepath.Join(root, "root/private")
+		writeTestFile(t, filepath.Join(privDir, "ext.service"), "[Unit]\n", 0o644)
+		if err := os.Chmod(privDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(privDir, 0o755) })
+		makeTestLink(t, "/root/private/ext.service", filepath.Join(etcSys, "priv-ext.service"))
+		makeTestLink(t, "/root/private/ext.service", filepath.Join(etcSys, "multi-user.target.wants/priv-ext.service"))
+		makeTestLink(t, "/nonexistent/priv-ext.service", filepath.Join(etcSys, "multi-user.target.requires/priv-ext.service"))
+	}
+
+	got, err := DanglingUnitLinks(root, sysDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPaths := make([]string, len(got))
+	for i, d := range got {
+		gotPaths[i] = d.Path
+		if d.Target == "" {
+			t.Errorf("empty Target for %s", d.Path)
+		}
+	}
+	slices.Sort(wantPaths)
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Errorf("system DanglingUnitLinks:\n got  %v\n want %v", gotPaths, wantPaths)
+	}
+
+	// User scope: catches dangling link in ~/.config/systemd/user, ignores /etc/systemd/user.
+	userWants := filepath.Join(cfg, "systemd/user/default.target.wants")
+	makeTestLink(t, "/usr/lib/systemd/user/gone-user.service", filepath.Join(userWants, "gone-user.service"))
+	makeTestLink(t, "/usr/lib/systemd/user/global-gone.service", filepath.Join(root, "etc/systemd/user/default.target.wants/global-gone.service"))
+	gotUser, err := DanglingUnitLinks(root, userDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotUser) != 1 || gotUser[0].Path != filepath.Join(userWants, "gone-user.service") {
+		t.Errorf("user DanglingUnitLinks = %+v, want single gone-user.service", gotUser)
+	}
+
+	// Unreadable dirs[0] returns an error.
+	if os.Geteuid() != 0 {
+		badRoot := t.TempDir()
+		badDirs := UnitDirs(badRoot, filepath.Join(badRoot, "home/u/.config"), filepath.Join(badRoot, "home/u/.local/share"), false)
+		if err := os.MkdirAll(badDirs[0], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badDirs[0], 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badDirs[0], 0o755) })
+		if _, err := DanglingUnitLinks(badRoot, badDirs); err == nil {
+			t.Error("unreadable dirs[0] must return an error")
 		}
 	}
 }
