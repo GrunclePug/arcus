@@ -1542,6 +1542,116 @@ func TestUnitAlsoRemovals(t *testing.T) {
 			t.Errorf("not-installable err = %v", err)
 		}
 	})
+
+	t.Run("indirect collateral skips ReEnable and installability check but keeps linked refusal", func(t *testing.T) {
+		mods, st, l := newSys(t)
+		mods["stay"].Units.System = []string{"wrap.service"}
+		st.Own(state.SystemUnits, "stay", []string{"wrap.service"})
+		st.Own(state.SystemUnits, "leave", []string{"a.service"})
+		in := Input{Desired: []string{"stay"}, Modules: mods}
+
+		// Staying indirect wrapper + its real Also= target: re-enable only the target.
+		steps, err := System(in, Half{
+			State: st, Layer: l,
+			Units:           set("a.service", "wrap.service", "leaf.socket"),
+			UnitAlso:        map[string][]string{"wrap.service": {"leaf.socket"}},
+			UnitDisable:     map[string]system.DisableImpact{"a.service": {Units: []string{"leaf.socket", "wrap.service"}, ByEnable: []string{"leaf.socket"}}},
+			UnitInstallable: map[string]bool{"wrap.service": false, "leaf.socket": true},
+			UnitIndirect:    map[string]bool{"wrap.service": true},
+		})
+		if err != nil {
+			t.Fatalf("indirect collateral with target err = %v", err)
+		}
+		if len(steps) != 2 || steps[1].Op != ReEnable || !slices.Equal(steps[1].Names, []string{"leaf.socket"}) {
+			t.Fatalf("steps = %+v, want Disable + ReEnable [leaf.socket]", steps)
+		}
+
+		// Indirect-only collateral with no direct targets emits no empty ReEnable step.
+		steps, err = System(in, Half{
+			State: st, Layer: l,
+			Units:           set("a.service", "wrap.service"),
+			UnitDisable:     map[string]system.DisableImpact{"a.service": {Units: []string{"wrap.service"}}},
+			UnitInstallable: map[string]bool{"wrap.service": false},
+			UnitIndirect:    map[string]bool{"wrap.service": true},
+		})
+		if err != nil {
+			t.Fatalf("indirect-only collateral err = %v", err)
+		}
+		if len(steps) != 1 || steps[0].Op != Disable {
+			t.Fatalf("steps = %+v, want only Disable", steps)
+		}
+
+		// Linked indirect collateral is still refused.
+		if _, err := System(in, Half{
+			State: st, Layer: l,
+			Units:           set("a.service", "wrap.service", "leaf.socket"),
+			UnitAlso:        map[string][]string{"wrap.service": {"leaf.socket"}},
+			UnitDisable:     map[string]system.DisableImpact{"a.service": {Units: []string{"leaf.socket", "wrap.service"}, ByEnable: []string{"leaf.socket"}}},
+			UnitInstallable: map[string]bool{"wrap.service": false, "leaf.socket": true},
+			UnitLinked:      map[string]bool{"wrap.service": true},
+			UnitIndirect:    map[string]bool{"wrap.service": true},
+		}); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+			t.Errorf("linked indirect collateral err = %v, want linked unit file refusal", err)
+		}
+
+		// Bare template reaching an externally linked staying indirect instance is refused
+		// even when DisableClosure's Units/Templates contain no direct instances.
+		modsTpl, stTpl, lTpl := newSys(t)
+		modsTpl["stay"].Units.System = []string{"wrap@two.service"}
+		stTpl.Own(state.SystemUnits, "stay", []string{"wrap@two.service"})
+		stTpl.Own(state.SystemUnits, "leave", []string{"a.service"})
+		inTpl := Input{Desired: []string{"stay"}, Modules: modsTpl}
+		for _, linked := range []string{"wrap@.service", "wrap@two.service"} {
+			if _, err := System(inTpl, Half{
+				State:        stTpl,
+				Layer:        lTpl,
+				Units:        set("a.service", "wrap@two.service", "leaf.socket"),
+				UnitAlso:     map[string][]string{"wrap@two.service": {"leaf.socket"}},
+				UnitDisable:  map[string]system.DisableImpact{"a.service": {Templates: map[string][]string{"wrap@.service": nil}}},
+				UnitLinked:   map[string]bool{linked: true},
+				UnitIndirect: map[string]bool{"wrap@two.service": true},
+			}); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+				t.Errorf("bare template with linked %s err = %v, want linked unit file refusal", linked, err)
+			}
+			// Even when wrap@two.service's targets are all disabled (absent from Units/UnitIndirect).
+			if _, err := System(inTpl, Half{
+				State:       stTpl,
+				Layer:       lTpl,
+				Units:       set("a.service"),
+				UnitAlso:    map[string][]string{"wrap@two.service": {"leaf.socket"}},
+				UnitDisable: map[string]system.DisableImpact{"a.service": {Templates: map[string][]string{"wrap@.service": nil}}},
+				UnitLinked:  map[string]bool{linked: true},
+			}); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+				t.Errorf("bare template with disabled linked %s err = %v, want linked unit file refusal", linked, err)
+			}
+		}
+
+		// Partially disabled wrapper (in UnitIndirect, absent from Units):
+		// staying apply repairs it without HandOver; turning it off still runs Disable.
+		modsPart, stPart, lPart := newSys(t)
+		modsPart["leave"].Units.System = []string{"wrap.service"}
+		stPart.Own(state.SystemUnits, "leave", []string{"wrap.service"})
+		partHalf := Half{
+			State:        stPart,
+			Layer:        lPart,
+			Units:        set("a.socket"),
+			UnitIndirect: map[string]bool{"wrap.service": true},
+		}
+		applySteps, err := System(Input{Desired: []string{"leave"}, Modules: modsPart}, partHalf)
+		if err != nil {
+			t.Fatalf("partial wrapper apply err = %v", err)
+		}
+		if len(applySteps) != 1 || applySteps[0].Op != Enable || !slices.Equal(applySteps[0].Names, []string{"wrap.service"}) {
+			t.Fatalf("partial wrapper apply steps = %+v, want only Enable [wrap.service]", applySteps)
+		}
+		offSteps, err := System(Input{Desired: nil, Modules: modsPart}, partHalf)
+		if err != nil {
+			t.Fatalf("partial wrapper off err = %v", err)
+		}
+		if len(offSteps) != 1 || offSteps[0].Op != Disable || !slices.Equal(offSteps[0].Names, []string{"wrap.service"}) {
+			t.Fatalf("partial wrapper off steps = %+v, want Disable [wrap.service]", offSteps)
+		}
+	})
 }
 
 func TestLayerStepsHasTreeError(t *testing.T) {

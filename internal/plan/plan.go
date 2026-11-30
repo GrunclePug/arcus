@@ -288,9 +288,15 @@ type Half struct {
 	// UnitLinked reports whether a unit has a top-level external symlink in
 	// dirs[0] that systemctl disable would remove.
 	UnitLinked map[string]bool
-	Groups     map[string]bool // system half: the main user's groups
-	Dirs       map[string]bool // user half: home directories that exist
-	Links      map[string]bool // user half: home links that point at their target
+	// UnitIndirect reports Also=-only units that currently have at least one
+	// directly enabled installable Also= target (a superset of the indirect
+	// units counted as fully enabled in Units). Used so teardown, hand-over
+	// and collateral checks treat a partially disabled wrapper as still having
+	// enablement to undo while additions still repair it.
+	UnitIndirect map[string]bool
+	Groups       map[string]bool // system half: the main user's groups
+	Dirs         map[string]bool // user half: home directories that exist
+	Links        map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
 	// want to know about: an AppImage that changed since arcus installed it.
 	Note func(string)
@@ -692,6 +698,18 @@ func systemctlCmd(kind, op string, units []string) string {
 	return fmt.Sprintf("systemctl %s %s", op, strings.Join(units, " "))
 }
 
+func (h Half) unitRemovalPresent() map[string]bool {
+	if len(h.UnitIndirect) == 0 {
+		return h.Units
+	}
+	p := maps.Clone(h.Units)
+	if p == nil {
+		p = map[string]bool{}
+	}
+	maps.Copy(p, h.UnitIndirect)
+	return p
+}
+
 // unitRemovals plans the disabling of units reconciling releases while
 // protecting units that staying modules declare or pull in through [Install]
 // Also=. Leaving units already covered by staying modules stay enabled (with
@@ -700,7 +718,8 @@ func systemctlCmd(kind, op string, units []string) string {
 // cannot be restored cleanly or if disabling a bare template would wipe an
 // unmanaged sibling instance.
 func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
-	steps := removals(in, h.State, Disable, stage, kind, h.Units)
+	present := h.unitRemovalPresent()
+	steps := removals(in, h.State, Disable, stage, kind, present)
 	if len(steps) == 0 || steps[0].Op != Disable {
 		return steps, nil // nothing to disable, or only a hand-over
 	}
@@ -776,10 +795,33 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 		}
 	}
 
+	// Check externally linked template/instance files for every staying
+	// instance (direct, indirect, or currently disabled) whose template is
+	// reached through Also=.
+	staySorted := slices.Sorted(maps.Keys(stay))
+	for _, a := range disabledSorted {
+		for _, tpl := range slices.Sorted(maps.Keys(h.UnitDisable[a].Templates)) {
+			for _, u := range staySorted {
+				if disabled[u] || u == tpl || system.Template(u) != tpl {
+					continue
+				}
+				c := stay[u]
+				if h.UnitLinked[u] {
+					return nil, fmt.Errorf("disabling %s (from %s) would remove the linked unit file for %s (%s), which %s cannot restore",
+						a, ownerOf[a], u, c.reason(u), systemctlCmd(kind, "enable", []string{u}))
+				}
+				if h.UnitLinked[tpl] {
+					return nil, fmt.Errorf("disabling %s (from %s) would remove the linked unit file for %s (%s), which %s cannot restore",
+						a, ownerOf[a], tpl, c.reason(u), systemctlCmd(kind, "enable", []string{u}))
+				}
+			}
+		}
+	}
+
 	causedBy := map[string][]string{}
 	for _, a := range disabledSorted {
 		for _, u := range h.UnitDisable[a].Units {
-			if disabled[u] || !h.Units[u] {
+			if disabled[u] || !present[u] {
 				continue
 			}
 			if _, inStay := stay[u]; !inStay {
@@ -796,7 +838,7 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 		return steps, nil
 	}
 
-	var changes []string
+	var reEnable, changes []string
 	for _, u := range collateral {
 		c := stay[u]
 		first := causedBy[u][0]
@@ -804,22 +846,22 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 			return nil, fmt.Errorf("disabling %s (from %s) would remove the linked unit file for %s (%s), which %s cannot restore",
 				first, ownerOf[first], u, c.reason(u), systemctlCmd(kind, "enable", []string{u}))
 		}
-		if tpl := system.Template(u); tpl != u && h.UnitLinked[tpl] {
-			for _, a := range causedBy[u] {
-				if _, viaTpl := h.UnitDisable[a].Templates[tpl]; viaTpl {
-					return nil, fmt.Errorf("disabling %s (from %s) would remove the linked unit file for %s (%s), which %s cannot restore",
-						a, ownerOf[a], tpl, c.reason(u), systemctlCmd(kind, "enable", []string{u}))
-				}
-			}
+		if h.UnitIndirect[u] {
+			// An Also=-only unit has no direct enablement links of its own;
+			// its Also= targets are checked and re-enabled individually.
+			continue
 		}
 		if !h.UnitInstallable[u] {
 			return nil, fmt.Errorf("disabling %s (from %s) would also disable %s (%s), which has no [Install] directives to re-enable it; keep %s on, add an [Install] section to %s, or run '%s' first",
 				first, ownerOf[first], u, c.reason(u), ownerOf[first], u, systemctlCmd(kind, "disable", []string{u}))
 		}
+		reEnable = append(reEnable, u)
 		changes = append(changes, fmt.Sprintf("+ %s: disabled with %s; %s", u, strings.Join(causedBy[u], " "), c.reason(u)))
 	}
 
-	steps = append(steps, Step{Stage: stage, Op: ReEnable, Names: collateral, Changes: changes})
+	if len(reEnable) > 0 {
+		steps = append(steps, Step{Stage: stage, Op: ReEnable, Names: reEnable, Changes: changes})
+	}
 	return steps, nil
 }
 

@@ -3334,3 +3334,313 @@ func TestDoctorNotesForeignAsidesWithoutFailing(t *testing.T) {
 		t.Errorf("doctor missed dangling grouped backup %s:\n%s", stray, e.out.String())
 	}
 }
+
+func TestIndirectAlsoOnlyUnits(t *testing.T) {
+	writeUnit := func(e *env, user bool, name, content string) {
+		t.Helper()
+		dir := filepath.Join(e.root, "usr/lib/systemd/system")
+		if user {
+			dir = filepath.Join(e.root, "usr/lib/systemd/user")
+		}
+		must(t, os.MkdirAll(dir, 0o755))
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		user  bool
+		field string
+	}{
+		{"system", false, "system"},
+		{"user", true, "user"},
+	} {
+		t.Run(tc.name+" lifecycle", func(t *testing.T) {
+			e := newEnv(t)
+			writeUnit(e, tc.user, "foo.service", "[Install]\nAlso=foo.socket foo-helper.timer\n")
+			writeUnit(e, tc.user, "foo.socket", "[Install]\nWantedBy=sockets.target\n")
+			writeUnit(e, tc.user, "foo-helper.timer", "[Install]\nWantedBy=timers.target\n")
+			e.module("m", fmt.Sprintf("[units]\n%s = [\"foo.service\"]\n", tc.field), nil)
+
+			must(t, e.run("on", "-y", "m"))
+			if got := e.sys.Units(tc.user); !slices.Equal(got, []string{"foo-helper.timer", "foo.socket"}) {
+				t.Fatalf("enabled after on = %v, want [foo-helper.timer foo.socket]", got)
+			}
+			must(t, e.run("plan"))
+			if !strings.Contains(e.out.String(), "Nothing to do.") {
+				t.Fatalf("expected clean plan after on, got:\n%s", e.out.String())
+			}
+			must(t, e.run("doctor"))
+
+			// Disabling one Also= target outside arcus preserves ownership under
+			// doctor -fix (doctorHost still flags the drift for apply, and doctorHalf
+			// does not forget foo.service), and apply repairs it.
+			e.sys.SetUnits(tc.user, "foo.socket")
+			if err := e.run("doctor", "-fix"); err == nil {
+				t.Fatalf("doctor -fix exited 0 while host drift remained:\n%s", e.out.String())
+			}
+			if out := e.out.String(); strings.Contains(out, "forgot them") || !strings.Contains(out, "run 'arcus apply'") {
+				t.Fatalf("doctor -fix on partial disable unexpectedly pruned or missed drift:\n%s", out)
+			}
+			must(t, e.run("apply", "-y"))
+			if got := e.sys.Units(tc.user); !slices.Equal(got, []string{"foo-helper.timer", "foo.socket"}) {
+				t.Fatalf("enabled after repair apply = %v, want [foo-helper.timer foo.socket]", got)
+			}
+			must(t, e.run("plan"))
+			if !strings.Contains(e.out.String(), "Nothing to do.") {
+				t.Fatalf("expected clean plan after repair apply, got:\n%s", e.out.String())
+			}
+			must(t, e.run("doctor"))
+
+			// Turning off after partial hand-disable still runs disable and cleans up remaining targets.
+			e.sys.SetUnits(tc.user, "foo.socket")
+			must(t, e.run("off", "-y", "m"))
+			if got := e.sys.Units(tc.user); len(got) != 0 {
+				t.Fatalf("enabled after off = %v, want empty", got)
+			}
+			must(t, e.run("plan"))
+			if !strings.Contains(e.out.String(), "Nothing to do.") {
+				t.Fatalf("expected clean plan after off, got:\n%s", e.out.String())
+			}
+			must(t, e.run("doctor"))
+
+			// Disabling all targets outside arcus is reported as gone by doctor and pruned by -fix.
+			must(t, e.run("on", "-y", "m"))
+			e.sys.SetUnits(tc.user)
+			if err := e.run("doctor"); err == nil || !strings.Contains(e.out.String(), "recorded as added by arcus are gone") {
+				t.Fatalf("doctor after disabling all targets = %v:\n%s", err, e.out.String())
+			}
+			if err := e.run("doctor", "-fix"); err == nil || !strings.Contains(e.out.String(), "forgot them") {
+				t.Fatalf("doctor -fix after disabling all targets = %v:\n%s", err, e.out.String())
+			}
+			// After pruning, turning off leaves nothing enabled and doctor clean.
+			must(t, e.run("off", "-y", "m"))
+			must(t, e.run("doctor"))
+		})
+	}
+
+	t.Run("staying module owning Also= target survives indirect wrapper off", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "foo.service", "[Install]\nAlso=shared.socket foo-only.timer\n")
+		writeUnit(e, false, "shared.socket", "[Install]\nWantedBy=sockets.target\n")
+		writeUnit(e, false, "foo-only.timer", "[Install]\nWantedBy=timers.target\n")
+		e.module("stay", "[units]\nsystem = [\"shared.socket\"]\n", nil)
+		e.module("leave", "[units]\nsystem = [\"foo.service\"]\nnow = true\n", nil)
+
+		must(t, e.run("on", "-y", "stay"))
+		must(t, e.run("on", "-y", "leave"))
+		must(t, e.run("off", "-y", "leave"))
+
+		if got := e.sys.Units(false); !slices.Equal(got, []string{"shared.socket"}) {
+			t.Fatalf("enabled after off = %v, want [shared.socket]", got)
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan after off, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("leaving direct unit pulling in staying Also=-only unit re-enables only its targets", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "a.service", "[Install]\nWantedBy=multi-user.target\nAlso=wrap.service\n")
+		writeUnit(e, false, "wrap.service", "[Install]\nAlso=leaf.socket\n")
+		writeUnit(e, false, "leaf.socket", "[Install]\nWantedBy=sockets.target\n")
+		e.module("stay", "[units]\nsystem = [\"wrap.service\"]\n", nil)
+		e.module("leave", "[units]\nsystem = [\"a.service\"]\n", nil)
+
+		must(t, e.run("on", "-y", "stay"))
+		must(t, e.run("on", "-y", "leave"))
+		must(t, e.run("off", "-y", "leave"))
+
+		if got := e.sys.Units(false); !slices.Equal(got, []string{"leaf.socket"}) {
+			t.Fatalf("enabled after off = %v, want [leaf.socket]", got)
+		}
+		if out := e.out.String(); !strings.Contains(out, "re-enable system units disabled with another unit: leaf.socket") {
+			t.Errorf("plan output missing re-enable for leaf.socket:\n%s", out)
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan after off, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("leaving unit pulling in externally linked staying Also=-only unit is refused", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "a.service", "[Install]\nWantedBy=multi-user.target\nAlso=wrap.service\n")
+		writeUnit(e, false, "leaf.socket", "[Install]\nWantedBy=sockets.target\n")
+		extDir := filepath.Join(e.root, "opt/units")
+		must(t, os.MkdirAll(extDir, 0o755))
+		must(t, os.WriteFile(filepath.Join(extDir, "wrap.service"), []byte("[Install]\nAlso=leaf.socket\n"), 0o644))
+		must(t, os.Symlink("/opt/units/wrap.service", filepath.Join(e.root, "etc/systemd/system/wrap.service")))
+		e.module("stay", "[units]\nsystem = [\"wrap.service\"]\n", nil)
+		e.module("leave", "[units]\nsystem = [\"a.service\"]\n", nil)
+
+		must(t, e.run("on", "-y", "stay"))
+		if got := e.sys.Units(false); !slices.Equal(got, []string{"leaf.socket"}) {
+			t.Fatalf("stay enabled = %v, want only [leaf.socket] (wrap.service must be indirect)", got)
+		}
+		must(t, e.run("on", "-y", "leave"))
+
+		if err := e.run("off", "-y", "leave"); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+			t.Fatalf("off leave with linked staying indirect unit err = %v, want linked unit file refusal", err)
+		}
+	})
+
+	t.Run("bare template Also= pulling in externally linked staying indirect instance is refused", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "a.service", "[Install]\nWantedBy=multi-user.target\nAlso=wrap@.service\n")
+		writeUnit(e, false, "leaf.socket", "[Install]\nWantedBy=sockets.target\n")
+		extDir := filepath.Join(e.root, "opt/units")
+		must(t, os.MkdirAll(extDir, 0o755))
+		must(t, os.WriteFile(filepath.Join(extDir, "wrap@.service"), []byte("[Install]\nAlso=leaf.socket\n"), 0o644))
+		must(t, os.Symlink("/opt/units/wrap@.service", filepath.Join(e.root, "etc/systemd/system/wrap@.service")))
+		e.module("stay", "[units]\nsystem = [\"wrap@two.service\"]\n", nil)
+		e.module("leave", "[units]\nsystem = [\"a.service\"]\n", nil)
+
+		must(t, e.run("on", "-y", "stay"))
+		if got := e.sys.Units(false); !slices.Equal(got, []string{"leaf.socket"}) {
+			t.Fatalf("stay enabled = %v, want only [leaf.socket] (wrap@two.service must be indirect)", got)
+		}
+		must(t, e.run("on", "-y", "leave"))
+
+		if err := e.run("off", "-y", "leave"); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+			t.Fatalf("off leave with bare template reaching linked staying indirect instance err = %v, want linked unit file refusal", err)
+		}
+
+		// Still refused when all Also= targets of the staying instance are disabled.
+		e.sys.SetUnits(false, "a.service")
+		if err := e.run("off", "-y", "leave"); err == nil || !strings.Contains(err.Error(), "linked unit file") {
+			t.Fatalf("off leave with disabled staying linked instance err = %v, want linked unit file refusal", err)
+		}
+	})
+
+	t.Run("layer-deployed Also=-only unit with pre-enabled target settles in one on", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "foo.socket", "[Install]\nWantedBy=sockets.target\n")
+		e.sys.SetUnits(false, "foo.socket")
+		e.module("m", "[units]\nsystem = [\"foo.service\"]\n", map[string]string{
+			"system/usr/local/lib/systemd/system/foo.service": "[Install]\nAlso=foo.socket\n",
+		})
+
+		must(t, e.run("on", "-y", "m"))
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan immediately after on, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("pre-existing Also=-only unit with pre-enabled target is adopted", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "foo.service", "[Install]\nAlso=foo.socket\n")
+		writeUnit(e, false, "foo.socket", "[Install]\nWantedBy=sockets.target\n")
+		e.sys.SetUnits(false, "foo.socket")
+		e.module("m", "[units]\nsystem = [\"foo.service\"]\n", nil)
+
+		must(t, e.run("on", "-y", "m"))
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan after adopt, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("failed Enable on partial wrapper records ownership for newly enabled target", func(t *testing.T) {
+		e := newEnv(t)
+		writeUnit(e, false, "wrap.service", "[Install]\nAlso=a.socket b.socket c.socket\n")
+		writeUnit(e, false, "a.socket", "[Install]\nWantedBy=sockets.target\n")
+		writeUnit(e, false, "b.socket", "[Install]\nWantedBy=sockets.target\n")
+		writeUnit(e, false, "c.socket", "[Install]\nWantedBy=sockets.target\n")
+		e.sys.SetUnits(false, "a.socket")
+		e.sys.FailEnable("c.socket")
+		e.module("m", "[units]\nsystem = [\"wrap.service\"]\n", nil)
+
+		if err := e.run("on", "-y", "m"); err == nil {
+			t.Fatal("on m succeeded despite FailEnable(c.socket)")
+		}
+		if got := e.state(true).Owned[state.SystemUnits]["m"]; !slices.Equal(got, []string{"wrap.service"}) {
+			t.Fatalf("system state owned = %v, want [wrap.service]", got)
+		}
+		if got := e.sys.Units(false); !slices.Equal(got, []string{"a.socket", "b.socket"}) {
+			t.Fatalf("enabled after failed on = %v, want [a.socket b.socket]", got)
+		}
+	})
+}
+
+func TestDoctorDanglingUnitLinks(t *testing.T) {
+	t.Run("reports system and user dangling links, ignores masks and relocated units, -fix leaves alone", func(t *testing.T) {
+		e := newEnv(t)
+		sysDir := filepath.Join(e.root, "etc/systemd/system")
+		sysLib := filepath.Join(e.root, "usr/lib/systemd/system")
+		userDir := filepath.Join(e.home, ".config/systemd/user")
+		must(t, os.MkdirAll(filepath.Join(sysDir, "multi-user.target.wants"), 0o755))
+		must(t, os.MkdirAll(sysLib, 0o755))
+
+		// Working unit listed by an active module, with a relocated .wants target (still enabled to systemd).
+		must(t, os.WriteFile(filepath.Join(sysLib, "moved.service"), []byte("[Install]\nWantedBy=multi-user.target\n"), 0o644))
+		must(t, os.Symlink("/old/moved.service", filepath.Join(sysDir, "multi-user.target.wants/moved.service")))
+		e.module("base", "[units]\nsystem = [\"moved.service\"]\n", nil)
+		must(t, e.run("on", "-y", "base"))
+
+		// Masked unit with leftover .wants link (e.g. apt-get remove state): quiet.
+		must(t, os.Symlink("/dev/null", filepath.Join(sysDir, "removed.service")))
+		must(t, os.Symlink("/usr/lib/systemd/system/removed.service", filepath.Join(sysDir, "multi-user.target.wants/removed.service")))
+
+		// Dangling system .wants link and dangling user top-level alias link: reported.
+		sysLink := filepath.Join(sysDir, "multi-user.target.wants/gone.service")
+		must(t, os.Symlink("/usr/lib/systemd/system/gone.service", sysLink))
+		userLink := filepath.Join(userDir, "broken-alias.service")
+		must(t, os.Symlink("/usr/lib/systemd/user/missing.service", userLink))
+
+		err := e.run("doctor")
+		if err == nil {
+			t.Fatalf("doctor exited 0 with dangling unit symlinks:\n%s", e.out.String())
+		}
+		out := e.out.String()
+		for _, want := range []string{
+			"✗ dangling system unit symlink: " + sysLink + " -> /usr/lib/systemd/system/gone.service",
+			"✗ dangling user unit symlink: " + userLink + " -> /usr/lib/systemd/user/missing.service",
+			"    → remove broken symlinks by hand if no longer needed",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q:\n%s", want, out)
+			}
+		}
+		if strings.Count(out, "remove broken symlinks by hand") != 1 {
+			t.Errorf("expected exactly one dangling-symlink hint:\n%s", out)
+		}
+		for _, quiet := range []string{"removed.service", "moved.service"} {
+			if strings.Contains(out, quiet) {
+				t.Errorf("doctor unexpectedly reported %s:\n%s", quiet, out)
+			}
+		}
+
+		// -fix must not remove dangling symlinks.
+		if err := e.run("doctor", "-fix"); err == nil {
+			t.Fatalf("doctor -fix exited 0 with dangling unit symlinks:\n%s", e.out.String())
+		}
+		for _, p := range []string{sysLink, userLink} {
+			if _, err := os.Lstat(p); err != nil {
+				t.Errorf("doctor -fix removed %s: %v", p, err)
+			}
+		}
+	})
+
+	t.Run("runs even when host.toml is invalid", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\n"), 0o644))
+		sysLink := filepath.Join(e.root, "etc/systemd/system/multi-user.target.wants/gone.service")
+		must(t, os.MkdirAll(filepath.Dir(sysLink), 0o755))
+		must(t, os.Symlink("/usr/lib/systemd/system/gone.service", sysLink))
+
+		if err := e.run("doctor"); err == nil {
+			t.Fatalf("doctor exited 0:\n%s", e.out.String())
+		}
+		want := "✗ dangling system unit symlink: " + sysLink + " -> /usr/lib/systemd/system/gone.service"
+		if !strings.Contains(e.out.String(), want) {
+			t.Errorf("doctor missed dangling link with invalid host.toml:\n%s", e.out.String())
+		}
+	})
+}

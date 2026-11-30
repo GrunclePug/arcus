@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -339,10 +340,13 @@ func (a *app) present(kind string) (map[string]bool, error) {
 	switch kind {
 	case state.Pacman, state.Apt, state.AUR, state.Local:
 		return a.packages.Installed()
-	case state.SystemUnits:
-		return system.EnabledUnits(a.root, a.unitDirs(false))
-	case state.UserUnits:
-		return system.EnabledUnits(a.root, a.unitDirs(true))
+	case state.SystemUnits, state.UserUnits:
+		direct, indirectAll, _, err := a.enabledUnits(kind == state.UserUnits, nil)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(direct, indirectAll)
+		return direct, nil
 	case state.Groups:
 		return system.Groups(a.user)
 	case state.HomeDirs:
@@ -407,6 +411,63 @@ func (a *app) homeLinks() (map[string]bool, error) {
 	return present, nil
 }
 
+// presentForRemoval queries what of kind still has state on the system to undo
+// or hand over. For units, this includes Also=-only wrappers with at least one
+// directly enabled target so turning off or pruning a partially disabled
+// wrapper does not orphan its remaining targets.
+func (a *app) presentForRemoval(kind string) (map[string]bool, error) {
+	if kind == state.SystemUnits || kind == state.UserUnits {
+		direct, _, indirectAny, err := a.enabledUnits(kind == state.UserUnits, nil)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(direct, indirectAny)
+		return direct, nil
+	}
+	return a.present(kind)
+}
+
+// enabledUnits returns directly enabled units and Also=-only units (among
+// those declared by loaded modules or recorded in state): indirectAll holds
+// those with every installable Also= target enabled, and indirectAny holds
+// those with at least one installable Also= target enabled.
+func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, indirectAny map[string]bool, err error) {
+	kind := state.SystemUnits
+	if user {
+		kind = state.UserUnits
+	}
+	if st == nil {
+		h := a.systemHalf()
+		if user {
+			h = a.userHalf()
+		}
+		if st, err = h.loadState(); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	dirs := a.unitDirs(user)
+	direct, err = system.EnabledUnits(a.root, dirs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var candidates []string
+	for _, m := range a.modules {
+		if user {
+			candidates = append(candidates, m.Units.User...)
+		} else {
+			candidates = append(candidates, m.Units.System...)
+		}
+	}
+	for _, owned := range st.Owned[kind] {
+		candidates = append(candidates, owned...)
+	}
+	indirectAll, indirectAny, err = system.IndirectEnabled(a.root, dirs, direct, candidates)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return direct, indirectAll, indirectAny, nil
+}
+
 // situation loads a half's state and queries what its plan depends on. When
 // aurRemoved is set (system half during planning before AURRemove runs), those
 // direct AUR removals are projected out of Installed and RequiredBy so the
@@ -424,13 +485,13 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 		kinds []string
 		into  *map[string]bool
 	}
-	queries := []query{{[]string{state.AUR}, &s.Installed}, {[]string{state.UserUnits}, &s.Units},
+	queries := []query{{[]string{state.AUR}, &s.Installed},
 		{[]string{state.HomeDirs}, &s.Dirs}, {[]string{state.HomeLinks}, &s.Links}}
 	leavingKinds := []string{state.AUR}
 	if h.name == "system" {
 		leavingKinds = []string{state.Pacman, state.Local}
 		queries = []query{{[]string{in.RepositoryKind(), state.Local, state.AUR}, &s.Installed},
-			{[]string{state.SystemUnits}, &s.Units}, {[]string{state.Groups}, &s.Groups}}
+			{[]string{state.Groups}, &s.Groups}}
 	}
 	for _, q := range queries {
 		if !slices.ContainsFunc(q.kinds, func(k string) bool { return needs(in, st, k) }) {
@@ -441,6 +502,28 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 			return plan.Half{}, err
 		}
 		*q.into = m
+	}
+	unitKind, user := state.UserUnits, true
+	if h.name == "system" {
+		unitKind, user = state.SystemUnits, false
+	}
+	var directUnits, removalUnits map[string]bool
+	if needs(in, st, unitKind) {
+		var indirectAll map[string]bool
+		directUnits, indirectAll, s.UnitIndirect, err = a.enabledUnits(user, st)
+		if err != nil {
+			return plan.Half{}, err
+		}
+		s.Units = maps.Clone(directUnits)
+		if s.Units == nil {
+			s.Units = map[string]bool{}
+		}
+		maps.Copy(s.Units, indirectAll)
+		removalUnits = maps.Clone(directUnits)
+		if removalUnits == nil {
+			removalUnits = map[string]bool{}
+		}
+		maps.Copy(removalUnits, s.UnitIndirect)
 	}
 	for n := range aurRemoved {
 		delete(s.Installed, n)
@@ -466,12 +549,8 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 			return plan.Half{}, err
 		}
 	}
-	unitKind, user := state.UserUnits, true
-	if h.name == "system" {
-		unitKind, user = state.SystemUnits, false
-	}
-	if leavingUnits := in.Removals(st, unitKind, s.Units); len(leavingUnits) > 0 {
-		if err := a.unitTeardownInfo(in, &s, a.unitDirs(user), unitKind, leavingUnits); err != nil {
+	if leavingUnits := in.Removals(st, unitKind, removalUnits); len(leavingUnits) > 0 {
+		if err := a.unitTeardownInfo(in, &s, a.unitDirs(user), directUnits, removalUnits, unitKind, leavingUnits); err != nil {
 			return plan.Half{}, err
 		}
 	}
@@ -481,7 +560,7 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 // unitTeardownInfo fills the Also= and installability metadata plan.unitRemovals
 // needs when a half is releasing units. It over-approximates over leavingUnits
 // rather than duplicating S so only package plan defines staying coverage.
-func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, kind string, leaving []string) error {
+func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, directUnits, removalUnits map[string]bool, kind string, leaving []string) error {
 	s.UnitAlso = map[string][]string{}
 	s.UnitDisable = map[string]system.DisableImpact{}
 	s.UnitInstallable = map[string]bool{}
@@ -505,27 +584,50 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, kind 
 		}
 	}
 	for _, u := range leaving {
-		imp, err := system.DisableClosure(a.root, dirs, s.Units, u)
+		imp, err := system.DisableClosure(a.root, dirs, directUnits, u)
 		if err != nil {
 			return err
 		}
 		s.UnitDisable[u] = imp
+	}
+	checkLinked := func(unit string) error {
+		if _, ok := s.UnitLinked[unit]; ok {
+			return nil
+		}
+		linked, err := system.IsLinkedUnit(a.root, dirs, unit)
+		if err != nil {
+			return err
+		}
+		s.UnitLinked[unit] = linked
+		return nil
 	}
 	// On permission errors in non-root planning, treat collateral as
 	// installable so user-side planning doesn't falsely block while root
 	// exec-system re-checks with full sight.
 	for _, u := range leaving {
 		for tpl := range s.UnitDisable[u].Templates {
-			if _, ok := s.UnitLinked[tpl]; !ok {
-				linked, err := system.IsLinkedUnit(a.root, dirs, tpl)
-				if err != nil {
-					return err
+			if err := checkLinked(tpl); err != nil {
+				return err
+			}
+			for cand := range removalUnits {
+				if cand != tpl && system.Template(cand) == tpl {
+					if err := checkLinked(cand); err != nil {
+						return err
+					}
 				}
-				s.UnitLinked[tpl] = linked
+			}
+			for _, mod := range in.Desired {
+				for _, cand := range declares[mod] {
+					if cand != tpl && system.Template(cand) == tpl {
+						if err := checkLinked(cand); err != nil {
+							return err
+						}
+					}
+				}
 			}
 		}
 		for _, cand := range s.UnitDisable[u].Units {
-			if !s.Units[cand] {
+			if !removalUnits[cand] {
 				continue
 			}
 			if _, ok := s.UnitInstallable[cand]; !ok {
@@ -537,12 +639,8 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, kind 
 				}
 				s.UnitInstallable[cand] = inst
 			}
-			if _, ok := s.UnitLinked[cand]; !ok {
-				linked, err := system.IsLinkedUnit(a.root, dirs, cand)
-				if err != nil {
-					return err
-				}
-				s.UnitLinked[cand] = linked
+			if err := checkLinked(cand); err != nil {
+				return err
 			}
 		}
 	}
@@ -1073,7 +1171,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return err
 			}
 		case plan.HandOver:
-			present, err := a.present(s.Kind())
+			present, err := a.presentForRemoval(s.Kind())
 			if err != nil {
 				return err
 			}
@@ -1092,14 +1190,37 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 }
 
 // add installs, enables or joins, then records what was actually added
-// (absent before, present after) for each step's module. Packages go in
-// one transaction. What was added is recorded even if the command failed
-// halfway, so nothing arcus added is ever lost track of.
+// (absent before, present after) for each step's module. For a completed
+// Enable step, every unit present afterwards is recorded so an Also=-only
+// unit deployed by an earlier stage whose Also= targets were already enabled
+// is owned immediately; on a failed Enable step, partial indirect enablement
+// is still recorded so nothing arcus enabled is lost track of. Packages go in
+// one transaction.
 func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save func() error) error {
 	kind := steps[0].Kind()
-	before, err := a.present(kind)
-	if err != nil {
-		return err
+	var before, beforeAny, beforeDirect map[string]bool
+	var err error
+	if steps[0].Op == plan.Enable {
+		direct, indAll, indAny, perr := a.enabledUnits(kind == state.UserUnits, st)
+		if perr != nil {
+			return perr
+		}
+		beforeDirect = direct
+		before = maps.Clone(direct)
+		if before == nil {
+			before = map[string]bool{}
+		}
+		maps.Copy(before, indAll)
+		beforeAny = maps.Clone(direct)
+		if beforeAny == nil {
+			beforeAny = map[string]bool{}
+		}
+		maps.Copy(beforeAny, indAny)
+	} else {
+		before, err = a.present(kind)
+		if err != nil {
+			return err
+		}
 	}
 
 	var all []string
@@ -1107,6 +1228,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 		all = append(all, s.Names...)
 	}
 	var runErr error
+	enableSucceeded := 0
 	switch steps[0].Op {
 	case plan.Install:
 		if kind == state.AUR {
@@ -1119,6 +1241,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 			if runErr = r.Enable(kind == state.UserUnits, s.Names, s.Now); runErr != nil {
 				break
 			}
+			enableSucceeded++
 		}
 	case plan.Join:
 		for _, g := range all {
@@ -1140,11 +1263,61 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 		}
 	}
 
-	after, err := a.present(kind)
-	if err != nil {
-		return errors.Join(runErr, err)
+	var after, afterAny, afterDirect map[string]bool
+	if steps[0].Op == plan.Enable {
+		direct, indAll, indAny, perr := a.enabledUnits(kind == state.UserUnits, st)
+		if perr != nil {
+			return errors.Join(runErr, perr)
+		}
+		afterDirect = direct
+		after = maps.Clone(direct)
+		if after == nil {
+			after = map[string]bool{}
+		}
+		maps.Copy(after, indAll)
+		afterAny = maps.Clone(direct)
+		if afterAny == nil {
+			afterAny = map[string]bool{}
+		}
+		maps.Copy(afterAny, indAny)
+	} else {
+		after, err = a.present(kind)
+		if err != nil {
+			return errors.Join(runErr, err)
+		}
 	}
-	for _, s := range steps {
+	for i, s := range steps {
+		if steps[0].Op == plan.Enable {
+			var owned []string
+			if i < enableSucceeded {
+				for _, n := range s.Names {
+					if after[n] {
+						owned = append(owned, n)
+					}
+				}
+			} else if i == enableSucceeded {
+				dirs := a.unitDirs(kind == state.UserUnits)
+				for _, n := range s.Names {
+					if (!beforeAny[n] && afterAny[n]) || (!before[n] && after[n]) {
+						owned = append(owned, n)
+						continue
+					}
+					if !afterAny[n] || afterDirect[n] {
+						continue
+					}
+					if imp, derr := system.DisableClosure(a.root, dirs, nil, n); derr == nil {
+						for _, t := range imp.ByEnable {
+							if !beforeDirect[t] && afterDirect[t] {
+								owned = append(owned, n)
+								break
+							}
+						}
+					}
+				}
+			}
+			st.Own(kind, s.Module, owned)
+			continue
+		}
 		st.Own(kind, s.Module, state.Added(s.Names, before, after))
 	}
 	if runErr == nil && steps[0].Op == plan.Install && kind == state.Apt {
@@ -1261,7 +1434,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 func (a *app) disableUnits(st *state.State, steps []plan.Step, reEnable []string, in plan.Input, r *system.Runner, save func() error) error {
 	kind := steps[0].Kind()
 	user := kind == state.UserUnits
-	present, err := a.present(kind)
+	present, err := a.presentForRemoval(kind)
 	if err != nil {
 		return err
 	}
