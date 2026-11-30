@@ -1484,7 +1484,15 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	// with home files alone never needs sudo for an empty system layer.
 	var target []string
 	for _, name := range in.Desired {
-		if slices.Contains(kept, name) || h.Layer.HasTree(name) {
+		if slices.Contains(kept, name) {
+			target = append(target, name)
+			continue
+		}
+		has, err := h.Layer.HasTree(name)
+		if err != nil {
+			return p, err
+		}
+		if has {
 			target = append(target, name)
 		}
 	}

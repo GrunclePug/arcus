@@ -2116,3 +2116,151 @@ func TestCopyDirs(t *testing.T) {
 		}
 	})
 }
+
+func TestSourceLookupErrors(t *testing.T) {
+	t.Run("Stale returns error on unreadable source parent instead of removal", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory mode bits")
+		}
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			src := sb.moduleFile("p", "sub/a", "data")
+			must(t, sb.activate("p"))
+
+			sub := filepath.Dir(src)
+			must(t, os.Chmod(sub, 0o000))
+			t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+			if changes, err := sb.s.Stale("p"); err == nil {
+				t.Fatalf("Stale = %v, nil; want permission error", changes)
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("Stale err = %v, want permission error", err)
+			}
+		})
+	})
+
+	t.Run("Stale returns error on unreadable copy source instead of change", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses file mode bits")
+		}
+		sb := newSandbox(t, halves[1])
+		src := sb.moduleFile("p", "app.conf", "data")
+		must(t, sb.activate("p"))
+
+		must(t, os.Chmod(src, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(src, 0o644) })
+
+		if changes, err := sb.s.Stale("p"); err == nil {
+			t.Fatalf("Stale = %v, nil; want permission error", changes)
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("Stale err = %v, want permission error", err)
+		}
+	})
+
+	t.Run("Stale still reports removal on deleted file, dir-became-file, and non-dir tree", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		srcA := sb.moduleFile("p", "sub/a", "one")
+		srcB := sb.moduleFile("p", "b", "two")
+		must(t, sb.activate("p"))
+
+		// Delete b directly, and replace sub/ with a regular file (ENOTDIR for sub/a).
+		must(t, os.Remove(srcB))
+		sub := filepath.Dir(srcA)
+		must(t, os.RemoveAll(sub))
+		must(t, os.WriteFile(sub, []byte("now a file"), 0o644))
+
+		changes, err := sb.s.Stale("p")
+		must(t, err)
+		var removed, added int
+		for _, c := range changes {
+			switch c.Op {
+			case '-':
+				removed++
+			case '+':
+				added++
+			}
+		}
+		if removed != 2 || added != 1 {
+			t.Fatalf("Stale = %v, want 2 removals and 1 addition (sub)", changes)
+		}
+
+		// Replacing the tree root itself with a regular file removes entries without emitting + Target.
+		tree := filepath.Join(sb.module("p"), "home")
+		must(t, os.RemoveAll(tree))
+		must(t, os.WriteFile(tree, []byte("not a dir"), 0o644))
+		changes, err = sb.s.Stale("p")
+		must(t, err)
+		for _, c := range changes {
+			if c.Op != '-' {
+				t.Errorf("unexpected non-removal change when tree is a file: %+v", c)
+			}
+		}
+		if len(changes) != 2 {
+			t.Errorf("Stale with file tree = %v, want 2 removals", changes)
+		}
+	})
+
+	t.Run("HasTree and Activate surface non-absence stat errors", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		if ok, err := sb.s.HasTree("unknown"); err != nil || ok {
+			t.Errorf("HasTree(unknown) = %v, %v; want false, nil", ok, err)
+		}
+		must(t, os.MkdirAll(sb.module("empty"), 0o755))
+		if ok, err := sb.s.HasTree("empty"); err != nil || ok {
+			t.Errorf("HasTree(empty) = %v, %v; want false, nil", ok, err)
+		}
+		fileDir := sb.module("filetree")
+		must(t, os.MkdirAll(fileDir, 0o755))
+		must(t, os.WriteFile(filepath.Join(fileDir, "home"), []byte("x"), 0o644))
+		if ok, err := sb.s.HasTree("filetree"); err != nil || ok {
+			t.Errorf("HasTree(filetree) = %v, %v; want false, nil", ok, err)
+		}
+		sb.moduleFile("present", "a", "one")
+		if ok, err := sb.s.HasTree("present"); err != nil || !ok {
+			t.Errorf("HasTree(present) = %v, %v; want true, nil", ok, err)
+		}
+
+		if os.Geteuid() == 0 {
+			return
+		}
+		sb.moduleFile("locked", "a", "one")
+		locked := sb.module("locked")
+		must(t, os.Chmod(locked, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+		if ok, err := sb.s.HasTree("locked"); err == nil || ok {
+			t.Fatalf("HasTree(locked) = %v, %v; want false, permission error", ok, err)
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("HasTree(locked) err = %v, want permission error", err)
+		}
+		if err := sb.activate("locked"); err == nil || !errors.Is(err, os.ErrPermission) {
+			t.Errorf("Activate(locked) err = %v, want permission error", err)
+		}
+	})
+
+	t.Run("Audit surfaces unreadable source subdirectories alongside other findings", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory mode bits")
+		}
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("p", "a", "one")
+		must(t, sb.activate("p"))
+
+		// Delete the deployed host link (one finding) and add an unreadable source subdir (second finding).
+		must(t, os.Remove(filepath.Join(sb.host, "a")))
+		secret := filepath.Join(sb.module("p"), "home", "etc", "secret")
+		must(t, os.MkdirAll(secret, 0o755))
+		must(t, os.WriteFile(filepath.Join(secret, "hidden"), []byte("x"), 0o644))
+		must(t, os.Chmod(secret, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(secret, 0o755) })
+
+		findings, err := sb.s.Audit("p", sb.stack)
+		must(t, err)
+		joined := strings.Join(findings, "\n")
+		if !strings.Contains(joined, "deployment is missing") {
+			t.Errorf("Audit lost missing-deployment finding:\n%s", joined)
+		}
+		if !strings.Contains(joined, "cannot inspect source") || !strings.Contains(joined, secret) {
+			t.Errorf("Audit missed unreadable source subdir %s:\n%s", secret, joined)
+		}
+	})
+}

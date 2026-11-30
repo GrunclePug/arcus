@@ -63,7 +63,17 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 	var added int
 	if tree := s.tree(module); tree != "" {
 		_ = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && !deployed[src] {
+			if err != nil {
+				if src == tree && errors.Is(err, iofs.ErrNotExist) {
+					return nil
+				}
+				findings = append(findings, fmt.Sprintf("cannot inspect source %s: %v", src, err))
+				return nil
+			}
+			if src == tree || d.IsDir() {
+				return nil
+			}
+			if !deployed[src] {
 				added++
 			}
 			return nil
@@ -225,8 +235,9 @@ type Change struct {
 // removed from the module since it was turned on, copies whose source content
 // or executable bit changed, and recorded links whose host path now requires a
 // copy. Other symlinked files follow their source by themselves and are never
-// stale. Non-regular files in copy paths return an error so restacking refuses
-// before tearing down active layers. An empty result means the layer is current.
+// stale. Non-regular files in copy paths and source lookup or read errors
+// return an error so restacking refuses before tearing down active layers. An
+// empty result means the layer is current.
 func (s *Stacker) Stale(module string) ([]Change, error) {
 	l, err := s.LoadLedger(module)
 	if err != nil {
@@ -240,16 +251,27 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 	recorded := make(map[string]bool, len(l.Entries))
 	for _, e := range l.Entries {
 		recorded[e.Src] = true
-		info, err := os.Lstat(e.Src)
-		switch {
-		case err != nil, info.IsDir(), s.inCache(e):
+		if s.inCache(e) {
 			// A cache deployed before caches were skipped goes with the next redeploy.
 			changes = append(changes, Change{'-', e.Host, e.Src})
-		case s.copyHost(e.Host) && !info.Mode().IsRegular():
+			continue
+		}
+		info, err := os.Lstat(e.Src)
+		switch {
+		case isAbsent(err):
+			changes = append(changes, Change{'-', e.Host, e.Src})
+		case err != nil:
+			return nil, fmt.Errorf("inspecting source %s: %w", e.Src, err)
+		case info.IsDir():
+			changes = append(changes, Change{'-', e.Host, e.Src})
+		case (s.copyHost(e.Host) || e.Kind == KindCopy) && !info.Mode().IsRegular():
 			return nil, fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", e.Src)
 		case e.Kind == KindCopy:
 			sum, err := hashFile(e.Src)
-			if err != nil || sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
+			if err != nil {
+				return nil, fmt.Errorf("hashing source %s: %w", e.Src, err)
+			}
+			if sum != e.SHA256 || copyMode(info.Mode()) != e.Mode {
 				changes = append(changes, Change{'~', e.Host, e.Src})
 			}
 		case e.Kind == KindLink && s.copyHost(e.Host):
@@ -262,8 +284,11 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		return changes, nil
 	}
 	err = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || recorded[src] {
+		if err != nil {
 			return err
+		}
+		if src == tree || d.IsDir() || recorded[src] {
+			return nil
 		}
 		host, err := s.hostPathFor(tree, src)
 		if err != nil {
