@@ -305,6 +305,9 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
 		return err
 	}
+	if f != nil && slices.Contains(f.Modules, newName) {
+		return fmt.Errorf("host file already lists %q", newName)
+	}
 	sh := a.systemHalf()
 	sst, err := sh.loadState()
 	if err != nil {
@@ -322,9 +325,38 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	if inUser {
-		if err := uh.layer.CheckRename(oldName, newName, ust.Modules); err != nil {
+	if err := uh.layer.CheckRename(oldName, newName, ust.Modules); err != nil {
+		return err
+	}
+	if ust.Has(newName) {
+		return fmt.Errorf("the user half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+	}
+	if err := sh.layer.CheckRenameLedgers(oldName, newName, sst.Modules, !inSystem); err != nil {
+		return err
+	}
+	if inSystem && sst.Has(newName) {
+		return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+	}
+	if !inSystem {
+		// On a retry after the system half was already renamed, any coherent
+		// system ledger at newName must correspond to oldDir's system tree and
+		// already point at newDir/system.
+		if newL, err := sh.layer.LoadLedger(newName); err != nil {
 			return err
+		} else if newL != nil {
+			hasSys, err := sh.layer.HasTree(oldName)
+			if err != nil {
+				return err
+			}
+			if !hasSys {
+				return fmt.Errorf("the system half already has a ledger for %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+			}
+			prefix := filepath.Join(newDir, sh.layer.Subdir) + string(filepath.Separator)
+			for _, e := range newL.Entries {
+				if !strings.HasPrefix(e.Src, prefix) {
+					return fmt.Errorf("the system half already has a ledger for %q from another directory; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+				}
+			}
 		}
 	}
 	// Renaming a module nothing selects or records changes no state: like

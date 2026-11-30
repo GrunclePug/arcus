@@ -2922,3 +2922,144 @@ func TestRestackRootOnlyHashMatch(t *testing.T) {
 		t.Errorf("backup file = %q, want %q", got, "host original\n")
 	}
 }
+
+func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
+	t.Run("user orphan ledger refused without sudo and succeeds after doctor -fix", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+		oldDir := e.module("old", "", map[string]string{"home/.oldrc": "from old\n"})
+		dirs := map[string]string{"old": oldDir}
+		must(t, layer.NewHome(e.home, filepath.Join(e.home, ".local/state/arcus"), dirs).Activate(context.Background(), "old", nil))
+
+		sudosBefore := e.sudos
+		err := e.run("mv", "old", "new")
+		if err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("mv with user orphan err = %v, want doctor -fix refusal", err)
+		}
+		if e.sudos != sudosBefore {
+			t.Errorf("mv called sudo on user orphan (%d -> %d)", sudosBefore, e.sudos)
+		}
+		if _, err := os.Stat(oldDir); err != nil {
+			t.Fatalf("old module dir was moved despite refusal: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.home, ".local/state/arcus/ledger/old.json")); err != nil {
+			t.Fatalf("old orphan ledger vanished: %v", err)
+		}
+
+		must(t, e.run("doctor", "-fix"))
+		must(t, e.run("mv", "old", "new"))
+		if _, err := os.Stat(filepath.Join(filepath.Dir(oldDir), "new")); err != nil {
+			t.Fatalf("new module dir missing after repair + mv: %v", err)
+		}
+	})
+
+	t.Run("system orphan ledger and destination orphan refused before sudo", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+		oldDir := e.module("old", "", map[string]string{"system/etc/old.conf": "old\n"})
+		dirs := map[string]string{"old": oldDir}
+		must(t, layer.NewSystem(e.root, filepath.Join(e.root, "var/lib/arcus"), dirs).Activate(context.Background(), "old", nil))
+
+		sudosBefore := e.sudos
+		if err := e.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("mv with system orphan err = %v, want doctor -fix refusal", err)
+		}
+		if e.sudos != sudosBefore {
+			t.Errorf("mv called sudo on system orphan (%d -> %d)", sudosBefore, e.sudos)
+		}
+		if _, err := os.Stat(oldDir); err != nil {
+			t.Fatalf("old module dir moved despite system orphan: %v", err)
+		}
+
+		// Destination-only orphan in the system half is also caught before sudo.
+		must(t, e.run("doctor", "-fix"))
+		dstDir := filepath.Join(e.home, ".config/arcus/modules/ghost")
+		must(t, os.MkdirAll(filepath.Join(dstDir, "system/etc"), 0o755))
+		must(t, os.WriteFile(filepath.Join(dstDir, "system/etc/ghost.conf"), []byte("g\n"), 0o644))
+		must(t, layer.NewSystem(e.root, filepath.Join(e.root, "var/lib/arcus"), map[string]string{"ghost": dstDir}).Activate(context.Background(), "ghost", nil))
+		must(t, os.RemoveAll(dstDir))
+
+		sudosBefore = e.sudos
+		if err := e.run("mv", "old", "ghost"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("mv onto destination system orphan err = %v, want doctor -fix refusal", err)
+		}
+		if e.sudos != sudosBefore {
+			t.Errorf("mv called sudo on destination system orphan (%d -> %d)", sudosBefore, e.sudos)
+		}
+	})
+
+	t.Run("stale destination state and restack hold refused", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("old", "", map[string]string{"home/.oldrc": "x\n"})
+		e.module("stale", "[units]\nuser = [\"stale.service\"]\n", nil)
+		must(t, e.run("on", "-y", "stale"))
+		// Remove module directory and host entry without applying, leaving stale user state.
+		must(t, os.RemoveAll(filepath.Join(e.home, ".config/arcus/modules/stale")))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+
+		if err := e.run("mv", "old", "stale"); err == nil || !strings.Contains(err.Error(), "still records resources") {
+			t.Fatalf("mv onto stale user state err = %v", err)
+		}
+
+		// Active system hold ledger also refuses before sudo.
+		e2 := newEnv(t)
+		e2.module("old", "", map[string]string{"home/.oldrc": "x\n"})
+		must(t, layer.NewSystem(e2.root, filepath.Join(e2.root, "var/lib/arcus"), nil).Hold())
+		sudosBefore := e2.sudos
+		if err := e2.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("mv with system hold err = %v, want doctor -fix refusal", err)
+		}
+		if e2.sudos != sudosBefore {
+			t.Errorf("mv called sudo despite system hold (%d -> %d)", sudosBefore, e2.sudos)
+		}
+	})
+
+	t.Run("documented root-first retry completes after fixing failure", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("old", "", map[string]string{
+			"home/.config/app/rc": "home old\n",
+			"system/etc/old.conf": "sys old\n",
+		})
+		must(t, e.run("on", "-y", "old"))
+
+		// Trigger a mid-mv failure right after exec-system -mv succeeds:
+		// swap home/.config/app into a symlink inside the sudo hook so the
+		// second uh.layer.CheckRename fails after the system half is renamed.
+		syncDir := filepath.Join(e.root, "sync-app")
+		appDir := filepath.Join(e.home, ".config/app")
+		a := e.app("")
+		origSudo := a.sudo
+		a.sudo = func(args []string) error {
+			if err := origSudo(args); err != nil {
+				return err
+			}
+			must(t, os.Rename(appDir, syncDir))
+			return os.Symlink(syncDir, appDir)
+		}
+		e.out.Reset()
+		if err := a.run([]string{"mv", "old", "new"}); err == nil || !strings.Contains(err.Error(), "re-run 'arcus mv old new'") {
+			t.Fatalf("first mv err = %v, want retry advice", err)
+		}
+
+		// Restore appDir as a real directory and follow the retry instruction.
+		must(t, os.Remove(appDir))
+		must(t, os.Rename(syncDir, appDir))
+		sudosBefore := e.sudos
+		must(t, e.run("mv", "old", "new"))
+		if e.sudos != sudosBefore {
+			t.Errorf("retry unexpectedly invoked sudo again (%d -> %d)", sudosBefore, e.sudos)
+		}
+		if got := e.hostModules(); !slices.Equal(got, []string{"new"}) {
+			t.Errorf("host modules after retry = %v, want [new]", got)
+		}
+		if got := e.state(false).Modules; !slices.Equal(got, []string{"new"}) {
+			t.Errorf("user modules after retry = %v, want [new]", got)
+		}
+		if got := e.state(true).Modules; !slices.Equal(got, []string{"new"}) {
+			t.Errorf("system modules after retry = %v, want [new]", got)
+		}
+		must(t, e.run("doctor"))
+	})
+}
