@@ -188,7 +188,7 @@ func TestDeploys(t *testing.T) {
 }
 
 func TestValidateName(t *testing.T) {
-	for _, bad := range []string{"", ".", "..", "../x", "a/b", "-lead", "_lead", "orig", "arcus-foreign", "has space", "a.b", "River"} {
+	for _, bad := range []string{"", ".", "..", "../x", "a/b", "-lead", "_lead", "orig", "foreign", "arcus-foreign", "has space", "a.b", "River"} {
 		if ValidateName(bad) == nil {
 			t.Errorf("%q should be rejected", bad)
 		}
@@ -197,6 +197,31 @@ func TestValidateName(t *testing.T) {
 		if err := ValidateName(good); err != nil {
 			t.Errorf("%q rejected: %v", good, err)
 		}
+	}
+
+	dir := writeModule(t, t.TempDir(), "foreign", ``)
+	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "arcus apply") {
+		t.Errorf("Load(foreign) err = %v, want manual migration hint", err)
+	}
+}
+
+func TestRejectsReservedBackupDirComponent(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest string
+	}{
+		{"dirs direct", `dirs = [".arcus"]`},
+		{"dirs nested", `dirs = [".config/.arcus/sub"]`},
+		{"links path", `links = { ".config/.arcus/foo" = "Sync/foo" }`},
+		{"links target", `links = { ".config/foo" = "Sync/.arcus/foo" }`},
+		{"appimage path", "[appimages.app]\nurl = \"https://example.org/a.AppImage\"\nsha256 = \"" + strings.Repeat("a", 64) + "\"\npath = \".arcus/a.AppImage\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse("ok", "", tc.manifest); err == nil || !strings.Contains(err.Error(), ".arcus") {
+				t.Fatalf("Parse(%s) err = %v, want .arcus rejection", tc.name, err)
+			}
+		})
 	}
 }
 
