@@ -159,7 +159,7 @@ scenario_install() {
 	guest install "starter config and desktop profile written" 'test -f /home/tester/.config/arcus/config.toml && test -f /home/tester/.config/arcus/profiles/desktop.toml && grep -q desktop /home/tester/.local/state/arcus/host.toml'
 	guest install "starter home symlinks deployed" 'test "$(readlink /home/tester/.inputrc)" = /home/tester/.config/arcus/modules/shell/home/.inputrc && test "$(readlink /home/tester/.config/sway/config)" = /home/tester/.config/arcus/modules/sway/home/.config/sway/config'
 	guest install "sway desktop packages installed" 'pacman -Q sway foot wmenu swaybg polkit ttf-dejavu'
-	guest install "no .orig backups left in home" 'test -z "$(find /home/tester -name "*.orig")"'
+	guest install "no backups left in home" 'test -z "$(find /home/tester \( -name ".arcus" -o -name "*.orig" \))"'
 	stop install
 }
 
