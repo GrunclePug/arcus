@@ -1489,6 +1489,19 @@ func (s *Stacker) Rollback(module string) error {
 			problems = append(problems, fmt.Sprintf("%s was modified; left in place", st.loc))
 			continue
 		}
+		if !st.finished && e.Backup != "" {
+			backupExists, berr := statExists(e.Backup)
+			if berr != nil {
+				problems = append(problems, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
+				continue
+			}
+			if backupExists {
+				if werr := verifyRenameDir(e.Backup); werr != nil {
+					problems = append(problems, werr.Error())
+					continue
+				}
+			}
+		}
 		if err := s.teardownEntry(l, i, nil, false); err != nil {
 			problems = append(problems, err.Error())
 			continue
