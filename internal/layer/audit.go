@@ -36,12 +36,13 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 	deployed := make(map[string]bool, len(l.Entries))
 	for i, e := range l.Entries {
 		deployed[e.Src] = true
-		// Below a symlinked parent the deployment can't be judged, and
-		// teardown refuses; the module's source can still be checked.
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
+		// Below a symlinked parent or obstructed backup dir the deployment
+		// can't be judged, and teardown refuses; the module's source can still
+		// be checked.
+		if dir, affected, perr := s.checkEntryPaths(e, above); dir != "" {
+			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 		} else if perr != nil {
-			msg, isNote := s.classifyInspect(e.Host, perr)
+			msg, isNote := s.classifyInspect(affected, perr)
 			if isNote {
 				notes = append(notes, msg)
 			} else {
@@ -312,6 +313,11 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			return nil, fmt.Errorf("inspecting source %s: %w", e.Src, err)
 		case info.IsDir():
 			changes = append(changes, Change{'-', e.Host, e.Src})
+		case func() bool {
+			rel, rerr := filepath.Rel(s.Target, e.Host)
+			return rerr == nil && hasBackupDirComponent(rel)
+		}():
+			return nil, fmt.Errorf("%s: path uses reserved directory %q; rename it", e.Src, BackupDir)
 		case (s.copyHost(e.Host) || e.Kind == KindCopy) && !info.Mode().IsRegular():
 			return nil, fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", e.Src)
 		case e.Kind == KindCopy:
@@ -341,7 +347,17 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 			}
 			return err
 		}
-		if src == tree || d.IsDir() || recorded[src] {
+		if src == tree || d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(tree, src)
+		if err != nil {
+			return err
+		}
+		if hasBackupDirComponent(rel) {
+			return fmt.Errorf("%s: path uses reserved directory %q; rename it", src, BackupDir)
+		}
+		if recorded[src] {
 			return nil
 		}
 		host, err := s.hostPathFor(tree, src)

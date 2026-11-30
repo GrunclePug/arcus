@@ -1,6 +1,7 @@
 package layer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,4 +161,332 @@ func TestEnsureCheckAndPruneBackupDir(t *testing.T) {
 			t.Fatalf("ensureBackupDir(0775) err = %v", err)
 		}
 	})
+}
+
+func TestBackupDirObstructionsRefused(t *testing.T) {
+	obstruct := func(t *testing.T, sb *sandbox, path, kind string) {
+		t.Helper()
+		must(t, os.RemoveAll(path))
+		switch kind {
+		case "file":
+			must(t, os.WriteFile(path, []byte("not a dir"), 0o644))
+		case "symlink":
+			outside := filepath.Join(sb.root, "outside-"+filepath.Base(path))
+			must(t, os.MkdirAll(outside, 0o755))
+			must(t, os.Symlink(outside, path))
+		}
+	}
+
+	for _, kind := range []string{"file", "symlink"} {
+		for _, where := range []string{"root", "bucket"} {
+			t.Run(kind+" at "+where, func(t *testing.T) {
+				eachHalf(t, func(t *testing.T, sb *sandbox) {
+					sb.hostFile("sub/rc", "original")
+					sb.moduleFile("a", "sub/rc", "from a")
+					host := filepath.Join(sb.host, "sub/rc")
+					target := backupRoot(host)
+					if where == "bucket" {
+						must(t, os.MkdirAll(backupRoot(host), 0o755))
+						target = backupBucket(host)
+					}
+					obstruct(t, sb, target, kind)
+
+					if _, err := sb.s.Preview("a", nil, nil, nil, nil); err == nil {
+						t.Fatalf("Preview succeeded with %s obstructing %s", kind, where)
+					}
+					if err := sb.activate("a"); err == nil {
+						t.Fatalf("Activate succeeded with %s obstructing %s", kind, where)
+					}
+					sb.assertNoLedgers()
+
+					// Clear obstruction, activate cleanly, then replace .arcus or bucket.
+					// Deactivate (normal and -f), Rollback, and Audit must refuse instead
+					// of treating ENOTDIR as a missing/restored backup.
+					must(t, os.RemoveAll(backupRoot(host)))
+					must(t, sb.activate("a"))
+					saved := filepath.Join(sb.root, "saved-arcus")
+					must(t, os.Rename(backupRoot(host), saved))
+					if where == "bucket" {
+						must(t, os.MkdirAll(backupRoot(host), 0o755))
+					}
+					obstruct(t, sb, target, kind)
+
+					for _, force := range []bool{false, true} {
+						if err := sb.deactivate("a", force); err == nil {
+							t.Fatalf("Deactivate(force=%v) succeeded with %s at %s", force, kind, where)
+						}
+						sb.wantEntries("a", 1)
+					}
+					if err := sb.s.Rollback("a"); err == nil {
+						t.Fatalf("Rollback succeeded with %s at %s", kind, where)
+					}
+					sb.wantEntries("a", 1)
+
+					findings, _, err := sb.s.Audit("a", sb.stack)
+					must(t, err)
+					if len(findings) == 0 {
+						t.Fatalf("Audit reported no findings for %s at %s", kind, where)
+					}
+
+					// Restore real .arcus and verify teardown converges.
+					must(t, os.RemoveAll(backupRoot(host)))
+					must(t, os.Rename(saved, backupRoot(host)))
+					must(t, sb.deactivate("a", false))
+					if got := sb.read("sub/rc"); got != "original" {
+						t.Fatalf("rc = %q, want original restored", got)
+					}
+					sb.assertNoLedgers()
+				})
+			})
+		}
+	}
+
+	t.Run("force deactivate with no prior backup refuses obstructed .arcus", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("p", "rc", "from p")
+			must(t, sb.activate("p"))
+			must(t, os.Remove(filepath.Join(sb.host, "rc")))
+			sb.hostFile("rc", "edited")
+			must(t, os.WriteFile(filepath.Join(sb.host, BackupDir), []byte("file"), 0o644))
+
+			if err := sb.deactivate("p", true); err == nil || !strings.Contains(err.Error(), "not a directory") {
+				t.Fatalf("Deactivate(-f) err = %v, want not-a-directory refusal", err)
+			}
+			if got := sb.read("rc"); got != "edited" {
+				t.Fatalf("rc changed on refusal: %q", got)
+			}
+			sb.wantEntries("p", 1)
+		})
+	})
+
+	t.Run("CheckRename refuses obstructed grouped backup", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("old", "rc", "from old")
+			sb.moduleFile("top", "rc", "from top")
+			must(t, sb.activate("old"))
+			must(t, sb.activate("top"))
+			host := filepath.Join(sb.host, "rc")
+			must(t, os.RemoveAll(backupRoot(host)))
+			must(t, os.WriteFile(backupRoot(host), []byte("file"), 0o644))
+
+			oldDir := sb.s.Dirs["old"]
+			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "not a directory") {
+				t.Fatalf("CheckRename err = %v, want not-a-directory refusal", err)
+			}
+		})
+	})
+}
+
+func TestBuriedForeignAsideUsesHostBucket(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("foo/rc", "original")
+		sb.moduleFile("a", "foo/rc", "from a")
+		sb.moduleFile("b", "foo/rc", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b"))
+
+		// Modify a's buried deployment inside foo/.arcus/rc/a.
+		buried := filepath.Join(sb.host, "foo/.arcus/rc/a")
+		must(t, os.Remove(buried))
+		must(t, os.WriteFile(buried, []byte("user buried edit"), 0o644))
+
+		must(t, sb.deactivate("a", true))
+		if got := sb.read("foo/.arcus/rc/foreign"); got != "user buried edit" {
+			t.Fatalf("buried aside = %q, want user buried edit at foo/.arcus/rc/foreign", got)
+		}
+		if exists(filepath.Join(sb.host, "foo/.arcus/rc/.arcus")) {
+			t.Fatal("buried -f aside nested a second .arcus directory inside the bucket")
+		}
+		if got := sb.read("foo/rc"); got != "from b" {
+			t.Fatalf("foo/rc = %q, want from b", got)
+		}
+
+		// Turning b off restores original and keeps the foreign aside intact.
+		must(t, sb.deactivate("b", false))
+		if got := sb.read("foo/rc"); got != "original" {
+			t.Fatalf("foo/rc = %q, want original", got)
+		}
+		if got := sb.read("foo/.arcus/rc/foreign"); got != "user buried edit" {
+			t.Fatalf("foreign aside lost after b teardown: %q", got)
+		}
+		sb.assertNoLedgers()
+	})
+}
+
+func TestMixedLegacyAndGroupedStack(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("f", "orig f")
+		sb.hostFile("g", "orig g")
+		sb.moduleFile("old", "f", "old f")
+		sb.moduleFile("old", "g", "old g")
+		sb.moduleFile("top", "f", "top f")
+		sb.moduleFile("top", "g", "top g")
+		before := sb.snapshot()
+
+		must(t, sb.activate("old"))
+		must(t, sb.activate("top"))
+
+		// Rewrite old's f backup and top's f backup to pre-0.17.0 legacy sidecars,
+		// while leaving g in the grouped .arcus/g/ layout.
+		oldL, err := sb.s.LoadLedger("old")
+		must(t, err)
+		for i := range oldL.Entries {
+			if filepath.Base(oldL.Entries[i].Host) == "f" {
+				legacy := filepath.Join(sb.host, "f.orig")
+				must(t, os.Rename(oldL.Entries[i].Backup, legacy))
+				oldL.Entries[i].Backup = legacy
+			}
+		}
+		must(t, sb.s.saveLedger(oldL))
+
+		topL, err := sb.s.LoadLedger("top")
+		must(t, err)
+		for i := range topL.Entries {
+			if filepath.Base(topL.Entries[i].Host) == "f" {
+				legacy := filepath.Join(sb.host, "f.old")
+				must(t, os.Rename(topL.Entries[i].Backup, legacy))
+				sb.s.pruneBackupDirs(topL.Entries[i].Host)
+				topL.Entries[i].Backup = legacy
+			}
+		}
+		must(t, sb.s.saveLedger(topL))
+
+		// Rename retags f.old -> f.new in-place and .arcus/g/old -> .arcus/g/new in-place.
+		oldDir, newDir := sb.s.Dirs["old"], filepath.Join(sb.profDir, "new")
+		must(t, os.Rename(oldDir, newDir))
+		delete(sb.s.Dirs, "old")
+		sb.s.Dirs["new"] = newDir
+		must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
+		sb.stack = []string{"new", "top"}
+
+		if got := sb.read("f.new"); got != "old f" {
+			t.Errorf("legacy backup not retagged in-place: f.new = %q", got)
+		}
+		if exists(filepath.Join(sb.host, ".arcus/f")) {
+			t.Error("Rename migrated legacy backup into .arcus/f instead of retagging in-place")
+		}
+		if got := sb.read(".arcus/g/new"); got != "old g" {
+			t.Errorf("grouped backup not retagged in-place: .arcus/g/new = %q", got)
+		}
+
+		// Splicing new out under top transfers both legacy f.orig and grouped .arcus/g/orig cleanly.
+		must(t, sb.deactivate("new", false))
+		must(t, sb.deactivate("top", false))
+		assertSame(t, before, sb.snapshot())
+		sb.assertNoLedgers()
+	})
+}
+
+func TestUnprivilegedSystemPreviewAndAuditWithRestrictedBackupDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode bits")
+	}
+	sb := newSandbox(t, halves[1])
+	sb.hostFile("a.conf", "orig a")
+	sb.hostFile("b.conf", "orig b")
+	sb.moduleFile("a", "a.conf", "from a")
+	sb.moduleFile("b", "b.conf", "from b")
+	must(t, sb.activate("a"))
+
+	// Make .arcus unreadable/unsearchable as if owned 0700 by root.
+	arcusDir := filepath.Join(sb.host, BackupDir)
+	must(t, os.Chmod(arcusDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(arcusDir, 0o755) })
+
+	entries, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil)
+	if err != nil {
+		t.Fatalf("unprivileged system Preview failed on restricted .arcus: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Backup != filepath.Join(sb.host, ".arcus/b.conf/orig") {
+		t.Fatalf("Preview entries = %+v", entries)
+	}
+
+	findings, notes, err := sb.s.Audit("a", sb.stack)
+	must(t, err)
+	if len(findings) != 0 {
+		t.Errorf("Audit on restricted .arcus reported findings: %v", findings)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "cannot inspect without root") {
+		t.Errorf("Audit notes = %v, want 1 root-only note", notes)
+	}
+}
+
+func TestReservedBackupDirRejectedInTreeAndStale(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.moduleFile("bad", "sub/.arcus/foo", "bad")
+		if _, err := sb.s.Preview("bad", nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {
+			t.Fatalf("Preview(.arcus) err = %v, want reserved directory error", err)
+		}
+		if err := sb.activate("bad"); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {
+			t.Fatalf("Activate(.arcus) err = %v, want reserved directory error", err)
+		}
+
+		// A pre-0.17.0 ledger with a .arcus entry refuses Stale while the file
+		// remains in the module, and drops it cleanly via '-' once deleted.
+		src := sb.moduleFile("legacy", "sub/.arcus/old", "old")
+		host := filepath.Join(sb.host, "sub/.arcus/old")
+		must(t, sb.s.saveLedger(&Ledger{
+			Version: LedgerVersion,
+			Module:  "legacy",
+			Status:  StatusActive,
+			Entries: []Entry{{Host: host, Src: src, Kind: KindLink}},
+		}))
+		if _, err := sb.s.Stale("legacy"); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {
+			t.Fatalf("Stale(existing .arcus) err = %v, want reserved directory error", err)
+		}
+		must(t, os.Remove(src))
+		changes, err := sb.s.Stale("legacy")
+		must(t, err)
+		if len(changes) != 1 || changes[0].Op != '-' || changes[0].Host != host {
+			t.Fatalf("Stale(deleted .arcus) = %+v, want single '-' removal", changes)
+		}
+	})
+}
+
+func TestCrashInsideEnsureAndPruneBackupDirConverges(t *testing.T) {
+	for _, h := range halves {
+		t.Run(h.name+"/activate-fresh-arcus", func(t *testing.T) {
+			for n := 1; ; n++ {
+				sb := newSandbox(t, h)
+				sb.hostFile("fresh", "ORIGINAL")
+				sb.moduleFile("a", "fresh", "from a")
+				before := sb.snapshot()
+
+				crashed, err := runUntilCrash(sb, n, func() error { return sb.s.Activate(context.Background(), "a", nil) })
+				must(t, err)
+				if !crashed {
+					if n == 1 {
+						t.Fatal("no crash points hit")
+					}
+					break
+				}
+				sb.assertLedgerCovers(before, before)
+				must(t, sb.s.Rollback("a"))
+				assertSame(t, before, sb.snapshot())
+				sb.assertNoLedgers()
+			}
+		})
+
+		t.Run(h.name+"/deactivate-prunes-arcus", func(t *testing.T) {
+			for n := 1; ; n++ {
+				sb := newSandbox(t, h)
+				sb.hostFile("fresh", "ORIGINAL")
+				sb.moduleFile("a", "fresh", "from a")
+				before := sb.snapshot()
+				must(t, sb.activate("a"))
+
+				crashed, err := runUntilCrash(sb, n, func() error { return sb.deactivate("a", false) })
+				must(t, err)
+				if !crashed {
+					assertSame(t, before, sb.snapshot())
+					break
+				}
+				sb.assertLedgerCovers(before, before)
+				must(t, sb.deactivate("a", false))
+				assertSame(t, before, sb.snapshot())
+				sb.assertNoLedgers()
+			}
+		})
+	}
 }
