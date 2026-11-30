@@ -56,30 +56,21 @@ func TestAptPlanKinds(t *testing.T) {
 	}
 }
 
-func TestAptCleanPromotesBeforePlanningRemovals(t *testing.T) {
+func TestAptCleanOnePass(t *testing.T) {
 	in := Input{Repository: state.Apt, Protected: []string{"keep"}}
 	p := Installed{
-		All:        set("keep", "dependency", "manual"),
+		All:        set("keep", "dependency", "manual", "orphan"),
 		Explicit:   set("manual"),
-		Unrequired: set("keep", "dependency"),
+		Unrequired: set("orphan"),
 	}
 	steps := Clean(in, p)
-	if len(steps) != 1 || steps[0].Op != MarkExplicit || steps[0].Of != "" || !slices.Equal(steps[0].Names, []string{"keep"}) {
-		t.Fatalf("clean plan = %+v, want only promotion of keep", steps)
+	if len(steps) != 2 {
+		t.Fatalf("clean plan = %+v, want MarkExplicit and RemoveUnlisted", steps)
 	}
-	if !slices.Equal(steps[0].Changes, []string{"Run 'arcus clean' again after marking to recheck autoremovable packages."}) {
-		t.Fatalf("clean plan omitted the deferred-removal hint: %+v", steps)
+	if steps[0].Op != MarkExplicit || steps[0].Of != "" || !slices.Equal(steps[0].Names, []string{"keep"}) || len(steps[0].Changes) != 0 {
+		t.Fatalf("step 0 = %+v, want plain MarkExplicit for keep", steps[0])
 	}
-	p.Unrequired = set("keep")
-	steps = Clean(in, p)
-	if len(steps) != 1 || len(steps[0].Changes) != 0 {
-		t.Fatalf("clean plan without deferred removals = %+v", steps)
-	}
-	p.Explicit["keep"] = true
-	p.Unrequired = set("orphan")
-	p.All["orphan"] = true
-	steps = Clean(in, p)
-	if len(steps) != 1 || steps[0].Op != RemoveUnlisted || steps[0].Of != state.Apt || !slices.Equal(steps[0].Names, []string{"orphan"}) {
-		t.Fatalf("clean plan = %+v, want only removal of orphan", steps)
+	if steps[1].Op != RemoveUnlisted || steps[1].Of != state.Apt || !slices.Equal(steps[1].Names, []string{"orphan"}) {
+		t.Fatalf("step 1 = %+v, want RemoveUnlisted(apt) for orphan", steps[1])
 	}
 }

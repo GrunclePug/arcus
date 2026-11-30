@@ -1,7 +1,8 @@
 // Package system runs the tools arcus changes the system with: pacman, the
-// AUR helper, makepkg, systemctl and gpasswd. Names passed in are validated
-// by the module loader and never start with "-", so they can't be read as
-// options.
+// AUR helper and makepkg on Arch, apt-get, apt-mark, apt-cache, apt-config
+// and dpkg on Debian and Ubuntu, plus systemctl and gpasswd. Names passed in
+// are validated by the module loader and never start with "-", so they can't
+// be read as options.
 package system
 
 import (

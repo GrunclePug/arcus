@@ -289,11 +289,37 @@ func (a *app) doctorMachine(o *opts, r *report) {
 	if a.packages.Name() == state.Pacman {
 		a.doctorMachineModule(r)
 	}
+	if apt, ok := a.packages.(system.Apt); ok {
+		a.doctorAptUnfinished(apt, r)
+	}
 	if in, err := a.hostSelection(o); err == nil { // doctorHost reports the error
 		a.doctorUnits(in, r)
 		a.doctorGroups(in, r)
 	}
 	a.doctorApprovals(r)
+}
+
+// doctorAptUnfinished reports packages left in an unfinished or reinst-required
+// dpkg state. It only reports; recovering dpkg is left to the user.
+func (a *app) doctorAptUnfinished(apt system.Apt, r *report) {
+	bad, err := apt.Unfinished()
+	if err != nil {
+		r.problem("querying dpkg state: %v", err)
+		return
+	}
+	if len(bad) == 0 {
+		return
+	}
+	r.problem("packages in an unfinished dpkg state: %s", strings.Join(bad, ", "))
+	needsFixBroken := slices.ContainsFunc(bad, func(s string) bool {
+		_, st, ok := strings.Cut(s, "(")
+		return ok && (strings.ContainsRune(st, 'H') || strings.ContainsRune(st, 'R'))
+	})
+	if needsFixBroken {
+		fmt.Fprintln(r.w, "    → run 'sudo dpkg --configure -a' and 'sudo apt-get install --fix-broken'")
+	} else {
+		fmt.Fprintln(r.w, "    → run 'sudo dpkg --configure -a'")
+	}
 }
 
 // doctorMachineModule compares the machine module with what 'arcus machine'
@@ -418,7 +444,7 @@ func (a *app) unlistedGroups(in plan.Input) ([]string, error) {
 // base and modules list package names; aurlock's record of what it
 // installed here links the two where they differ.
 func (a *app) doctorApprovals(r *report) {
-	if a.cfg.AURHelper != "aurlock" {
+	if a.packages.Name() != state.Pacman || a.cfg.AURHelper != "aurlock" {
 		return
 	}
 	approved, err := readColumns(filepath.Join(a.xdg("XDG_CONFIG_HOME", ".config"), "aurlock", "approved"))

@@ -9,12 +9,20 @@ tool=$(basename "$0")
 printf '%s %s\n' "$tool" "$*" >> "$dir/log"
 touch "$dir/pkgs" "$dir/deps" "$dir/requires"
 case $tool in
+  apt-config)
+    printf "EXT='%s/deps'\n" "$dir"
+    exit 0 ;;
   dpkg) echo amd64; exit 0 ;;
   dpkg-query)
     while read -r p; do
       arch=amd64
       case $p in *:*) arch=${p#*:} ;; esac
-      printf '%s\t%s\tii \n' "${p%%:*}" "$arch"
+      status='ii '
+      if [ -f "$dir/status" ]; then
+        s=$(awk -v name="$p" '$1 == name { print substr($0, length($1) + 2) }' "$dir/status")
+        if [ -n "$s" ]; then status=$s; fi
+      fi
+      printf '%s\t%s\t%s\n' "${p%%:*}" "$arch" "$status"
     done < "$dir/pkgs"
     exit 0 ;;
 esac
@@ -26,6 +34,7 @@ while [ "$#" -gt 0 ]; do
   case $1 in
     -s) simulate=1; shift ;;
     -y) yes=1; shift ;;
+    -c) shift 2 ;;
     -f) marks=$2; shift 2 ;;
     -o)
       case $2 in Dir::State::extended_states=*) marks=${2#*=} ;; esac
@@ -59,6 +68,13 @@ case $op in
     fi
     if [ "$op" = auto ] && [ -n "$marks" ]; then
       for p in "$@"; do echo "${p%:native}"; done > "$marks"
+      exit 0
+    fi
+    if [ "$op" = manual ] && [ -n "$marks" ]; then
+      for p in "$@"; do
+        awk -v name="${p%:native}" '$0 != name' "$marks" > "$marks.tmp"
+        mv "$marks.tmp" "$marks"
+      done
       exit 0
     fi
     if [ "$op" = remove ]; then

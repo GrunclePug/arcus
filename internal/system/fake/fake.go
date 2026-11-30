@@ -374,7 +374,7 @@ func New(t *testing.T) *System {
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
 		"systemctl": systemctlScript, "id": idScript, "gpasswd": gpasswdScript,
-		"apt-cache": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
+		"apt-cache": aptScript, "apt-config": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
 	}
 	for name, script := range scripts {
 		script = strings.ReplaceAll(script, "%DIR%", "'"+s.Dir+"'")

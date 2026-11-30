@@ -11,19 +11,31 @@ import (
 
 func TestPackagesForRelease(t *testing.T) {
 	for _, tc := range []struct {
-		name, release, want string
+		name, release, want, wantErr string
 	}{
-		{"Arch", "NAME=\"Arch Linux\"\nID=arch\n", "pacman"},
-		{"Debian 13", "ID=debian\nVERSION_ID=\"13\"\n", "apt"},
-		{"Ubuntu 24.04", "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n", "apt"},
-		{"Arch derivative", "ID=endeavouros\nID_LIKE=\"arch\"\n", "pacman"},
-		{"Debian derivative", "ID=example\nID_LIKE='ubuntu debian'\n", "apt"},
-		{"unknown", "ID=fedora\nID_LIKE=\"rhel notdebian\"\n", "pacman"},
-		{"mixed", "ID=arch\nID_LIKE=debian\n", "apt"},
-		{"missing IDs", "", "pacman"},
+		{"Arch", "NAME=\"Arch Linux\"\nID=arch\n", "pacman", ""},
+		{"Arch alias", "ID=archlinux\n", "pacman", ""},
+		{"Debian 13", "ID=debian\nVERSION_ID=\"13\"\n", "apt", ""},
+		{"Ubuntu 24.04", "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n", "apt", ""},
+		{"Arch derivative", "ID=endeavouros\nID_LIKE=\"arch\"\n", "pacman", ""},
+		{"Arch derivative alias", "ID=example\nID_LIKE=\"archlinux\"\n", "pacman", ""},
+		{"Debian derivative", "ID=example\nID_LIKE='ubuntu debian'\n", "apt", ""},
+		{"ID wins over ID_LIKE", "ID=arch\nID_LIKE=debian\n", "pacman", ""},
+		{"unknown", "ID=fedora\nID_LIKE=\"rhel notdebian\"\n", "", `unsupported distribution "fedora"`},
+		{"missing IDs", "", "", "unsupported distribution"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if backend := packagesForRelease(tc.release); backend.Name() != tc.want {
+			backend, err := packagesForRelease(tc.release)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if backend.Name() != tc.want {
 				t.Fatalf("backend = %s, want %s", backend.Name(), tc.want)
 			}
 		})
@@ -32,10 +44,37 @@ func TestPackagesForRelease(t *testing.T) {
 
 func TestParseAptInstalled(t *testing.T) {
 	out := "libc6\tamd64\tii \nlibc6\ti386\tii \nforeign-only\tarm64\tii \n" +
-		"held\tamd64\thi \ncommon\tall\tii \nremoved\tamd64\trc \nbroken\tamd64\tiF \n"
-	want := map[string]bool{"libc6": true, "libc6:i386": true, "foreign-only:arm64": true, "held": true, "common": true}
+		"held\tamd64\thi \ncommon\tall\tii \n" +
+		"unpacked\tamd64\tiU \nhalfconf\tamd64\tiF \nhalfinst\tamd64\tiH \n" +
+		"trigwait\tamd64\tiW \ntrigpend\tamd64\tit \n" +
+		"removed\tamd64\trc \npurged\tamd64\tpn \nuninst\tamd64\tun \n"
+	want := map[string]bool{
+		"libc6": true, "libc6:i386": true, "foreign-only:arm64": true,
+		"held": true, "common": true,
+		"unpacked": true, "halfconf": true, "halfinst": true,
+		"trigwait": true, "trigpend": true,
+	}
 	if got := parseAptInstalled(out, "amd64"); !maps.Equal(got, want) {
 		t.Errorf("installed = %v, want %v", got, want)
+	}
+}
+
+func TestParseAptUnfinished(t *testing.T) {
+	out := "ok\tamd64\tii \nheld\tamd64\thi \n" +
+		"trigwait\tamd64\tiW \ntrigpend\tamd64\tit \n" +
+		"removed\tamd64\trc \nuninst\tamd64\tun \n" +
+		"unpacked\tamd64\tiU \nhalfconf\tamd64\tiF \n" +
+		"halfinst\tamd64\tiH \nreinst-cfg\tamd64\trcR\n" +
+		"foreign\ti386\tiFR\n"
+	want := []string{
+		"foreign:i386 (iFR)",
+		"halfconf (iF)",
+		"halfinst (iH)",
+		"reinst-cfg (rcR)",
+		"unpacked (iU)",
+	}
+	if got := parseAptUnfinished(out, "amd64"); !slices.Equal(got, want) {
+		t.Errorf("unfinished = %v, want %v", got, want)
 	}
 }
 
@@ -49,8 +88,9 @@ func TestParseAptManual(t *testing.T) {
 
 func TestDetectPackagesFallback(t *testing.T) {
 	root := t.TempDir()
-	if backend := DetectPackages(root); backend.Name() != "pacman" {
-		t.Fatalf("missing os-release: backend = %s", backend.Name())
+	backend, err := DetectPackages(root)
+	if err != nil || backend.Name() != "pacman" {
+		t.Fatalf("missing os-release: backend = %v, err = %v", backend, err)
 	}
 	dir := filepath.Join(root, "usr/lib")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -59,8 +99,28 @@ func TestDetectPackagesFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "os-release"), []byte("ID=ubuntu\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if backend := DetectPackages(root); backend.Name() != "apt" {
-		t.Fatalf("fallback os-release: backend = %s", backend.Name())
+	backend, err = DetectPackages(root)
+	if err != nil || backend.Name() != "apt" {
+		t.Fatalf("fallback os-release: backend = %v, err = %v", backend, err)
+	}
+	etc := filepath.Join(root, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "os-release"), []byte("ID=fedora\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectPackages(root); err == nil || !strings.Contains(err.Error(), `unsupported distribution "fedora"`) {
+		t.Fatalf("unsupported os-release: err = %v", err)
+	}
+	if err := os.Remove(filepath.Join(etc, "os-release")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(etc, "os-release"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectPackages(root); err == nil {
+		t.Fatal("expected read error when /etc/os-release is a directory")
 	}
 }
 
@@ -122,16 +182,20 @@ esac`,
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove extra:i386") {
 		t.Errorf("install with unplanned removal: %v", err)
 	}
+	t.Setenv("APT_TEST_RESULT", "Remv outgoing [1]\n")
+	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would not install incoming") {
+		t.Errorf("install that skipped requested package: %v", err)
+	}
 	out, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	calls := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(calls) != 3 {
+	if len(calls) != 4 {
 		t.Fatalf("expected one install simulation per check, got %q", calls)
 	}
 	for _, call := range calls {
-		if !strings.HasPrefix(call, "-s -y ") || !strings.Contains(call, "APT::Get::Mark-Auto=false") {
+		if !strings.HasPrefix(call, "-s -y -c ") || !strings.Contains(call, "APT::Get::Mark-Auto=false") || !strings.Contains(call, "APT::Get::Only-Upgrade=false") {
 			t.Errorf("unexpected simulation flags: %s", call)
 		}
 	}
@@ -146,7 +210,7 @@ func TestAptCheckKeepsIncomingDependencies(t *testing.T) {
 printf 'temporary marks\n' > "$2"`,
 		"apt-get": `case "$*" in
   *' remove -- library:native other:native protected:native'|*' remove -- other:native'|*' remove -- other:native protected:native') ;;
-  *' install -- incoming:native library:native- other:native- protected:native-'|*' install -- incoming:native other:native- library:native-')
+  *' install -- incoming:native library:native- other:native- protected:native-'|*' install -- incoming:native other:native- library:native-'|*' install -- incoming:native other:native- protected:native- library:native-')
     printf 'The following packages have unmet dependencies:\n incoming : Depends: library\n'
     exit 100 ;;
   *' --auto-remove '*' install -- incoming:native')
@@ -178,5 +242,222 @@ esac`,
 	t.Setenv("APT_TEST_EXTRA", "Remv extra [1]\n")
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove extra") {
 		t.Fatalf("install retry with unplanned removal: %v", err)
+	}
+}
+
+func TestAptCheckRemoveVerifiesOutputAndPinsKernels(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "apt-get.log")
+	for name, script := range map[string]string{
+		"dpkg": "echo amd64",
+		"apt-get": `printf '%s\n' "$*" >> "$APT_TEST_LOG"
+printf '%s' "$APT_TEST_RESULT"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("APT_TEST_LOG", log)
+
+	a := Apt{}
+	t.Setenv("APT_TEST_RESULT", "Remv pkg:amd64 [1]\n")
+	if err := a.CheckRemove([]string{"pkg"}); err != nil {
+		t.Fatalf("clean removal failed: %v", err)
+	}
+	t.Setenv("APT_TEST_RESULT", "Remv pkg [1]\nPurg extra [1]\n")
+	if err := a.CheckRemove([]string{"pkg"}); err == nil || !strings.Contains(err.Error(), "would also remove extra") {
+		t.Fatalf("unexpected purge: %v", err)
+	}
+	t.Setenv("APT_TEST_RESULT", "Remv pkg [1]\nInst substitute (1)\n")
+	if err := a.CheckRemove([]string{"pkg"}); err == nil || !strings.Contains(err.Error(), "would also install substitute") {
+		t.Fatalf("unexpected substitute install: %v", err)
+	}
+	var out strings.Builder
+	if err := a.Remove(&Runner{Stdout: &out, NoConfirm: true}, []string{"pkg"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(strings.TrimSpace(string(data))) {
+		if !strings.Contains(line, "APT::Get::AutomaticRemove::Kernels=false") {
+			t.Errorf("apt-get call missing kernel pin: %s", line)
+		}
+	}
+}
+
+func TestAptSplitReleaseFixpoint(t *testing.T) {
+	// b depends on a, and an unrelated installed package depends on c.
+	// Neither a nor b is in unrequired; pass 1 can only drop b, and pass 2
+	// must then drop a once b is in the removal set.
+	unmet := "The following packages have unmet dependencies:\n"
+	check := func(names []string) error {
+		has := func(n string) bool { return slices.Contains(names, n) }
+		if has("c") {
+			return &aptTestErr{unmet + " consumer : Depends: c"}
+		}
+		if has("a") && !has("b") {
+			return &aptTestErr{unmet + " b : Depends: a"}
+		}
+		return nil
+	}
+	remove, kept, err := aptSplitRelease([]string{"a", "b", "c"}, nil, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(remove, []string{"b", "a"}) {
+		t.Errorf("remove = %v, want [b a]", remove)
+	}
+	if !slices.Equal(kept, []string{"c"}) {
+		t.Errorf("kept = %v, want [c]", kept)
+	}
+}
+
+type aptTestErr struct{ msg string }
+
+func (e *aptTestErr) Error() string { return e.msg }
+
+func TestParseAptConfigShell(t *testing.T) {
+	got, err := parseAptConfigShell("EXT='/var/lib/apt/extended_states'\n", "EXT")
+	if err != nil || got != "/var/lib/apt/extended_states" {
+		t.Fatalf("got (%q, %v)", got, err)
+	}
+	got, err = parseAptConfigShell("EXT='/tmp/a'\\''b/extended_states'\n", "EXT")
+	if err != nil || got != "/tmp/a'b/extended_states" {
+		t.Fatalf("escaped quote: got (%q, %v)", got, err)
+	}
+	if _, err := parseAptConfigShell("", "EXT"); err == nil {
+		t.Fatal("expected error for missing key")
+	}
+}
+
+func TestAptUnrequiredPromotesCopy(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "extended_states")
+	const initial = "keep\ndep\norphan\n"
+	if err := os.WriteFile(live, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"dpkg":       "echo amd64",
+		"apt-config": `printf "EXT='%s'\n" "$APT_TEST_STATES"`,
+		"apt-mark": `test "$1" = -f && test "$2" != "$APT_TEST_STATES" || exit 1
+awk '$0 != "keep"' "$2" > "$2.tmp" && mv "$2.tmp" "$2"`,
+		"apt-get": `marks=
+for arg; do
+  case $arg in Dir::State::extended_states=*) marks=${arg#*=} ;; esac
+done
+test -n "$marks" && test "$marks" != "$APT_TEST_STATES" || exit 1
+if grep -qx 'keep' "$marks"; then
+  printf 'Remv keep [1]\nRemv dep [1]\nRemv orphan [1]\n'
+else
+  printf 'Remv orphan [1]\n'
+fi`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("APT_TEST_STATES", live)
+
+	got, err := (Apt{}).Unrequired([]string{"keep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]bool{"orphan": true}; !maps.Equal(got, want) {
+		t.Errorf("unrequired = %v, want %v", got, want)
+	}
+	after, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != initial {
+		t.Fatalf("live extended_states modified: %q", after)
+	}
+
+	// Missing extended_states is treated as empty; an unreadable directory fails.
+	t.Setenv("APT_TEST_STATES", filepath.Join(dir, "missing"))
+	if _, err := (Apt{}).Unrequired([]string{"keep"}); err != nil {
+		t.Fatalf("missing extended_states failed: %v", err)
+	}
+	t.Setenv("APT_TEST_STATES", dir)
+	if _, err := (Apt{}).Unrequired([]string{"keep"}); err == nil {
+		t.Fatal("expected read error when extended_states path is a directory")
+	}
+}
+
+func TestAptCheckCandidates(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "apt-cache.log")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$APT_CACHE_LOG"
+case "$APT_CACHE_MODE" in
+  ok) printf 'Package: good\n\n' ;;
+  mixed) printf 'Package: good\n\n' ;;
+  notfound) echo 'E: No packages found' >&2; exit 100 ;;
+  notfound30) echo 'Error: No packages found' >&2; exit 100 ;;
+  corrupt) echo 'E: Problem parsing dependency' >&2; exit 100 ;;
+  fail) echo 'E: Unexpected error' >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "apt-cache"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("APT_CACHE_LOG", log)
+
+	a := Apt{}
+	t.Setenv("APT_CACHE_MODE", "ok")
+	if err := a.checkCandidates([]string{"good"}); err != nil {
+		t.Fatalf("concrete package failed: %v", err)
+	}
+	t.Setenv("APT_CACHE_MODE", "mixed")
+	if err := a.checkCandidates([]string{"good", "awk"}); err == nil || !strings.Contains(err.Error(), "no APT candidate for awk; list concrete packages") {
+		t.Fatalf("mixed virtual package: %v", err)
+	}
+	t.Setenv("APT_CACHE_MODE", "notfound")
+	if err := a.checkCandidates([]string{"missing-a", "missing-b"}); err == nil || !strings.Contains(err.Error(), "no APT candidate for missing-a missing-b; list concrete packages") {
+		t.Fatalf("all-unknown packages: %v", err)
+	}
+	t.Setenv("APT_CACHE_MODE", "notfound30")
+	if err := a.checkCandidates([]string{"missing-a"}); err == nil || !strings.Contains(err.Error(), "no APT candidate for missing-a; list concrete packages") {
+		t.Fatalf("output-version 30 notfound: %v", err)
+	}
+	t.Setenv("APT_CACHE_MODE", "corrupt")
+	if err := a.checkCandidates([]string{"good"}); err == nil || strings.Contains(err.Error(), "list concrete packages") || !strings.Contains(err.Error(), "Problem parsing dependency") {
+		t.Fatalf("unrelated exit-100 error should not be masked: %v", err)
+	}
+	t.Setenv("APT_CACHE_MODE", "fail")
+	if err := a.checkCandidates([]string{"good"}); err == nil || strings.Contains(err.Error(), "list concrete packages") {
+		t.Fatalf("non-100 error should not be masked: %v", err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(strings.TrimSpace(string(data))) {
+		if !strings.Contains(line, "APT::Cache::ShowVirtuals=false") {
+			t.Errorf("apt-cache call missing ShowVirtuals=false: %s", line)
+		}
+	}
+}
+
+func TestAptBrokenDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name, msg string
+		want      bool
+	}{
+		{"classic header", "The following packages have unmet dependencies:\n foo : Depends: bar\n", true},
+		{"output version 30 header", "Unsatisfied dependencies:\n foo : Depends: bar\n", true},
+		{"unrelated error", "E: Held packages were changed\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aptBrokenDependencies(&aptTestErr{tc.msg}); got != tc.want {
+				t.Errorf("aptBrokenDependencies = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

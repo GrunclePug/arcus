@@ -31,7 +31,7 @@ The project is in early development: until 1.0, commands and file formats may st
 
 ### Requirements
 
-* Arch Linux, Debian or Ubuntu with sudo. The APT backend is tested on Debian 13 and Ubuntu 24.04.
+* Arch Linux, Debian or Ubuntu with sudo. The APT backend is tested on Debian 13, Ubuntu 24.04 and Ubuntu 26.04.
 * On Arch: yay, paru or aurlock for AUR packages and `base-devel` for own builds
 * git for the state history (without it, arcus works and records nothing)
 * To build from source: Go 1.27.3 or newer and Make
@@ -97,13 +97,11 @@ arcus clean -n             # shows what's left: dependencies nothing needs any m
 
 ### Debian and Ubuntu
 
-The manager selects APT when `ID` or `ID_LIKE` in `os-release` includes `debian` or `ubuntu`. A module can list both sets of packages. Debian and Ubuntu use `packages.apt`, while Arch uses `packages.pacman`, `packages.aur` and `packages.local`. `plan` and `ls` show the skipped lists. A module can deploy its files, units, groups and AppImages even when it has no packages for the host.
+The manager checks `ID` and then `ID_LIKE` in `os-release` to select Pacman (`arch`, `archlinux`) or APT (`debian`, `ubuntu`), and refuses unsupported distributions. A module can list both sets of packages: Debian and Ubuntu use `packages.apt`, while Arch uses `packages.pacman`, `packages.aur` and `packages.local`. Shared modules listing both sets stay quiet; `plan` and `on` note newly selected modules, and `apply` notes changed modules, that list packages only for the other backend. A module can deploy its files, units, groups and AppImages even when it has no packages for the host.
 
-List concrete native or architecture-independent package names in `apt`. APT installs Recommends according to the system's settings. arcus marks packages it installs or takes over as manual. Turning a module off uses `apt-get remove`, which leaves package configuration files. Packages another installed package still needs stay installed and are marked automatic. APT's automatically installed dependencies are eligible for `arcus clean` when APT reports them as autoremovable and no module lists them. `clean` keeps unlisted manual packages on APT hosts. If it marks any packages manual, run it again to see which dependencies can still be removed.
+List concrete native or architecture-independent package names in `apt`. arcus never runs `apt update`, so refresh package lists yourself before installing new packages. APT installs Recommends according to the system's settings, and arcus marks packages it installs or takes over as manual. Installing a package that conflicts with an installed package outside the same plan is refused at plan time before anything changes, rather than removing the unowned package as on Arch. Turning a module off uses `apt-get remove --no-auto-remove`, which leaves package configuration files and any transitive dependencies until `arcus clean`. Packages another installed package still needs stay installed and are marked automatic. `arcus clean` promotes listed and protected packages to manual and removes autoremovable unlisted dependencies in one pass, while keeping unlisted manual packages. Keep packages you always want in `protected` in `config.toml` (`apt`, `dpkg`, `sudo`, `sudo-rs` and `systemd` are protected by default). `arcus doctor` also reports packages left in an unfinished dpkg state.
 
-`arcus new -unlisted` writes unlisted manual packages under `packages.apt`. The Ubuntu installer marks many packages as manual, including parts of the installed system. Review the generated list before taking it over. Keep packages you always want in `protected` in `config.toml`. `apt`, `dpkg`, `sudo` and `systemd` are protected by default. Packages installed for a foreign architecture are left out of the generated module.
-
-AUR, own builds, `arcus rebuild`, and the boot and hardware detection in `arcus machine` are Arch-only. `arcus-install` still installs Arch from the Arch ISO.
+AUR, own builds, `arcus rebuild`, `arcus new -unlisted`, and `arcus machine` are Arch-only. `arcus-install` still installs Arch from the Arch ISO.
 
 ### The Arch installer and starter config
 
@@ -170,14 +168,14 @@ modules  = ["aurora"]
 | | `-n` | off | Only show the plan |
 | | `-f` | off | `off`: also turn off modules that require it; `off`, `apply`: move files edited since deployment aside to `<path>.arcus-foreign` |
 | | `-fix` | off | `doctor`: apply the safe repairs |
-| | `-unlisted` | off | `new`: list what this machine has that no module that's on lists |
+| | `-unlisted` | off | `new` (Arch only): list what this machine has that no module that's on lists |
 | | `-yes` | off | `arcus-install run`: don't ask to type the device name |
 | | `-version` | | Print the version (both binaries) |
 | `XDG_CONFIG_HOME` | | `~/.config` | Holds `arcus/config.toml`, `arcus/profiles/` and `arcus/modules/` |
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds the host file (`arcus/host.toml`) and the user half's state and ledgers in `arcus/` |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds own builds, their packages and sources in `arcus/` |
 | `aur_helper` in `config.toml` | | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer builds yay or paru from the AUR; aurlock has to come from a module's own build. |
-| `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper. APT: apt, dpkg, sudo, systemd. | Extra packages arcus never removes |
+| `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper. APT: apt, dpkg, sudo, sudo-rs, systemd. | Extra packages arcus never removes |
 | `module_dirs` in `config.toml` | | none | Extra directories of user modules |
 
 ## State and history
@@ -198,7 +196,7 @@ When `~/.config/arcus` is in a git repository, as with a dotfiles repository, ea
 * `make lint`: `go vet`, staticcheck, and a check that `arcus` doesn't depend on the TUI packages.
 * `make build`: build `bin/arcus` and `bin/arcus-install`.
 * `make release`: build both and write `bin/sha256sums.txt`. Pushing a `v*` tag that matches `VERSION` in `config.mk` makes CI publish them as a GitHub release.
-* `make apt-test`: run the manager in Ubuntu 24.04 and Debian 13 containers (needs Docker and network access for the images and packages).
+* `make apt-test`: run the manager in Ubuntu 24.04, Ubuntu 26.04 and Debian 13 containers (needs Docker and network access for the images and packages; set `IMAGES` to override).
 * `make vm-test`: boot the Arch ISO in QEMU and run `arcus-install` there (needs `qemu-base` and `edk2-ovmf`; slow).
 * `make vm-try`: run the installer TUI by hand in a QEMU window; `make vm-try BOOT=1` boots what it installed (needs `qemu-ui-gtk`).
 * `make clean`: remove `bin/`.

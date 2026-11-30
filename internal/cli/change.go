@@ -176,6 +176,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if err := a.load(o); err != nil {
 		return err
 	}
+	if len(a.rebuild) > 0 && a.packages.Name() != state.Pacman {
+		return errors.New("'arcus rebuild' is only available on Arch")
+	}
 	lock, err := a.lockUser(!o.dry)
 	if err != nil {
 		return err
@@ -206,6 +209,12 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	}
 
 	beforeProfiles, beforeModules := slices.Clone(f.Profiles), slices.Clone(f.Modules)
+	beforeDesired := map[string]bool{}
+	if prev, err := a.selection(f); err == nil {
+		for _, name := range prev.Desired {
+			beforeDesired[name] = true
+		}
+	}
 	if edit != nil {
 		if err := edit(f); err != nil {
 			return err
@@ -219,6 +228,19 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	steps, err := a.plan(in, func(n string) { notes = append(notes, n) })
 	if err != nil {
 		return err
+	}
+	touched := map[string]bool{}
+	for _, s := range steps {
+		if s.Module != "" && s.Op != plan.LayerOff && (s.Op != plan.Restack || len(s.Changes) > 0) {
+			touched[s.Module] = true
+		}
+	}
+	for _, name := range in.Desired {
+		if !beforeDesired[name] || touched[name] {
+			if msg := missingHostPackagesNote(in.Modules[name], in.RepositoryKind()); msg != "" {
+				notes = append(notes, msg)
+			}
+		}
 	}
 	a.printPlan(steps)
 	for _, n := range notes {
@@ -288,7 +310,7 @@ func (a *app) selection(f *host.File) (plan.Input, error) {
 func (a *app) input(selected []string) (plan.Input, error) {
 	desired, err := a.modules.Resolve(selected)
 	if err != nil {
-		if slices.Contains(selected, machine.Name) && a.modules[machine.Name] == nil {
+		if a.packages.Name() == state.Pacman && slices.Contains(selected, machine.Name) && a.modules[machine.Name] == nil {
 			return plan.Input{}, fmt.Errorf("%w; 'arcus machine' writes the machine module", err)
 		}
 		return plan.Input{}, err
@@ -591,6 +613,7 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	}
 	if removal != nil && len(kept) > 0 {
 		removal.Kept = append(removal.Kept, kept...)
+		slices.Sort(removal.Kept)
 		removal.Names = slices.DeleteFunc(removal.Names, func(n string) bool { return slices.Contains(kept, n) })
 	}
 	if !in.Supports(state.Pacman) {
@@ -687,14 +710,41 @@ func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 		return nil, err
 	}
 	steps := plan.Merge(sys, usr)
-	if note != nil {
-		for _, name := range in.Desired {
-			for _, skipped := range skippedPackages(in.Modules[name], in.RepositoryKind()) {
-				note(name + ": " + skipped)
-			}
+	return plan.Local(in, sit, steps)
+}
+
+// missingHostPackagesNote returns a compact one-line note when a module lists
+// packages only for the other backend and none for this host.
+func missingHostPackagesNote(m *module.Module, kind string) string {
+	if m == nil {
+		return ""
+	}
+	var other []string
+	add := func(field string, names []string) {
+		if len(names) > 0 {
+			other = append(other, "packages."+field)
 		}
 	}
-	return plan.Local(in, sit, steps)
+	if kind == state.Apt {
+		if len(m.Packages.Apt) > 0 {
+			return ""
+		}
+		add(state.Pacman, m.Packages.Pacman)
+		add(state.AUR, m.Packages.AUR)
+		add(state.Local, m.Packages.Local)
+		if len(other) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%s: no packages.apt (lists %s)", m.Name, strings.Join(other, ", "))
+	}
+	if len(m.Packages.Pacman) > 0 || len(m.Packages.AUR) > 0 || len(m.Packages.Local) > 0 {
+		return ""
+	}
+	add(state.Apt, m.Packages.Apt)
+	if len(other) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s: no Arch packages (lists %s)", m.Name, strings.Join(other, ", "))
 }
 
 // aurRemovedFrom returns the AUR packages the user plan will uninstall
@@ -1096,6 +1146,17 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	}
 	for _, s := range steps {
 		st.Own(kind, s.Module, state.Added(s.Names, before, after))
+	}
+	if runErr == nil && steps[0].Op == plan.Install && kind == state.Apt {
+		var missing []string
+		for _, n := range all {
+			if !after[n] && !slices.Contains(missing, n) {
+				missing = append(missing, n)
+			}
+		}
+		if len(missing) > 0 {
+			runErr = fmt.Errorf("APT did not install %s", strings.Join(missing, " "))
+		}
 	}
 	return errors.Join(runErr, save())
 }

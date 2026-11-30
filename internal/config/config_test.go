@@ -16,6 +16,13 @@ func TestLoadDefaults(t *testing.T) {
 	if c.AURHelper != "yay" || !slices.Equal(c.Protected, append(slices.Clone(DefaultProtected), "yay", "yay-bin")) || len(c.ModuleDirs) != 0 {
 		t.Fatalf("defaults = %+v", c)
 	}
+	aptCfg, err := LoadForHost(filepath.Join(t.TempDir(), "missing.toml"), "/home/u", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(aptCfg.Protected, []string{"apt", "dpkg", "sudo", "sudo-rs", "systemd"}) {
+		t.Fatalf("apt defaults = %+v", aptCfg.Protected)
+	}
 }
 
 func TestLoad(t *testing.T) {

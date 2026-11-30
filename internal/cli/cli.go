@@ -193,7 +193,10 @@ func (a *app) load(o *opts) error {
 }
 
 func (a *app) loadPaths(paths config.Paths) error {
-	packages := system.DetectPackages(a.root)
+	packages, err := system.DetectPackages(a.root)
+	if err != nil {
+		return err
+	}
 	arch := packages.Name() == state.Pacman
 	cfg, err := config.LoadForHost(filepath.Join(paths.Config, "config.toml"), paths.Home, arch)
 	if err != nil {

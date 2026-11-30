@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/state"
 )
 
@@ -71,19 +70,20 @@ func TestMixedPackages(t *testing.T) {
 				"pkg/local-tool/PKGBUILD": "pkgname=local-tool\npkgver=1\npkgrel=1\n",
 			}
 			e.module("mixed", "[packages]\npacman = ['arch-tool']\naur = ['aur-tool']\nlocal = ['local-tool']\napt = ['deb-tool']\n", files)
-			ignored, want := []string{"apt"}, []string{"arch-tool", "aur-tool", "local-tool"}
+			want := []string{"arch-tool", "aur-tool", "local-tool"}
 			if apt {
-				ignored, want = []string{"pacman", "aur", "local"}, []string{"deb-tool"}
+				want = []string{"deb-tool"}
 			}
 			for _, args := range [][]string{{"plan", "mixed"}, {"ls"}} {
 				must(t, e.run(args...))
-				for _, field := range ignored {
-					if !strings.Contains(e.out.String(), "mixed: skipped packages."+field+" (") {
-						t.Fatalf("%s did not show skipped %s:\n%s", args[0], field, e.out.String())
-					}
+				if strings.Contains(e.out.String(), " = mixed:") {
+					t.Fatalf("%s unexpectedly noted shared module mixed:\n%s", args[0], e.out.String())
 				}
 			}
 			must(t, e.run("on", "-y", "mixed"))
+			if strings.Contains(e.out.String(), " = mixed:") {
+				t.Fatalf("on unexpectedly noted shared module mixed:\n%s", e.out.String())
+			}
 			if got := e.sys.Packages(); !slices.Equal(got, want) {
 				t.Fatalf("installed = %v, want %v", got, want)
 			}
@@ -91,6 +91,39 @@ func TestMixedPackages(t *testing.T) {
 			must(t, err)
 			if string(data) != "contents" {
 				t.Fatalf("home file = %q", data)
+			}
+
+			// A module listing packages only for the other backend emits a
+			// compact note on plan/on, never dumps package names, and stays
+			// quiet on ls and steady-state plan/apply/off.
+			var otherManifest, wantNote, hiddenPkg string
+			if apt {
+				otherManifest = "[packages]\npacman = ['arch-only-a']\naur = ['arch-only-b']\n"
+				wantNote = "= foreign: no packages.apt (lists packages.pacman, packages.aur)"
+				hiddenPkg = "arch-only-a"
+			} else {
+				otherManifest = "[packages]\napt = ['deb-only-a']\n"
+				wantNote = "= foreign: no Arch packages (lists packages.apt)"
+				hiddenPkg = "deb-only-a"
+			}
+			e.module("foreign", otherManifest, nil)
+			must(t, e.run("ls"))
+			if strings.Contains(e.out.String(), " = foreign:") {
+				t.Fatalf("ls should not print skipped-package notes:\n%s", e.out.String())
+			}
+			must(t, e.run("plan", "foreign"))
+			if out := e.out.String(); !strings.Contains(out, wantNote) || strings.Contains(out, hiddenPkg) {
+				t.Fatalf("plan foreign:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
+			}
+			must(t, e.run("on", "-y", "foreign"))
+			if out := e.out.String(); !strings.Contains(out, wantNote) || strings.Contains(out, hiddenPkg) {
+				t.Fatalf("on foreign:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
+			}
+			for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"off", "-y", "mixed"}} {
+				must(t, e.run(args...))
+				if strings.Contains(e.out.String(), " = foreign:") {
+					t.Fatalf("%v should not repeat note for unchanged foreign:\n%s", args, e.out.String())
+				}
 			}
 		})
 	}
@@ -139,45 +172,127 @@ func TestAptRemovalKeepsNeededPackages(t *testing.T) {
 func TestAptUnlistedAndClean(t *testing.T) {
 	e := newEnv(t)
 	useApt(e)
-	e.sys.SetPackages("apt", "commented", "extra", "foreign:i386", "orphan")
-	e.sys.SetDeps("orphan")
-	e.module("keep", "[packages]\napt = ['commented']\npacman = ['extra']\n", nil)
+	e.sys.SetPackages("apt", "promoted", "dep", "extra", "foreign:i386", "orphan")
+	e.sys.SetDeps("dep", "orphan")
+	e.sys.SetRequires("promoted dep")
+	e.module("keep", "[packages]\napt = ['promoted']\npacman = ['extra']\n", nil)
 	must(t, e.run("on", "-y", "keep"))
+	// Simulate promoted becoming automatic after activation so clean must
+	// promote it and remove only the unrelated orphan in one pass.
+	e.sys.SetDeps("promoted", "dep", "orphan")
+
 	must(t, e.run("doctor"))
 	if out := e.out.String(); !strings.Contains(out, "no module lists these and nothing needs them: orphan") ||
-		strings.Contains(out, "manually installed packages no module lists") {
-		t.Fatalf("expected an orphan package note:\n%s", out)
+		strings.Contains(out, "promoted") || strings.Contains(out, "dep") {
+		t.Fatalf("expected only orphan in doctor output:\n%s", out)
 	}
-	must(t, e.run("new", "-unlisted", "capture"))
-	if !strings.Contains(e.out.String(), "Left out") || !strings.Contains(e.out.String(), "foreign:i386") {
-		t.Fatalf("missing foreign architecture note:\n%s", e.out.String())
+	if err := e.run("new", "-unlisted", "capture"); err == nil || !strings.Contains(err.Error(), "only available on Arch") {
+		t.Fatalf("new -unlisted on apt: %v", err)
 	}
-	m, err := module.Load(filepath.Join(e.home, ".config", "arcus", "modules", "capture"))
+	must(t, e.run("new", "starter"))
+	tpl, err := os.ReadFile(filepath.Join(e.home, ".config", "arcus", "modules", "starter", "module.toml"))
 	must(t, err)
-	if !slices.Equal(m.Packages.Apt, []string{"extra"}) || len(m.Packages.Pacman)+len(m.Packages.AUR) != 0 {
-		t.Fatalf("captured packages = %+v", m.Packages)
+	if !strings.Contains(string(tpl), "apt    = []") {
+		t.Fatalf("module template missing apt list:\n%s", tpl)
 	}
+
 	must(t, e.run("clean", "-y"))
-	if got, want := e.sys.Packages(), []string{"apt", "commented", "extra", "foreign:i386"}; !slices.Equal(got, want) {
+	if got, want := e.sys.Packages(), []string{"apt", "dep", "extra", "foreign:i386", "promoted"}; !slices.Equal(got, want) {
 		t.Fatalf("installed = %v, want %v", got, want)
+	}
+	if got, want := e.sys.Deps(), []string{"dep"}; !slices.Equal(got, want) {
+		t.Fatalf("deps = %v, want %v", got, want)
+	}
+	must(t, e.run("clean", "-n"))
+	if !strings.Contains(e.out.String(), "Nothing to do.") {
+		t.Fatalf("second clean should be a no-op:\n%s", e.out.String())
 	}
 	if log := strings.Join(e.sys.Log(), "\n"); strings.Contains(log, "pacman ") {
 		t.Fatalf("apt host ran pacman:\n%s", log)
 	}
 }
 
+func TestAptDoctorUnfinishedAndOff(t *testing.T) {
+	e := newEnv(t)
+	useApt(e)
+	e.module("broken", "[packages]\napt = ['broken-pkg']\n", nil)
+	must(t, e.run("on", "-y", "broken"))
+	must(t, os.WriteFile(filepath.Join(e.sys.Dir, "status"), []byte("broken-pkg iF \n"), 0o644))
+
+	err := e.run("doctor")
+	if err == nil {
+		t.Fatalf("expected doctor to report unfinished dpkg state:\n%s", e.out.String())
+	}
+	out := e.out.String()
+	if !strings.Contains(out, "packages in an unfinished dpkg state: broken-pkg (iF)") ||
+		!strings.Contains(out, "sudo dpkg --configure -a") ||
+		strings.Contains(out, "--fix-broken") {
+		t.Fatalf("unexpected doctor output:\n%s", out)
+	}
+	// doctor -fix must NOT forget ownership of a half-configured package.
+	_ = e.run("doctor", "-fix")
+	if got := e.state(true).Owned[state.Apt]["broken"]; !slices.Equal(got, []string{"broken-pkg"}) {
+		t.Fatalf("doctor -fix dropped unfinished package ownership: %v", got)
+	}
+	// Half-installed / reinst-required also advises apt-get install --fix-broken.
+	must(t, os.WriteFile(filepath.Join(e.sys.Dir, "status"), []byte("broken-pkg iHR\n"), 0o644))
+	_ = e.run("doctor")
+	if out := e.out.String(); !strings.Contains(out, "broken-pkg (iHR)") || !strings.Contains(out, "sudo apt-get install --fix-broken") {
+		t.Fatalf("expected --fix-broken hint for iHR:\n%s", out)
+	}
+	// Turning the module off still removes the broken package.
+	must(t, e.run("off", "-y", "broken"))
+	if got := e.sys.Packages(); len(got) != 0 {
+		t.Fatalf("installed after off = %v, want empty", got)
+	}
+}
+
+func TestUnsupportedDistributionRefused(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "etc/os-release"), []byte("ID=fedora\n"), 0o644))
+	if err := e.run("ls"); err == nil || !strings.Contains(err.Error(), `unsupported distribution "fedora"`) {
+		t.Fatalf("ls on fedora: %v", err)
+	}
+}
+
 func TestAptArchOnlyCommands(t *testing.T) {
 	e := newEnv(t)
 	useApt(e)
+	// Before any host file exists, rebuild still reports Arch-only.
+	if err := e.run("rebuild", "tool"); err == nil || !strings.Contains(err.Error(), "'arcus rebuild' is only available on Arch") {
+		t.Fatalf("rebuild without host file: %v", err)
+	}
 	e.module("local", "[packages]\nlocal = ['tool']\n", map[string]string{
 		"pkg/tool/PKGBUILD": "pkgname=tool\npkgver=1\npkgrel=1\n",
 	})
 	must(t, e.run("on", "-y", "local"))
-	if err := e.run("rebuild", "tool"); err == nil || !strings.Contains(err.Error(), "is not an own build of a module that is on") {
-		t.Fatalf("rebuild: %v", err)
+	if err := e.run("rebuild", "tool"); err == nil || !strings.Contains(err.Error(), "'arcus rebuild' is only available on Arch") {
+		t.Fatalf("rebuild with active module: %v", err)
 	}
 	if err := e.run("machine"); err == nil || !strings.Contains(err.Error(), "only available on Arch") {
 		t.Fatalf("machine: %v", err)
+	}
+	pdir := filepath.Join(e.home, ".config/arcus/profiles")
+	must(t, os.MkdirAll(pdir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pdir, "host.toml"), []byte("modules = ['machine']\n"), 0o644))
+	if err := e.run("plan", "host"); err == nil || strings.Contains(err.Error(), "'arcus machine' writes") {
+		t.Fatalf("plan profile listing missing machine on APT should not suggest arcus machine: %v", err)
+	}
+}
+
+func TestAptDoctorIgnoresAurlockApprovals(t *testing.T) {
+	e := newEnv(t)
+	useApt(e)
+	e.module("base", "", nil)
+	must(t, os.WriteFile(filepath.Join(e.home, ".config/arcus/config.toml"), []byte("aur_helper = 'aurlock'\n"), 0o644))
+	dir := filepath.Join(e.home, ".config", "aurlock")
+	must(t, os.MkdirAll(dir, 0o755))
+	must(t, os.WriteFile(filepath.Join(dir, "approved"), []byte("stray-aur-pkg deadbeef\n"), 0o644))
+	must(t, e.run("on", "-y", "base"))
+
+	must(t, e.run("doctor"))
+	if strings.Contains(e.out.String(), "aurlock") {
+		t.Fatalf("doctor on APT reported aurlock approvals:\n%s", e.out.String())
 	}
 }
 

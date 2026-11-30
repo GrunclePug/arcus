@@ -3,6 +3,8 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/system"
@@ -74,7 +76,14 @@ func (a *app) clean(in plan.Input) ([]plan.Step, error) {
 	if p.Explicit, err = a.packages.Explicit(); err != nil {
 		return nil, err
 	}
-	if p.Unrequired, err = a.packages.Unrequired(); err != nil {
+	keep := in.Listed()
+	var promote []string
+	for _, n := range slices.Sorted(maps.Keys(p.All)) {
+		if keep[n] && !p.Explicit[n] {
+			promote = append(promote, n)
+		}
+	}
+	if p.Unrequired, err = a.packages.Unrequired(promote); err != nil {
 		return nil, err
 	}
 	steps := plan.Clean(in, p)
