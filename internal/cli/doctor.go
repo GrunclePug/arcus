@@ -285,10 +285,10 @@ func (a *app) doctorHost(o *opts, r *report) {
 
 // doctorMachine reports what the machine has that its modules don't say: a
 // machine module the system has moved on from, units and groups no module
-// that's on lists, and aurlock approvals no module lists at all. It only
-// reports. Writing the machine module changes packages, and disabling a
-// unit or leaving a group can break what was set up on purpose, so -fix
-// leaves all of it alone.
+// that's on lists, dangling systemd unit symlinks, and aurlock approvals no
+// module lists at all. It only reports. Writing the machine module changes
+// packages, and disabling a unit, removing a symlink or leaving a group can
+// break what was set up on purpose, so -fix leaves all of it alone.
 func (a *app) doctorMachine(o *opts, r *report) {
 	if a.packages.Name() == state.Pacman {
 		a.doctorMachineModule(r)
@@ -300,7 +300,36 @@ func (a *app) doctorMachine(o *opts, r *report) {
 		a.doctorUnits(in, r)
 		a.doctorGroups(in, r)
 	}
+	a.doctorDanglingUnitLinks(r)
 	a.doctorApprovals(r)
+}
+
+// doctorDanglingUnitLinks reports broken systemd enablement symlinks in the
+// system and user unit directories. It only reports; removing symlinks under
+// /etc/systemd/system or ~/.config/systemd/user is left to the user.
+func (a *app) doctorDanglingUnitLinks(r *report) {
+	found := false
+	for _, scope := range []struct {
+		name string
+		kind string
+		user bool
+	}{
+		{"system", state.SystemUnits, false},
+		{"user", state.UserUnits, true},
+	} {
+		dangling, err := system.DanglingUnitLinks(a.root, a.unitDirs(scope.user))
+		if err != nil {
+			r.problem("querying %s: %v", kindNames[scope.kind], err)
+			continue
+		}
+		for _, d := range dangling {
+			r.problem("dangling %s unit symlink: %s -> %s", scope.name, d.Path, d.Target)
+			found = true
+		}
+	}
+	if found {
+		fmt.Fprintln(r.w, "    → remove broken symlinks by hand if no longer needed")
+	}
 }
 
 // doctorAptUnfinished reports packages left in an unfinished or reinst-required
@@ -637,7 +666,7 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		if !in.Supports(kind) || len(st.Owned[kind]) == 0 {
 			continue
 		}
-		present, err := a.present(kind)
+		present, err := a.presentForRemoval(kind)
 		if err != nil {
 			r.problem("querying %s: %v", kind, err)
 			continue
