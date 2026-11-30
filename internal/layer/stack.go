@@ -1226,11 +1226,86 @@ func verifyRenameDir(path string) error {
 	return d.Close()
 }
 
-// CheckRename verifies that renaming oldName to newName in this half won't
-// follow a symlinked parent or hit a lookup error when relinking home links or
-// retagging other ledgers' backups. Mirrors Rename's early return when oldName
-// has no active layer in this half.
+// CheckRenameLedgers verifies that renaming oldName to newName in this half
+// will not leave behind an orphan/interrupted ledger, collide with a ledger
+// already at newName, or miss an orphan/interrupted ledger referencing backups
+// of oldName. When allowCoherentNew is true (used by mv's unprivileged system
+// preflight on a retry after the system half was already renamed), an active
+// newName ledger that is in activeStack is permitted; orphan, interrupted, and
+// missing-ledger anomalies are still refused.
+func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []string, allowCoherentNew bool) error {
+	if err := s.CheckHold(); err != nil {
+		return err
+	}
+	oldL, err := s.LoadLedger(oldName)
+	if err != nil {
+		return err
+	}
+	pos := slices.Index(activeStack, oldName)
+	switch {
+	case oldL != nil && pos < 0:
+		return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", oldName, s.Subdir, oldL.Status)
+	case oldL != nil && oldL.Status != StatusActive:
+		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, oldName, oldL.Status)
+	case oldL == nil && pos >= 0:
+		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", oldName, s.Subdir)
+	}
+
+	newL, err := s.LoadLedger(newName)
+	if err != nil {
+		return err
+	}
+	newPos := slices.Index(activeStack, newName)
+	switch {
+	case newL != nil && newPos < 0:
+		return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", newName, s.Subdir, newL.Status)
+	case newL != nil && newL.Status != StatusActive:
+		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, newName, newL.Status)
+	case newL == nil && newPos >= 0:
+		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", newName, s.Subdir)
+	case newL != nil && !allowCoherentNew:
+		return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
+	}
+
+	names, err := s.ListLedgers()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name == HoldLedger || name == oldName {
+			continue
+		}
+		other, err := s.LoadLedger(name)
+		if err != nil {
+			return err
+		}
+		if other == nil {
+			continue
+		}
+		refsOld := false
+		for _, e := range other.Entries {
+			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); ok && backupTag(tag) == oldName {
+				refsOld = true
+				break
+			}
+		}
+		if !refsOld {
+			continue
+		}
+		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil {
+			return fmt.Errorf("%s ledger (%s) still references backups of %q; run 'arcus doctor -fix' first", name, other.Status, oldName)
+		}
+	}
+	return nil
+}
+
+// CheckRename verifies that renaming oldName to newName in this half has
+// consistent ledgers and won't follow a symlinked parent or hit a lookup error
+// when relinking home links or retagging other ledgers' backups.
 func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) error {
+	if err := s.CheckRenameLedgers(oldName, newName, activeStack, false); err != nil {
+		return err
+	}
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
 		return err

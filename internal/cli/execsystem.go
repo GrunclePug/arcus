@@ -171,6 +171,9 @@ func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error
 	if err := h.layer.CheckRename(oldName, newName, st.Modules); err != nil {
 		return err
 	}
+	if st.Has(newName) {
+		return fmt.Errorf("the %s half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", h.name, newName)
+	}
 	if err := h.layer.Rename(oldName, newName, oldDir, newDir, st.Modules); err != nil {
 		return fmt.Errorf("renaming the %s layer (run 'arcus doctor'): %w", h.name, err)
 	}

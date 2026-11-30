@@ -1873,6 +1873,109 @@ func TestRenameRefusesSymlinkedParent(t *testing.T) {
 	})
 }
 
+func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
+	t.Run("orphan old ledger refused", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("old", "rc", "from old")
+			must(t, sb.activate("old"))
+			raw, err := os.ReadFile(sb.s.ledgerPath("old"))
+			must(t, err)
+
+			// Active stack omits "old", leaving an orphan ledger on disk.
+			if err := sb.s.CheckRename("old", "new", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+				t.Fatalf("CheckRename orphan err = %v, want doctor -fix refusal", err)
+			}
+			oldDir := sb.s.Dirs["old"]
+			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+			if err := sb.s.Rename("old", "new", oldDir, newDir, nil); err == nil {
+				t.Fatal("Rename succeeded with orphan old ledger")
+			}
+			if got, err := os.ReadFile(sb.s.ledgerPath("old")); err != nil || string(got) != string(raw) {
+				t.Fatalf("orphan ledger changed on refusal: %v", err)
+			}
+		})
+	})
+
+	t.Run("interrupted old ledger and missing ledger for stack entry refused", func(t *testing.T) {
+		for _, status := range []string{StatusActivating, StatusDeactivating} {
+			sb := newSandbox(t, halves[0])
+			sb.moduleFile("old", "rc", "from old")
+			must(t, sb.activate("old"))
+			l, err := sb.s.LoadLedger("old")
+			must(t, err)
+			l.Status = status
+			must(t, sb.s.saveLedger(l))
+
+			if err := sb.s.CheckRename("old", "new", sb.stack); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+				t.Fatalf("CheckRename(%s) err = %v, want doctor -fix refusal", status, err)
+			}
+		}
+
+		sb := newSandbox(t, halves[0])
+		if err := sb.s.CheckRename("old", "new", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("CheckRename missing ledger err = %v, want doctor -fix refusal", err)
+		}
+	})
+
+	t.Run("hold ledger refused", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		must(t, sb.s.Hold())
+		if err := sb.s.CheckRename("old", "new", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("CheckRename with hold err = %v, want doctor -fix refusal", err)
+		}
+	})
+
+	t.Run("destination ledger checks and allowCoherentNew", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("old", "a", "from old")
+		sb.moduleFile("new", "b", "from new")
+		must(t, sb.activate("old"))
+		must(t, sb.activate("new"))
+
+		// Active new ledger is refused by CheckRename / Rename.
+		if err := sb.s.CheckRename("old", "new", sb.stack); err == nil || !strings.Contains(err.Error(), "already has an active") {
+			t.Fatalf("CheckRename onto active new ledger err = %v", err)
+		}
+
+		// Coherent active new ledger with old absent is allowed only when allowCoherentNew is true.
+		must(t, sb.deactivate("old", false))
+		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack, false); err == nil {
+			t.Fatal("CheckRenameLedgers(allowCoherentNew=false) succeeded with active new ledger")
+		}
+		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack, true); err != nil {
+			t.Fatalf("CheckRenameLedgers(allowCoherentNew=true) err = %v, want nil", err)
+		}
+
+		// Orphan new ledger is refused even when allowCoherentNew is true.
+		if err := sb.s.CheckRenameLedgers("old", "new", nil, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("CheckRenameLedgers orphan new err = %v, want doctor -fix refusal", err)
+		}
+	})
+
+	t.Run("orphan other ledger referencing old backup refused", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("old", "rc", "from old")
+		sb.moduleFile("top", "rc", "from top")
+		must(t, sb.activate("old"))
+		must(t, sb.activate("top"))
+
+		// top is left as an orphan ledger while activeStack only has old.
+		if err := sb.s.CheckRename("old", "new", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("CheckRename with orphan backup holder err = %v, want doctor -fix refusal", err)
+		}
+	})
+
+	t.Run("clean module without layer succeeds", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		if err := sb.s.CheckRename("old", "new", nil); err != nil {
+			t.Fatalf("CheckRename clean err = %v", err)
+		}
+		if err := sb.s.Rename("old", "new", "/a", "/b", nil); err != nil {
+			t.Fatalf("Rename clean err = %v", err)
+		}
+	})
+}
+
 func TestActivationReservesBackupPaths(t *testing.T) {
 	t.Run("foo symlink and foo.orig/rc", func(t *testing.T) {
 		eachHalf(t, func(t *testing.T, sb *sandbox) {
