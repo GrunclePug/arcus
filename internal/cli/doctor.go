@@ -39,6 +39,10 @@ func (r *report) problem(format string, args ...any) {
 	fmt.Fprintf(r.w, "  ✗ "+format+"\n", args...)
 }
 
+func (r *report) note(format string, args ...any) {
+	fmt.Fprintf(r.w, "  · "+format+"\n", args...)
+}
+
 // fixable is a problem -fix has a repair for.
 func (r *report) fixable(format string, args ...any) {
 	r.repairable++
@@ -604,13 +608,16 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		if a.modules[name] == nil {
 			r.problem("%s has deployed %s files but its module directory is gone; 'arcus apply' still removes them", name, h.layer.Subdir)
 		}
-		findings, err := h.layer.Audit(name, st.Modules)
+		findings, notes, err := h.layer.Audit(name, st.Modules)
 		if err != nil {
 			r.problem("auditing %s: %v", name, err)
 			continue
 		}
 		for _, f := range findings {
 			r.problem("%s: %s", name, f)
+		}
+		for _, n := range notes {
+			r.note("%s: %s", name, n)
 		}
 	}
 

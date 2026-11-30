@@ -12,11 +12,13 @@ import (
 )
 
 // Audit compares an active module's ledger with the live filesystem and
-// returns human-readable drift findings. activeStack is the full stack.
-func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
+// returns human-readable drift findings and non-failing notes (such as
+// root-only system paths that cannot be inspected without root). activeStack
+// is the full stack.
+func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []string, err error) {
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pos := -1
 	for i, name := range activeStack {
@@ -25,7 +27,7 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 		}
 	}
 	if pos < 0 || stack[pos] == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	l, above := stack[pos], stack[pos+1:]
 
@@ -39,9 +41,16 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 		if dir, perr := s.parentLink(e.Host); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
 		} else if perr != nil {
-			entryFindings = append(entryFindings, s.inspectFinding(e.Host, perr))
+			msg, isNote := s.classifyInspect(e.Host, perr)
+			if isNote {
+				notes = append(notes, msg)
+			} else {
+				entryFindings = append(entryFindings, msg)
+			}
 		} else {
-			entryFindings = append(entryFindings, s.auditDeployment(l, i, above)...)
+			df, dn := s.auditDeployment(l, i, above)
+			entryFindings = append(entryFindings, df...)
+			notes = append(notes, dn...)
 		}
 		srcInfo, serr := os.Lstat(e.Src)
 		if isAbsent(serr) {
@@ -58,7 +67,7 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 			}
 		}
 	}
-	findings := append(formatSymlinkGroups(symlinkHits, teardownSymlinkAdvice), entryFindings...)
+	findings = append(formatSymlinkGroups(symlinkHits, teardownSymlinkAdvice), entryFindings...)
 
 	var added int
 	if tree := s.tree(module); tree != "" {
@@ -82,24 +91,27 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 	if added > 0 {
 		findings = append(findings, fmt.Sprintf("%d file(s) added to %s/ since the module was turned on", added, s.Subdir))
 	}
-	return findings, nil
+	return findings, notes, nil
 }
 
-func (s *Stacker) inspectFinding(path string, err error) string {
+func (s *Stacker) classifyInspect(path string, err error) (string, bool) {
 	if s.Copy && os.Geteuid() != 0 && errors.Is(err, iofs.ErrPermission) {
-		return fmt.Sprintf("%s: cannot inspect without root: %v", path, err)
+		return fmt.Sprintf("%s: cannot inspect without root: %v", path, err), true
 	}
-	return fmt.Sprintf("%s: cannot inspect: %v", path, err)
+	return fmt.Sprintf("%s: cannot inspect: %v", path, err), false
 }
 
 // auditDeployment reports the drift of entry idx's deployment and backup.
-func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string {
+func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) (findings, notes []string) {
 	e := l.Entries[idx]
 	st, err := s.planStep(l, idx, above)
 	if err != nil {
-		return []string{s.inspectFinding(e.Host, err)}
+		msg, isNote := s.classifyInspect(e.Host, err)
+		if isNote {
+			return nil, []string{msg}
+		}
+		return []string{msg}, nil
 	}
-	var findings []string
 	switch {
 	case st.foreign:
 		findings = append(findings, fmt.Sprintf("%s was modified after activation (teardown will require -f)", st.loc))
@@ -108,29 +120,38 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 	case !st.remove && !st.finished:
 		findings = append(findings, fmt.Sprintf("%s: deployment is missing", e.Host))
 	case st.remove && e.Kind == KindCopy:
-		if f := s.attrDrift(e, st.loc); f != "" {
-			findings = append(findings, f)
+		if msg, isNote := s.attrDrift(e, st.loc); msg != "" {
+			if isNote {
+				notes = append(notes, msg)
+			} else {
+				findings = append(findings, msg)
+			}
 		}
 	}
 	if e.Backup != "" && !st.finished {
 		backupExists, berr := statExists(e.Backup)
 		if berr != nil {
-			findings = append(findings, s.inspectFinding(e.Backup, berr))
+			msg, isNote := s.classifyInspect(e.Backup, berr)
+			if isNote {
+				notes = append(notes, msg)
+			} else {
+				findings = append(findings, msg)
+			}
 		} else if !backupExists {
 			findings = append(findings, fmt.Sprintf("%s: recorded backup %s is missing", e.Host, e.Backup))
 		}
 	}
-	return findings
+	return findings, notes
 }
 
 // attrDrift reports a copy whose mode or owner no longer match the ledger.
-func (s *Stacker) attrDrift(e Entry, loc string) string {
+func (s *Stacker) attrDrift(e Entry, loc string) (string, bool) {
 	info, err := os.Lstat(loc)
 	if err != nil {
 		if isAbsent(err) {
-			return ""
+			return "", false
 		}
-		return s.inspectFinding(loc, err)
+		return s.classifyInspect(loc, err)
 	}
 	mode := fmt.Sprintf("%04o", info.Mode().Perm())
 	uid, gid := -1, -1
@@ -138,9 +159,9 @@ func (s *Stacker) attrDrift(e Entry, loc string) string {
 		uid, gid = int(st.Uid), int(st.Gid)
 	}
 	if mode != e.Mode || uid != e.UID || gid != e.GID {
-		return fmt.Sprintf("%s: mode/owner is %s %d:%d, deployed as %s %d:%d", loc, mode, uid, gid, e.Mode, e.UID, e.GID)
+		return fmt.Sprintf("%s: mode/owner is %s %d:%d, deployed as %s %d:%d", loc, mode, uid, gid, e.Mode, e.UID, e.GID), false
 	}
-	return ""
+	return "", false
 }
 
 // DanglingBackups looks next to every host path any known module can deploy

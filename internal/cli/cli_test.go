@@ -2820,3 +2820,105 @@ func TestStarterConfigExamples(t *testing.T) {
 		t.Fatalf("expected no-op apply after on desktop:\n%s", e.out.String())
 	}
 }
+
+func TestDoctorRootOnlySystemDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode bits")
+	}
+	e := newEnv(t)
+	dir := e.module("sec", "", map[string]string{
+		"system/etc/sudoers.d/10-wheel": "%wheel ALL=(ALL) ALL\n",
+	})
+	must(t, e.run("on", "-y", "sec"))
+
+	sudoersDir := filepath.Join(e.root, "etc/sudoers.d")
+	must(t, os.Chmod(sudoersDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(sudoersDir, 0o755) })
+
+	sudosBefore := e.sudos
+	must(t, e.run("doctor"))
+	if e.sudos != sudosBefore {
+		t.Fatalf("read-only doctor called sudo (%d -> %d)", sudosBefore, e.sudos)
+	}
+	out := e.out.String()
+	if !strings.Contains(out, "  · sec: ") || !strings.Contains(out, "cannot inspect without root") || !strings.Contains(out, "No problems found.") {
+		t.Fatalf("doctor on root-only system dir:\n%s", out)
+	}
+	must(t, e.run("doctor", "-fix"))
+	if e.sudos != sudosBefore {
+		t.Fatalf("doctor -fix with notes only called sudo (%d -> %d)", sudosBefore, e.sudos)
+	}
+
+	// Source drift still fails doctor even while the host path is unreadable.
+	src := filepath.Join(dir, "system/etc/sudoers.d/10-wheel")
+	must(t, os.WriteFile(src, []byte("%wheel ALL=(ALL) NOPASSWD: ALL\n"), 0o644))
+	if err := e.run("doctor"); err == nil {
+		t.Fatalf("doctor missed source drift in root-only dir:\n%s", e.out.String())
+	}
+	if out := e.out.String(); !strings.Contains(out, "changed since deployment") || !strings.Contains(out, "  · sec: ") {
+		t.Fatalf("doctor output missing drift or note:\n%s", out)
+	}
+	must(t, os.WriteFile(src, []byte("%wheel ALL=(ALL) ALL\n"), 0o644))
+
+	// doctor -fix with a repairable system problem (an orphan system ledger)
+	// repairs it as root and exits 0 when only root-only notes remain in the
+	// unprivileged post-audit.
+	e.module("orphan", "", map[string]string{"system/etc/orphan.conf": "x\n"})
+	orphanDirs := map[string]string{"orphan": filepath.Join(e.home, ".config/arcus/modules/orphan")}
+	must(t, layer.NewSystem(e.root, filepath.Join(e.root, "var/lib/arcus"), orphanDirs).Activate(context.Background(), "orphan", nil))
+	a := e.app("")
+	origSudo := a.sudo
+	a.sudo = func(args []string) error {
+		must(t, os.Chmod(sudoersDir, 0o755))
+		defer func() { _ = os.Chmod(sudoersDir, 0o000) }()
+		return origSudo(args)
+	}
+	e.out.Reset()
+	if err := a.run([]string{"doctor", "-fix"}); err != nil {
+		t.Fatalf("doctor -fix with root-only dir failed: %v\n%s", err, e.out.String())
+	}
+	if strings.Contains(e.out.String(), "what is left") {
+		t.Fatalf("doctor -fix reported leftover system problems:\n%s", e.out.String())
+	}
+}
+
+func TestRestackRootOnlyHashMatch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode bits")
+	}
+	e := newEnv(t)
+	dir := e.module("sec", "", map[string]string{
+		"system/etc/base.conf": "base\n",
+	})
+	must(t, e.run("on", "-y", "sec"))
+
+	// Host already has a file inside a root-only directory.
+	sudoersDir := filepath.Join(e.root, "etc/sudoers.d")
+	must(t, os.MkdirAll(sudoersDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(sudoersDir, "10-wheel"), []byte("host original\n"), 0o644))
+
+	// Add the same path to the active module and lock the directory from the user.
+	added := filepath.Join(dir, "system/etc/sudoers.d/10-wheel")
+	must(t, os.MkdirAll(filepath.Dir(added), 0o755))
+	must(t, os.WriteFile(added, []byte("from module\n"), 0o644))
+	must(t, os.Chmod(sudoersDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(sudoersDir, 0o755) })
+
+	// User plans with EACCES (+ line); root runs exec-system with directory visible (! line).
+	a := e.app("")
+	origSudo := a.sudo
+	a.sudo = func(args []string) error {
+		must(t, os.Chmod(sudoersDir, 0o755))
+		return origSudo(args)
+	}
+	e.out.Reset()
+	if err := a.run([]string{"apply", "-y"}); err != nil {
+		t.Fatalf("apply with root-only restack replacement failed: %v\n%s", err, e.out.String())
+	}
+	if got := e.read("etc/sudoers.d/10-wheel"); got != "from module\n" {
+		t.Errorf("deployed file = %q, want %q", got, "from module\n")
+	}
+	if got := e.read("etc/sudoers.d/10-wheel.orig"); got != "host original\n" {
+		t.Errorf("backup file = %q, want %q", got, "host original\n")
+	}
+}
