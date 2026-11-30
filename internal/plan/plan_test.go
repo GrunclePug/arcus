@@ -253,6 +253,20 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(x) == Hash(y) {
 		t.Error("what needs a repository package being removed must change the hash")
 	}
+
+	rAdd := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"+ /etc/sudoers.d/10-wheel"}}}
+	rBak := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"! /etc/sudoers.d/10-wheel" + keptAsBackup}}}
+	if Hash(rAdd) != Hash(rBak) {
+		t.Error("restack add over existing file must hash identically to restack add into empty path")
+	}
+	rOther := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"! /etc/sudoers.d/20-other" + keptAsBackup}}}
+	if Hash(rAdd) == Hash(rOther) {
+		t.Error("changing the added path in a restack must change the hash")
+	}
+	rNewLayer := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "! /etc/other.conf (kept as other.conf.orig)"}}}
+	if Hash(rAdd) != Hash(rNewLayer) {
+		t.Error("new-layer replacement lines in a restack must still be ignored by Hash")
+	}
 }
 
 func localSteps(names ...string) []Step {
@@ -1549,5 +1563,84 @@ func TestLayerStepsHasTreeError(t *testing.T) {
 	mods := module.Set{"mod": {Name: "mod", Dir: dir}}
 	if _, err := User(Input{Desired: []string{"mod"}, Modules: mods}, Half{State: st, Layer: l}); err == nil || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("User() err = %v, want permission error from HasTree", err)
+	}
+}
+
+func TestRestackAddedFileHashStability(t *testing.T) {
+	root := t.TempDir()
+	modDir := filepath.Join(root, "modules", "sec")
+	baseSrc := filepath.Join(modDir, "system", "etc", "base.conf")
+	if err := os.MkdirAll(filepath.Dir(baseSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(baseSrc, []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(filepath.Join(target, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l := layer.NewSystem(target, filepath.Join(root, "state"), map[string]string{"sec": modDir})
+	st := &state.State{}
+	if err := l.Activate(context.Background(), "sec", nil); err != nil {
+		t.Fatal(err)
+	}
+	st.Modules = []string{"sec"}
+
+	addedSrc := filepath.Join(modDir, "system", "etc", "sudoers.d", "10-wheel")
+	if err := os.MkdirAll(filepath.Dir(addedSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(addedSrc, []byte("%wheel ALL=(ALL) ALL\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	in := Input{Desired: []string{"sec"}, Modules: module.Set{"sec": {Name: "sec", Dir: modDir}}}
+	h := Half{State: st, Layer: l}
+
+	// Host file absent -> "+ <host>".
+	stepsAbsent, err := System(in, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPath := filepath.Join(target, "etc", "sudoers.d", "10-wheel")
+	if len(stepsAbsent) != 1 || stepsAbsent[0].Op != Restack || !slices.Equal(stepsAbsent[0].Changes, []string{"+ " + hostPath}) {
+		t.Fatalf("stepsAbsent = %+v", stepsAbsent)
+	}
+
+	// Host file exists -> "! <host> (the file there is kept as a backup)", identical hash.
+	if err := os.MkdirAll(filepath.Dir(hostPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostPath, []byte("existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stepsPresent, err := System(in, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLine := "! " + hostPath + keptAsBackup
+	if len(stepsPresent) != 1 || !slices.Equal(stepsPresent[0].Changes, []string{wantLine}) {
+		t.Fatalf("stepsPresent = %+v, want change %q", stepsPresent, wantLine)
+	}
+	if Hash(stepsAbsent) != Hash(stepsPresent) {
+		t.Fatalf("Hash mismatch: absent=%s present=%s", Hash(stepsAbsent), Hash(stepsPresent))
+	}
+
+	// Unreadable host parent dir (EACCES) also hashes identically.
+	if os.Geteuid() != 0 {
+		dir := filepath.Dir(hostPath)
+		if err := os.Chmod(dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		stepsDenied, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if Hash(stepsDenied) != Hash(stepsPresent) {
+			t.Fatalf("Hash mismatch: denied=%s present=%s", Hash(stepsDenied), Hash(stepsPresent))
+		}
 	}
 }

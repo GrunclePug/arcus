@@ -715,14 +715,14 @@ func TestDanglingBackupsAndAudit(t *testing.T) {
 			t.Fatalf("referenced backup reported as dangling: %v", got)
 		}
 
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, _, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 0 {
 			t.Fatalf("fresh layer has findings: %v", findings)
 		}
 
 		sb.moduleFile("p", "later", "added after activation")
-		findings, err = sb.s.Audit("p", sb.stack)
+		findings, _, err = sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 1 || !strings.Contains(findings[0], "added to") {
 			t.Fatalf("findings = %v", findings)
@@ -743,7 +743,7 @@ func TestPythonBytecodeCachesAreNotDeployed(t *testing.T) {
 		}
 		// Running the module's scripts writes new caches; they are not drift.
 		sb.moduleFile("p", "lib/__pycache__/mod.cpython-314.pyc", "cache")
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, _, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 0 {
 			t.Fatalf("cache reported as drift: %v", findings)
@@ -839,7 +839,7 @@ func TestRewrittenCacheIsRemoved(t *testing.T) {
 			host, _ := sb.deployOldCache(name, false)
 			pythonRewrite(t, host, pycBytes("rewritten"))
 
-			findings, err := sb.s.Audit("p", sb.stack)
+			findings, _, err := sb.s.Audit("p", sb.stack)
 			must(t, err)
 			if len(findings) != 0 {
 				t.Fatalf("findings = %v", findings)
@@ -1657,7 +1657,7 @@ func TestAuditReportsASymlinkedParent(t *testing.T) {
 		sync := filepath.Join(sb.root, "sync", "foo")
 		sb.moveAndLink("foo", sync)
 
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, _, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 1 || !strings.Contains(findings[0], "is a symlink") {
 			t.Fatalf("findings = %q, want only the symlinked parent", findings)
@@ -1667,7 +1667,7 @@ func TestAuditReportsASymlinkedParent(t *testing.T) {
 		// and the source are reported: Audit doesn't look through the link.
 		must(t, os.Remove(filepath.Join(sync, "rc")))
 		must(t, os.Remove(src))
-		findings, err = sb.s.Audit("p", sb.stack)
+		findings, _, err = sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 2 || !strings.Contains(findings[0], "is a symlink") || !strings.Contains(findings[1], "was deleted from the module") {
 			t.Fatalf("findings = %q, want the symlinked parent and the deleted source", findings)
@@ -1718,14 +1718,26 @@ func TestTeardownRefusesLookupError(t *testing.T) {
 		}
 		sb.wantEntries("p", 1)
 
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, notes, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
-		if len(findings) == 0 {
-			t.Fatal("audit reported no finding for unreadable parent")
-		}
-		for _, f := range findings {
-			if strings.Contains(f, "deployment is missing") || strings.Contains(f, "was modified") {
-				t.Errorf("audit misclassified lookup error: %s", f)
+		if sb.s.Copy {
+			if len(findings) != 0 {
+				t.Fatalf("unprivileged system audit reported findings = %v, want notes only", findings)
+			}
+			if len(notes) != 1 || !strings.Contains(notes[0], "cannot inspect without root") {
+				t.Fatalf("unprivileged system audit notes = %v, want one root-only note", notes)
+			}
+		} else {
+			if len(notes) != 0 {
+				t.Fatalf("home audit reported notes = %v, want findings only", notes)
+			}
+			if len(findings) == 0 {
+				t.Fatal("home audit reported no finding for unreadable parent")
+			}
+			for _, f := range findings {
+				if strings.Contains(f, "deployment is missing") || strings.Contains(f, "was modified") {
+					t.Errorf("audit misclassified lookup error: %s", f)
+				}
 			}
 		}
 
@@ -2005,7 +2017,7 @@ func TestSymlinkedParentRefusalsGroupedByDirectory(t *testing.T) {
 			t.Fatalf("rollback repeated symlink header %d times:\n%v", n, err)
 		}
 
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, _, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
 		if len(findings) != 1 {
 			t.Fatalf("audit findings = %d (%q), want 1 grouped finding", len(findings), findings)
@@ -2062,7 +2074,7 @@ func TestCopyDirs(t *testing.T) {
 		if len(stale) != 0 {
 			t.Errorf("Stale after clean activate = %v, want empty", stale)
 		}
-		findings, err := sb.s.Audit("u", sb.stack)
+		findings, _, err := sb.s.Audit("u", sb.stack)
 		must(t, err)
 		if len(findings) != 0 {
 			t.Errorf("Audit after clean activate = %v, want empty", findings)
@@ -2090,7 +2102,7 @@ func TestCopyDirs(t *testing.T) {
 		if _, err := sb.s.Stale("ok"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("Stale on recorded symlink err = %v", err)
 		}
-		findings, err := sb.s.Audit("ok", sb.stack)
+		findings, _, err := sb.s.Audit("ok", sb.stack)
 		must(t, err)
 		if len(findings) != 1 || !strings.Contains(findings[0], "no longer a regular file") {
 			t.Fatalf("Audit on non-regular KindCopy source = %v", findings)
@@ -2253,7 +2265,7 @@ func TestSourceLookupErrors(t *testing.T) {
 		must(t, os.Chmod(secret, 0o000))
 		t.Cleanup(func() { _ = os.Chmod(secret, 0o755) })
 
-		findings, err := sb.s.Audit("p", sb.stack)
+		findings, _, err := sb.s.Audit("p", sb.stack)
 		must(t, err)
 		joined := strings.Join(findings, "\n")
 		if !strings.Contains(joined, "deployment is missing") {

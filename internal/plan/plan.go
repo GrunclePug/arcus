@@ -601,18 +601,27 @@ func Filter(steps []Step, stage Stage) []Step {
 
 // Hash identifies a list of steps. The root process recomputes its steps and
 // refuses to run them if the hash differs from the one the user confirmed.
-// Replacement lines ("! path") are left out: they describe files that an
-// earlier stage of the same run may create, such as a package's default
-// config that a module's file replaces, and the original is kept either way.
-// So is what needs a conflicting package ("; needed by"): an own build
-// installed by an earlier batch of the same run may need it too, and the
-// names removed are hashed either way.
+// New-layer replacement lines ("! path (kept as ...)") are left out: they
+// describe files that an earlier stage of the same run may create, such as a
+// package's default config that a module's file replaces, and the original is
+// kept either way. On a Restack step, an added file over an existing path
+// ("! path" + keptAsBackup) canonicalizes back to "+ path" so unprivileged
+// planning (which may not be able to stat a root-only directory or a file an
+// earlier stage will install) hashes identically to root while still binding
+// the added path. What needs a conflicting package ("; needed by") is also
+// stripped: an own build installed by an earlier batch may need it too, and
+// the names removed are hashed either way.
 func Hash(steps []Step) string {
 	hashed := make([]Step, len(steps))
 	for i, s := range steps {
 		var changes []string
 		for _, c := range s.Changes {
-			if strings.HasPrefix(c, "! ") {
+			if rest, ok := strings.CutPrefix(c, "! "); ok {
+				if s.Op == Restack {
+					if host, ok := strings.CutSuffix(rest, keptAsBackup); ok {
+						changes = append(changes, "+ "+host)
+					}
+				}
 				continue
 			}
 			if s.Stage == LocalPackages && strings.HasPrefix(c, "x ") {
@@ -937,7 +946,10 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 	return out, nil
 }
 
-const neededBy = "; needed by "
+const (
+	neededBy     = "; needed by "
+	keptAsBackup = " (the file there is kept as a backup)"
+)
 
 // Local replaces the own build steps of merged steps with batches: the
 // builds of a batch, then their installs with the removal of what they
@@ -1526,7 +1538,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		for _, c := range stale {
 			line := fmt.Sprintf("%c %s", c.Op, c.Host)
 			if _, err := os.Lstat(c.Host); c.Op == '+' && err == nil && !freed[c.Host] {
-				line = fmt.Sprintf("! %s (the file there is kept as a backup)", c.Host)
+				line = fmt.Sprintf("! %s%s", c.Host, keptAsBackup)
 			}
 			changes = append(changes, line)
 			if c.Op == '-' {

@@ -38,19 +38,19 @@ func TestSystemCopiesRecordHashModeOwner(t *testing.T) {
 			t.Errorf("ledger entry %+v does not describe the deployed file (sha256 %s)", e, sum)
 		}
 	}
-	if findings, _ := sb.s.Audit("p", sb.stack); len(findings) != 0 {
-		t.Fatalf("fresh layer has findings: %v", findings)
+	if findings, notes, _ := sb.s.Audit("p", sb.stack); len(findings) != 0 || len(notes) != 0 {
+		t.Fatalf("fresh layer has findings=%v notes=%v", findings, notes)
 	}
 
 	// Editing the module does not change the deployed copy; audit reports
 	// it so apply can redeploy. A chmod on the host is drift too.
 	must(t, os.WriteFile(conf, []byte("vm.swappiness = 60\n"), 0o644))
 	must(t, os.Chmod(filepath.Join(sb.host, "script"), 0o700))
-	findings, err := sb.s.Audit("p", sb.stack)
+	findings, notes, err := sb.s.Audit("p", sb.stack)
 	must(t, err)
 	got := strings.Join(findings, "\n")
-	if len(findings) != 2 || !strings.Contains(got, "changed since deployment") || !strings.Contains(got, "mode/owner is 0700") {
-		t.Fatalf("findings = %v", findings)
+	if len(findings) != 2 || len(notes) != 0 || !strings.Contains(got, "changed since deployment") || !strings.Contains(got, "mode/owner is 0700") {
+		t.Fatalf("findings = %v, notes = %v", findings, notes)
 	}
 	if sb.read("sysctl.d/90-p.conf") != "vm.swappiness = 10\n" {
 		t.Error("deployed copy must not follow the module")
