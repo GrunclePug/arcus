@@ -1582,7 +1582,11 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		var replaced []string
 		for _, e := range entries {
 			if e.Backup != "" {
-				replaced = append(replaced, fmt.Sprintf("! %s (kept as %s)", e.Host, filepath.Base(e.Backup)))
+				kept, err := filepath.Rel(filepath.Dir(e.Host), e.Backup)
+				if err != nil {
+					kept = filepath.Base(e.Backup)
+				}
+				replaced = append(replaced, fmt.Sprintf("! %s (kept as %s)", e.Host, kept))
 			}
 		}
 		if from < len(kept) {

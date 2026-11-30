@@ -621,12 +621,15 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		}
 	}
 
-	dangling, err := h.layer.DanglingBackups()
+	dangling, foreignAsides, err := h.layer.DanglingBackups()
 	if err != nil {
 		r.problem("%v", err)
 	}
 	for _, d := range dangling {
 		r.problem("dangling backup %s is not referenced by any ledger (inspect it and restore or delete it by hand)", d)
+	}
+	for _, f := range foreignAsides {
+		r.note("file moved aside by -f: %s (inspect it and remove it when no longer needed)", f)
 	}
 
 	in := plan.Input{Repository: a.packages.Name()}

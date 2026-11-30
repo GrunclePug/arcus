@@ -584,8 +584,8 @@ func TestEditedSystemFileBlocksTeardown(t *testing.T) {
 		t.Fatal("a refused off must change nothing")
 	}
 	must(t, e.run("off", "-f", "-y", "p"))
-	if e.read("etc/p.conf.arcus-foreign") != "BBBB" || e.read("etc/p.conf") != "<missing>" {
-		t.Errorf("forced off: conf=%q aside=%q", e.read("etc/p.conf"), e.read("etc/p.conf.arcus-foreign"))
+	if e.read("etc/.arcus/p.conf/foreign") != "BBBB" || e.read("etc/p.conf") != "<missing>" {
+		t.Errorf("forced off: conf=%q aside=%q", e.read("etc/p.conf"), e.read("etc/.arcus/p.conf/foreign"))
 	}
 }
 
@@ -928,16 +928,19 @@ func TestPlanShowsReplacedFilesAndRestoresThem(t *testing.T) {
 	e.module("shell", "", map[string]string{"home/.bashrc": "new"})
 
 	must(t, e.run("plan", "shell"))
-	if want := "! " + filepath.Join(e.home, ".bashrc") + " (kept as .bashrc.orig)"; !strings.Contains(e.out.String(), want) {
+	if want := "! " + filepath.Join(e.home, ".bashrc") + " (kept as .arcus/.bashrc/orig)"; !strings.Contains(e.out.String(), want) {
 		t.Fatalf("plan lacks %q:\n%s", want, e.out.String())
 	}
 	must(t, e.run("on", "-y", "shell"))
-	if e.read("home/u/.bashrc") != "new" || e.read("home/u/.bashrc.orig") != "old" {
+	if e.read("home/u/.bashrc") != "new" || e.read("home/u/.arcus/.bashrc/orig") != "old" {
 		t.Fatal("on did not replace and keep the original")
 	}
 	must(t, e.run("off", "-y", "shell"))
-	if e.read("home/u/.bashrc") != "old" || e.read("home/u/.bashrc.orig") != "<missing>" {
+	if e.read("home/u/.bashrc") != "old" || e.read("home/u/.arcus/.bashrc/orig") != "<missing>" {
 		t.Fatal("off did not restore the original")
+	}
+	if _, err := os.Lstat(filepath.Join(e.home, ".arcus")); !os.IsNotExist(err) {
+		t.Fatalf("off left empty .arcus behind: %v", err)
 	}
 }
 
@@ -1243,11 +1246,11 @@ func TestRegroupMovesFilesWithoutBackups(t *testing.T) {
 		[]byte("modules = [\n  \"shell\",\n  \"dev\",\n]\n"), 0o644))
 
 	must(t, e.run("plan"))
-	if out := e.out.String(); strings.Count(out, "kept as") != 1 || !strings.Contains(out, "kept as .inputrc.orig") {
+	if out := e.out.String(); strings.Count(out, "kept as") != 1 || !strings.Contains(out, "kept as .arcus/.inputrc/orig") {
 		t.Errorf("plan must keep a backup of .inputrc only:\n%s", out)
 	}
 	must(t, e.run("apply", "-y"))
-	if e.read("home/u/.inputrc.orig") != "original" {
+	if e.read("home/u/.arcus/.inputrc/orig") != "original" {
 		t.Error("the original .inputrc was not kept")
 	}
 	for rel, want := range map[string]string{".config/nvim/init.lua": "dev", ".config/tmux/tmux.conf": "dev", ".bashrc": "shell", ".inputrc": "dev"} {
@@ -1256,9 +1259,9 @@ func TestRegroupMovesFilesWithoutBackups(t *testing.T) {
 			t.Errorf("%s -> %q (%v), want a link into %s", rel, target, err, want)
 		}
 	}
-	for _, rel := range []string{".config/nvim/init.lua.orig", ".config/nvim/init.lua.nvim", ".config/tmux/tmux.conf.orig", ".config/tmux/tmux.conf.shell"} {
+	for _, rel := range []string{".config/nvim/.arcus", ".config/tmux/.arcus"} {
 		if _, err := os.Lstat(filepath.Join(e.home, rel)); err == nil {
-			t.Errorf("backup %s left behind", rel)
+			t.Errorf("backup dir %s left behind", rel)
 		}
 	}
 	must(t, e.run("plan"))
@@ -1700,7 +1703,7 @@ func TestAddedFileReplacesOne(t *testing.T) {
 		t.Errorf("plan lacks %q:\n%s", want, e.out.String())
 	}
 	must(t, e.run("apply", "-y"))
-	if e.read("home/u/.config/fastfetch/config.jsonc") != "module" || e.read("home/u/.config/fastfetch/config.jsonc.orig") != "mine" {
+	if e.read("home/u/.config/fastfetch/config.jsonc") != "module" || e.read("home/u/.config/fastfetch/.arcus/config.jsonc/orig") != "mine" {
 		t.Error("apply must deploy the module's file and keep the original")
 	}
 }
@@ -2918,7 +2921,7 @@ func TestRestackRootOnlyHashMatch(t *testing.T) {
 	if got := e.read("etc/sudoers.d/10-wheel"); got != "from module\n" {
 		t.Errorf("deployed file = %q, want %q", got, "from module\n")
 	}
-	if got := e.read("etc/sudoers.d/10-wheel.orig"); got != "host original\n" {
+	if got := e.read("etc/sudoers.d/.arcus/10-wheel/orig"); got != "host original\n" {
 		t.Errorf("backup file = %q, want %q", got, "host original\n")
 	}
 }
@@ -3201,6 +3204,26 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 }
 
 func TestCrossModuleBackupCollision(t *testing.T) {
+	// moveHomeBackupToLegacy rewrites a module's home ledger backup to a
+	// pre-0.17.0 sidecar path so cross-module legacy backup collision checks
+	// remain covered end-to-end.
+	moveHomeBackupToLegacy := func(t *testing.T, e *env, mod, legacyRel string) {
+		t.Helper()
+		lp := filepath.Join(e.home, ".local/state/arcus/ledger", mod+".json")
+		raw, err := os.ReadFile(lp)
+		must(t, err)
+		var l layer.Ledger
+		must(t, json.Unmarshal(raw, &l))
+		dst := filepath.Join(e.home, legacyRel)
+		must(t, os.Rename(l.Entries[0].Backup, dst))
+		_ = os.Remove(filepath.Dir(l.Entries[0].Backup))
+		_ = os.Remove(filepath.Dir(filepath.Dir(l.Entries[0].Backup)))
+		l.Entries[0].Backup = dst
+		out, err := json.MarshalIndent(&l, "", "  ")
+		must(t, err)
+		must(t, os.WriteFile(lp, out, 0o644))
+	}
+
 	t.Run("refuses deploying onto active module backup without removal advice", func(t *testing.T) {
 		e := newEnv(t)
 		outside := filepath.Join(e.root, "outside")
@@ -3210,6 +3233,7 @@ func TestCrossModuleBackupCollision(t *testing.T) {
 		e.module("a", "", map[string]string{"home/foo": "from a\n"})
 		e.module("b", "", map[string]string{"home/foo.orig/rc": "from b\n"})
 		must(t, e.run("on", "-y", "a"))
+		moveHomeBackupToLegacy(t, e, "a", "foo.orig")
 
 		err := e.run("on", "-y", "b")
 		if err == nil || !strings.Contains(err.Error(), "kept by a") {
@@ -3232,6 +3256,7 @@ func TestCrossModuleBackupCollision(t *testing.T) {
 		e.module("a", "conflicts = [\"b\"]\n", map[string]string{"home/foo": "from a\n"})
 		e.module("b", "conflicts = [\"a\"]\n", map[string]string{"home/foo.orig/rc": "from b\n"})
 		must(t, e.run("on", "-y", "a"))
+		moveHomeBackupToLegacy(t, e, "a", "foo.orig")
 
 		must(t, e.run("on", "-y", "b"))
 		if target, err := os.Readlink(filepath.Join(e.home, "foo")); err != nil || target != outside {
@@ -3250,6 +3275,7 @@ func TestCrossModuleBackupCollision(t *testing.T) {
 		e.module("c", "", map[string]string{"home/foo": "from c\n"})
 		e.module("b", "", map[string]string{"home/foo.orig": "from b\n"})
 		must(t, e.run("on", "-y", "a"))
+		moveHomeBackupToLegacy(t, e, "a", "foo.orig")
 		must(t, e.run("on", "-y", "c"))
 
 		// Replace a with b while c stays on: a's foo.orig splices into c.
@@ -3261,4 +3287,50 @@ func TestCrossModuleBackupCollision(t *testing.T) {
 			t.Errorf("spliced backup modified on refusal: %q", got)
 		}
 	})
+}
+
+func TestDoctorNotesForeignAsidesWithoutFailing(t *testing.T) {
+	e := newEnv(t)
+	e.module("p", "", map[string]string{
+		"home/.rc":        "from p\n",
+		"system/etc/p.cf": "from p\n",
+	})
+	must(t, e.run("on", "-y", "p"))
+
+	// Edit both deployed files and force them off; both land in .arcus/<file>/foreign.
+	must(t, os.Remove(filepath.Join(e.home, ".rc")))
+	must(t, os.WriteFile(filepath.Join(e.home, ".rc"), []byte("edited home\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(e.root, "etc/p.cf"), []byte("edited sys\n"), 0o644))
+	must(t, e.run("off", "-f", "-y", "p"))
+
+	// Also plant a legacy .arcus-foreign file beside .rc.
+	legacyAside := filepath.Join(e.home, ".rc.arcus-foreign")
+	must(t, os.WriteFile(legacyAside, []byte("legacy edit\n"), 0o644))
+
+	// doctor must exit 0 and surface all three as non-failing · notes.
+	must(t, e.run("doctor"))
+	out := e.out.String()
+	for _, want := range []string{
+		"· file moved aside by -f: " + filepath.Join(e.home, ".arcus/.rc/foreign"),
+		"· file moved aside by -f: " + legacyAside,
+		"· file moved aside by -f: " + filepath.Join(e.root, "etc/.arcus/p.cf/foreign"),
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "✗") {
+		t.Errorf("doctor reported problems for foreign asides:\n%s", out)
+	}
+
+	// A dangling grouped backup IS a failing problem.
+	stray := filepath.Join(e.home, ".arcus/.rc/orig")
+	must(t, os.WriteFile(stray, []byte("stray\n"), 0o644))
+	err := e.run("doctor")
+	if err == nil {
+		t.Fatalf("doctor exited 0 with dangling grouped backup:\n%s", e.out.String())
+	}
+	if !strings.Contains(e.out.String(), "✗ dangling backup "+stray) {
+		t.Errorf("doctor missed dangling grouped backup %s:\n%s", stray, e.out.String())
+	}
 }

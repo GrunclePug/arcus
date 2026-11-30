@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -489,4 +490,94 @@ func TestCrashInsideEnsureAndPruneBackupDirConverges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDanglingBackupsDualLayoutAndForeignAsides(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("f", "original")
+		sb.moduleFile("p", "f", "from p")
+		must(t, sb.activate("p")) // references .arcus/f/orig
+
+		// Create a HoldLedger (_restack) to verify HoldLedger is not treated as a backup tag.
+		must(t, sb.s.Hold())
+
+		// Plant grouped dangling backups, grouped foreign asides (including a dir),
+		// legacy dangling backups, legacy direct + buried foreign asides, and
+		// noise files that must be ignored.
+		wantDangling := []string{
+			sb.hostFile(".arcus/f/p.2", "stray grouped"),
+			sb.hostFile("f.orig", "stray legacy orig"),
+			sb.hostFile("f.p.1", "stray legacy p"),
+		}
+		foreignDir := filepath.Join(sb.host, ".arcus/f/foreign.2")
+		must(t, os.MkdirAll(filepath.Join(foreignDir, "inner"), 0o755))
+		wantForeign := []string{
+			sb.hostFile(".arcus/f/foreign", "grouped aside"),
+			sb.hostFile(".arcus/f/foreign.1", "grouped aside 1"),
+			foreignDir,
+			sb.hostFile("f.arcus-foreign", "legacy aside"),
+			sb.hostFile("f.arcus-foreign.1", "legacy aside 1"),
+			sb.hostFile("f.p.arcus-foreign", "legacy buried aside"),
+			sb.hostFile("f.p.1.arcus-foreign.2", "legacy buried aside 2"),
+		}
+		// Ignored: user files, temp links, HoldLedger name, unrelated sidecars.
+		sb.hostFile(".arcus/f/notes.txt", "user note")
+		sb.hostFile(".arcus/f/p.arcus-tmp", "temp")
+		sb.hostFile(".arcus/f/"+HoldLedger, "not a module tag")
+		sb.hostFile("f.foreign", "not a legacy aside")
+		sb.hostFile("f.unrelated", "unrelated")
+
+		// Also verify a ledger-only host whose source was removed from the module
+		// is still scanned.
+		removedSrc := sb.moduleFile("q", "removed", "from q")
+		must(t, sb.activate("q"))
+		must(t, os.Remove(removedSrc))
+		wantDangling = append(wantDangling, sb.hostFile(".arcus/removed/orig", "stray for removed"))
+
+		slices.Sort(wantDangling)
+		slices.Sort(wantForeign)
+
+		gotDangling, gotForeign, err := sb.s.DanglingBackups()
+		must(t, err)
+		if !slices.Equal(gotDangling, wantDangling) {
+			t.Errorf("dangling:\n got  %v\n want %v", gotDangling, wantDangling)
+		}
+		if !slices.Equal(gotForeign, wantForeign) {
+			t.Errorf("foreign:\n got  %v\n want %v", gotForeign, wantForeign)
+		}
+	})
+
+	t.Run("skips symlinked and unreadable .arcus directories silently", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		outside := filepath.Join(sb.root, "outside")
+		must(t, os.MkdirAll(filepath.Join(outside, "rc"), 0o755))
+		must(t, os.WriteFile(filepath.Join(outside, "rc/orig"), []byte("outside"), 0o644))
+		must(t, os.WriteFile(filepath.Join(outside, "rc/foreign"), []byte("outside"), 0o644))
+
+		// Symlinked .arcus
+		sb.moduleFile("p", "symroot/rc", "p")
+		must(t, os.MkdirAll(filepath.Join(sb.host, "symroot"), 0o755))
+		must(t, os.Symlink(outside, filepath.Join(sb.host, "symroot/.arcus")))
+
+		// Symlinked .arcus/<base>
+		sb.moduleFile("p", "symbucket/rc", "p")
+		must(t, os.MkdirAll(filepath.Join(sb.host, "symbucket/.arcus"), 0o755))
+		must(t, os.Symlink(filepath.Join(outside, "rc"), filepath.Join(sb.host, "symbucket/.arcus/rc")))
+
+		// Unreadable .arcus (EACCES)
+		if os.Geteuid() != 0 {
+			sb.moduleFile("p", "priv/rc", "p")
+			privArcus := filepath.Join(sb.host, "priv/.arcus")
+			must(t, os.MkdirAll(filepath.Join(privArcus, "rc"), 0o755))
+			must(t, os.WriteFile(filepath.Join(privArcus, "rc/orig"), []byte("hidden"), 0o644))
+			must(t, os.Chmod(privArcus, 0o000))
+			t.Cleanup(func() { _ = os.Chmod(privArcus, 0o755) })
+		}
+
+		dangling, foreign, err := sb.s.DanglingBackups()
+		must(t, err)
+		if len(dangling) != 0 || len(foreign) != 0 {
+			t.Fatalf("got dangling=%v foreign=%v, want empty", dangling, foreign)
+		}
+	})
 }

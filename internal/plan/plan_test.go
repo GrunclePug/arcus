@@ -225,7 +225,7 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(a) != Hash(b) {
 		t.Error("hash must be deterministic")
 	}
-	b[0].Changes = append(b[0].Changes, "! /etc/x.conf (kept as x.conf.orig)")
+	b[0].Changes = append(b[0].Changes, "! /etc/x.conf (kept as .arcus/x.conf/orig)")
 	if Hash(a) != Hash(b) {
 		t.Error("a file that an earlier stage created must not change the hash")
 	}
@@ -263,7 +263,7 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(rAdd) == Hash(rOther) {
 		t.Error("changing the added path in a restack must change the hash")
 	}
-	rNewLayer := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "! /etc/other.conf (kept as other.conf.orig)"}}}
+	rNewLayer := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "! /etc/other.conf (kept as .arcus/other.conf/orig)"}}}
 	if Hash(rAdd) != Hash(rNewLayer) {
 		t.Error("new-layer replacement lines in a restack must still be ignored by Hash")
 	}
@@ -1268,7 +1268,7 @@ func TestHomeLinkCollisions(t *testing.T) {
 		if err := l.Activate(context.Background(), "a", nil); err != nil {
 			t.Fatal(err)
 		}
-		// Move managed -> real and link managed -> real; ledger still records managed/rc(.orig).
+		// Move managed -> real and link managed -> real; ledger still records managed/.arcus/rc/orig.
 		if err := os.Rename(filepath.Join(home, "managed"), filepath.Join(home, "real")); err != nil {
 			t.Fatal(err)
 		}
@@ -1278,7 +1278,7 @@ func TestHomeLinkCollisions(t *testing.T) {
 		if err := os.RemoveAll(filepath.Join(dirs["a"], "home")); err != nil {
 			t.Fatal(err)
 		}
-		mods["b"].Links = map[string]string{"real/rc.orig": "Sync/orig"}
+		mods["b"].Links = map[string]string{"real/.arcus/rc/orig": "Sync/orig"}
 		in := Input{Desired: []string{"a", "b"}, Modules: mods}
 		h := Half{State: st, Layer: l}
 		if _, err := User(in, h); err == nil || !strings.Contains(err.Error(), "still has files deployed there") {
@@ -1334,7 +1334,7 @@ func TestHomeLinkCollisions(t *testing.T) {
 		}
 
 		// Link colliding only with a's recorded Backup path.
-		mods["b"].Links = map[string]string{".config/app/rc.orig": "Sync/orig"}
+		mods["b"].Links = map[string]string{".config/app/.arcus/rc/orig": "Sync/orig"}
 		if _, err := User(in, h); err == nil || !strings.Contains(err.Error(), "apply once without the link") {
 			t.Fatalf("Backup clash err = %v, want ledger backup clash", err)
 		}

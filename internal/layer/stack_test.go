@@ -707,16 +707,17 @@ func TestDanglingBackupsAndAudit(t *testing.T) {
 		sb.hostFile("f.unrelated", "not ours")
 		sb.moduleFile("p", "f", "p")
 
-		got, err := sb.s.DanglingBackups()
+		got, foreign, err := sb.s.DanglingBackups()
 		must(t, err)
-		if len(got) != 1 || !strings.HasSuffix(got[0], "f.orig") {
-			t.Fatalf("dangling = %v", got)
+		if len(got) != 1 || !strings.HasSuffix(got[0], "f.orig") || len(foreign) != 0 {
+			t.Fatalf("dangling = %v, foreign = %v", got, foreign)
 		}
 
-		must(t, sb.activate("p")) // backs up to f.orig.1
-		got, _ = sb.s.DanglingBackups()
-		if len(got) != 1 {
-			t.Fatalf("referenced backup reported as dangling: %v", got)
+		must(t, sb.activate("p")) // backs up to .arcus/f/orig
+		got, foreign, err = sb.s.DanglingBackups()
+		must(t, err)
+		if len(got) != 1 || len(foreign) != 0 {
+			t.Fatalf("referenced backup reported as dangling: %v (foreign=%v)", got, foreign)
 		}
 
 		findings, _, err := sb.s.Audit("p", sb.stack)
@@ -2059,8 +2060,8 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			if target, err := os.Readlink(filepath.Join(sb.host, ".arcus/foo/orig")); err != nil || target != outside {
 				t.Fatalf("backup .arcus/foo/orig = %q (%v), want symlink to %s", target, err, outside)
 			}
-			if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
-				t.Fatalf("DanglingBackups = %v (%v), want empty", dangling, err)
+			if dangling, foreign, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 || len(foreign) != 0 {
+				t.Fatalf("DanglingBackups = %v, %v (%v), want empty", dangling, foreign, err)
 			}
 
 			must(t, sb.deactivate("p", false))
@@ -2090,8 +2091,8 @@ func TestActivationReservesBackupPaths(t *testing.T) {
 			if got := sb.read(".arcus/foo/orig"); got != "original" {
 				t.Fatalf(".arcus/foo/orig = %q", got)
 			}
-			if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
-				t.Fatalf("DanglingBackups = %v (%v), want empty", dangling, err)
+			if dangling, foreign, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 || len(foreign) != 0 {
+				t.Fatalf("DanglingBackups = %v, %v (%v), want empty", dangling, foreign, err)
 			}
 			must(t, sb.deactivate("p", false))
 			if got := sb.read("foo"); got != "original" {
@@ -2132,10 +2133,10 @@ func TestDanglingBackupsSkipsSymlinkedParent(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(outside, "rc.orig"), []byte("unrelated"), 0o644))
 		must(t, os.Symlink(outside, filepath.Join(sb.host, "foo")))
 
-		got, err := sb.s.DanglingBackups()
+		got, foreign, err := sb.s.DanglingBackups()
 		must(t, err)
-		if len(got) != 0 {
-			t.Fatalf("DanglingBackups scanned through symlinked parent: %v", got)
+		if len(got) != 0 || len(foreign) != 0 {
+			t.Fatalf("DanglingBackups scanned through symlinked parent: %v, %v", got, foreign)
 		}
 	})
 }

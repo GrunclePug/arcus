@@ -99,30 +99,30 @@ func TestMixedPackages(t *testing.T) {
 			var otherManifest, wantNote, hiddenPkg string
 			if apt {
 				otherManifest = "[packages]\npacman = ['arch-only-a']\naur = ['arch-only-b']\n"
-				wantNote = "= foreign: no packages.apt (lists packages.pacman, packages.aur)"
+				wantNote = "= other-os: no packages.apt (lists packages.pacman, packages.aur)"
 				hiddenPkg = "arch-only-a"
 			} else {
 				otherManifest = "[packages]\napt = ['deb-only-a']\n"
-				wantNote = "= foreign: no Arch packages (lists packages.apt)"
+				wantNote = "= other-os: no Arch packages (lists packages.apt)"
 				hiddenPkg = "deb-only-a"
 			}
-			e.module("foreign", otherManifest, nil)
+			e.module("other-os", otherManifest, nil)
 			must(t, e.run("ls"))
-			if strings.Contains(e.out.String(), " = foreign:") {
+			if strings.Contains(e.out.String(), " = other-os:") {
 				t.Fatalf("ls should not print skipped-package notes:\n%s", e.out.String())
 			}
-			must(t, e.run("plan", "foreign"))
+			must(t, e.run("plan", "other-os"))
 			if out := e.out.String(); !strings.Contains(out, wantNote) || strings.Contains(out, hiddenPkg) {
-				t.Fatalf("plan foreign:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
+				t.Fatalf("plan other-os:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
 			}
-			must(t, e.run("on", "-y", "foreign"))
+			must(t, e.run("on", "-y", "other-os"))
 			if out := e.out.String(); !strings.Contains(out, wantNote) || strings.Contains(out, hiddenPkg) {
-				t.Fatalf("on foreign:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
+				t.Fatalf("on other-os:\n%s\nwant %q without %q", out, wantNote, hiddenPkg)
 			}
 			for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"off", "-y", "mixed"}} {
 				must(t, e.run(args...))
-				if strings.Contains(e.out.String(), " = foreign:") {
-					t.Fatalf("%v should not repeat note for unchanged foreign:\n%s", args, e.out.String())
+				if strings.Contains(e.out.String(), " = other-os:") {
+					t.Fatalf("%v should not repeat note for unchanged other-os:\n%s", args, e.out.String())
 				}
 			}
 		})
