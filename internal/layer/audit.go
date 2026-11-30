@@ -70,10 +70,12 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 	findings = append(formatSymlinkGroups(symlinkHits, teardownSymlinkAdvice), entryFindings...)
 
 	var added int
-	if tree := s.tree(module); tree != "" {
+	if tree, ok, terr := s.statTree(module); terr != nil {
+		findings = append(findings, fmt.Sprintf("cannot inspect source %s: %v", s.tree(module), terr))
+	} else if ok {
 		_ = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 			if err != nil {
-				if src == tree && errors.Is(err, iofs.ErrNotExist) {
+				if src == tree && isAbsent(err) {
 					return nil
 				}
 				findings = append(findings, fmt.Sprintf("cannot inspect source %s: %v", src, err))
@@ -108,7 +110,32 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) (findings
 	if err != nil {
 		msg, isNote := s.classifyInspect(e.Host, err)
 		if isNote {
-			return nil, []string{msg}
+			notes = append(notes, msg)
+			// When the parent directory is searchable and only the file's
+			// content is unreadable (e.g. a 0000 copy in /etc), Lstat can
+			// still prove visible mode/owner/type drift or a missing backup.
+			if e.Kind == KindCopy && st.loc != "" {
+				if info, lerr := os.Lstat(st.loc); lerr == nil {
+					if !info.Mode().IsRegular() {
+						findings = append(findings, fmt.Sprintf("%s was modified after activation (teardown will require -f)", st.loc))
+					} else if drift, dNote := s.attrDrift(e, st.loc); drift != "" && !dNote {
+						findings = append(findings, drift)
+					}
+					if e.Backup != "" {
+						backupExists, berr := statExists(e.Backup)
+						if berr != nil {
+							if bmsg, bNote := s.classifyInspect(e.Backup, berr); bNote {
+								notes = append(notes, bmsg)
+							} else {
+								findings = append(findings, bmsg)
+							}
+						} else if !backupExists {
+							findings = append(findings, fmt.Sprintf("%s: recorded backup %s is missing", e.Host, e.Backup))
+						}
+					}
+				}
+			}
+			return findings, notes
 		}
 		return []string{msg}, nil
 	}
@@ -206,7 +233,7 @@ func (s *Stacker) DanglingBackups() ([]string, error) {
 	for _, p := range modules {
 		tree := s.tree(p)
 		err := walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil || src == tree || d.IsDir() {
 				return err
 			}
 			host, err := s.hostPathFor(tree, src)
@@ -300,12 +327,18 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		}
 	}
 
-	tree := s.tree(module)
-	if tree == "" {
+	tree, ok, err := s.statTree(module)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return changes, nil
 	}
 	err = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 		if err != nil {
+			if src == tree && isAbsent(err) {
+				return nil
+			}
 			return err
 		}
 		if src == tree || d.IsDir() || recorded[src] {
@@ -321,7 +354,7 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		changes = append(changes, Change{'+', host, src})
 		return nil
 	})
-	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+	if err != nil {
 		return nil, fmt.Errorf("scanning %s of %q: %w", s.Subdir, module, err)
 	}
 	return changes, nil

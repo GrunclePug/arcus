@@ -168,7 +168,7 @@ func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error
 	if err != nil {
 		return err
 	}
-	if err := h.layer.CheckRename(oldName, newName, st.Modules); err != nil {
+	if err := h.layer.CheckRename(oldName, newName, oldDir, newDir, st.Modules); err != nil {
 		return err
 	}
 	if st.Has(newName) {

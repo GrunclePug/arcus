@@ -1851,7 +1851,9 @@ func TestRenameRefusesSymlinkedParent(t *testing.T) {
 			must(t, os.Chmod(ro, mode))
 			t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
 
-			if err := sb.s.CheckRename("old", "new", sb.stack); err == nil {
+			oldDir := sb.s.Dirs["old"]
+			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil {
 				t.Fatalf("CheckRename succeeded on %04o deployment dir", mode)
 			}
 		}
@@ -1867,7 +1869,9 @@ func TestRenameRefusesSymlinkedParent(t *testing.T) {
 		must(t, sb.activate("old"))
 		must(t, sb.activate("top"))
 
-		if err := sb.s.CheckRename("old", "new", sb.stack); err == nil {
+		oldDir := sb.s.Dirs["old"]
+		newDir := filepath.Join(filepath.Dir(oldDir), "new")
+		if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil {
 			t.Fatal("CheckRename succeeded when relink .arcus-tmp exceeds NAME_MAX")
 		}
 	})
@@ -1880,13 +1884,13 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 			must(t, sb.activate("old"))
 			raw, err := os.ReadFile(sb.s.ledgerPath("old"))
 			must(t, err)
-
-			// Active stack omits "old", leaving an orphan ledger on disk.
-			if err := sb.s.CheckRename("old", "new", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-				t.Fatalf("CheckRename orphan err = %v, want doctor -fix refusal", err)
-			}
 			oldDir := sb.s.Dirs["old"]
 			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+
+			// Active stack omits "old", leaving an orphan ledger on disk.
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+				t.Fatalf("CheckRename orphan err = %v, want doctor -fix refusal", err)
+			}
 			if err := sb.s.Rename("old", "new", oldDir, newDir, nil); err == nil {
 				t.Fatal("Rename succeeded with orphan old ledger")
 			}
@@ -1906,13 +1910,15 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 			l.Status = status
 			must(t, sb.s.saveLedger(l))
 
-			if err := sb.s.CheckRename("old", "new", sb.stack); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			oldDir := sb.s.Dirs["old"]
+			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
 				t.Fatalf("CheckRename(%s) err = %v, want doctor -fix refusal", status, err)
 			}
 		}
 
 		sb := newSandbox(t, halves[0])
-		if err := sb.s.CheckRename("old", "new", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+		if err := sb.s.CheckRename("old", "new", "/a", "/b", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
 			t.Fatalf("CheckRename missing ledger err = %v, want doctor -fix refusal", err)
 		}
 	})
@@ -1920,36 +1926,81 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 	t.Run("hold ledger refused", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
 		must(t, sb.s.Hold())
-		if err := sb.s.CheckRename("old", "new", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+		if err := sb.s.CheckRename("old", "new", "/a", "/b", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
 			t.Fatalf("CheckRename with hold err = %v, want doctor -fix refusal", err)
 		}
 	})
 
-	t.Run("destination ledger checks and allowCoherentNew", func(t *testing.T) {
+	t.Run("destination ledger checks, interrupted new ledger, and allowCoherentNew", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
 		sb.moduleFile("old", "a", "from old")
 		sb.moduleFile("new", "b", "from new")
 		must(t, sb.activate("old"))
 		must(t, sb.activate("new"))
+		oldDir := sb.s.Dirs["old"]
+		newDir := sb.s.Dirs["new"]
 
 		// Active new ledger is refused by CheckRename / Rename.
-		if err := sb.s.CheckRename("old", "new", sb.stack); err == nil || !strings.Contains(err.Error(), "already has an active") {
+		if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "already has an active") {
 			t.Fatalf("CheckRename onto active new ledger err = %v", err)
 		}
 
 		// Coherent active new ledger with old absent is allowed only when allowCoherentNew is true.
 		must(t, sb.deactivate("old", false))
-		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack, false); err == nil {
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, false); err == nil {
 			t.Fatal("CheckRenameLedgers(allowCoherentNew=false) succeeded with active new ledger")
 		}
-		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack, true); err != nil {
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err != nil {
 			t.Fatalf("CheckRenameLedgers(allowCoherentNew=true) err = %v, want nil", err)
 		}
 
 		// Orphan new ledger is refused even when allowCoherentNew is true.
-		if err := sb.s.CheckRenameLedgers("old", "new", nil, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, nil, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
 			t.Fatalf("CheckRenameLedgers orphan new err = %v, want doctor -fix refusal", err)
 		}
+
+		// Interrupted new ledger in activeStack is refused even when allowCoherentNew is true.
+		newL, err := sb.s.LoadLedger("new")
+		must(t, err)
+		newL.Status = StatusActivating
+		must(t, sb.s.saveLedger(newL))
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("CheckRenameLedgers interrupted new err = %v, want doctor -fix refusal", err)
+		}
+	})
+
+	t.Run("interrupted rename commit windows recover cleanly", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("old", "rc", "from old")
+			must(t, sb.activate("old"))
+			oldDir := sb.s.Dirs["old"]
+			newDir := filepath.Join(filepath.Dir(oldDir), "new")
+
+			// Window A: new.json already saved matching old.json rewritten to newDir, old.json not removed yet.
+			oldL, err := sb.s.LoadLedger("old")
+			must(t, err)
+			dup := *oldL
+			dup.Module = "new"
+			dup.Entries = slices.Clone(oldL.Entries)
+			oldRoot, newRoot := filepath.Join(oldDir, sb.s.Subdir), filepath.Join(newDir, sb.s.Subdir)
+			for i := range dup.Entries {
+				dup.Entries[i].Src = newRoot + strings.TrimPrefix(dup.Entries[i].Src, oldRoot)
+			}
+			must(t, sb.s.saveLedger(&dup))
+
+			must(t, sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack))
+			must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
+			if l, err := sb.s.LoadLedger("old"); err != nil || l != nil {
+				t.Fatalf("Window A recovery left old ledger behind: %v %v", l, err)
+			}
+			if l, err := sb.s.LoadLedger("new"); err != nil || l == nil {
+				t.Fatalf("Window A recovery lost new ledger: %v %v", l, err)
+			}
+
+			// Window B: old.json already removed, activeStack still lists old, new.json points under newDir.
+			must(t, sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack))
+			must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
+		})
 	})
 
 	t.Run("orphan other ledger referencing old backup refused", func(t *testing.T) {
@@ -1958,16 +2009,18 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 		sb.moduleFile("top", "rc", "from top")
 		must(t, sb.activate("old"))
 		must(t, sb.activate("top"))
+		oldDir := sb.s.Dirs["old"]
+		newDir := filepath.Join(filepath.Dir(oldDir), "new")
 
 		// top is left as an orphan ledger while activeStack only has old.
-		if err := sb.s.CheckRename("old", "new", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+		if err := sb.s.CheckRename("old", "new", oldDir, newDir, []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
 			t.Fatalf("CheckRename with orphan backup holder err = %v, want doctor -fix refusal", err)
 		}
 	})
 
 	t.Run("clean module without layer succeeds", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
-		if err := sb.s.CheckRename("old", "new", nil); err != nil {
+		if err := sb.s.CheckRename("old", "new", "/a", "/b", nil); err != nil {
 			t.Fatalf("CheckRename clean err = %v", err)
 		}
 		if err := sb.s.Rename("old", "new", "/a", "/b", nil); err != nil {
@@ -2536,4 +2589,163 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 			t.Fatalf("Preview onto foo.a when a had no backup failed: %v", err)
 		}
 	})
+
+	t.Run("Preview does not treat surviving upper symlink as freed and reuses departing backup names", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		outside := filepath.Join(sb.root, "outside")
+		must(t, os.MkdirAll(outside, 0o755))
+		sb.moduleFile("a", "foo", "from a")
+		must(t, sb.activate("a")) // no backup
+
+		// c stacks a symlink-to-dir over a's foo (backing up a's foo as foo.a).
+		cFoo := filepath.Join(sb.module("c"), "home/etc/foo")
+		must(t, os.MkdirAll(filepath.Dir(cFoo), 0o755))
+		must(t, os.Symlink(outside, cFoo))
+		must(t, sb.activate("c"))
+
+		// Turning a off leaves c's symlink foo in place; even though Frees("a") marks foo,
+		// Preview must refuse b deploying foo/rc.
+		freed := map[string]bool{}
+		must(t, sb.s.Frees("a", nil, freed))
+		sb.moduleFile("b", "foo/rc", "from b")
+		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, freed, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+			t.Fatalf("Preview through surviving upper symlink err = %v, want symlink refusal", err)
+		}
+
+		// On a clean swap where a backed up bar -> bar.orig, Preview for a new module
+		// replacing bar reuses departing bar.orig instead of advertising bar.orig.1.
+		sb2 := newSandbox(t, halves[0])
+		sb2.hostFile("bar", "host original")
+		sb2.moduleFile("a", "bar", "from a")
+		must(t, sb2.activate("a"))
+		sb2.moduleFile("b", "bar", "from b")
+		entries, err := sb2.s.Preview("b", nil, sb2.stack, nil, map[string]bool{"a": true})
+		must(t, err)
+		wantBackup := filepath.Join(sb2.host, "bar.orig")
+		if len(entries) != 1 || entries[0].Backup != wantBackup {
+			t.Fatalf("Preview swap backup = %+v, want %q", entries, wantBackup)
+		}
+	})
+
+	t.Run("Pass 2 avoids other ledgers' host paths and symlink-aliased backups", func(t *testing.T) {
+		// Missing host file recorded in another ledger is still reserved in Pass 2.
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "foo.orig", "from a")
+		must(t, sb.activate("a"))
+		must(t, os.Remove(filepath.Join(sb.host, "foo.orig")))
+		sb.hostFile("foo", "host original")
+		sb.moduleFile("b", "foo", "from b")
+		must(t, sb.activate("b"))
+		l, err := sb.s.LoadLedger("b")
+		must(t, err)
+		if want := filepath.Join(sb.host, "foo.orig.1"); len(l.Entries) != 1 || l.Entries[0].Backup != want {
+			t.Fatalf("b backup = %+v, want %q (skipping a's recorded host foo.orig)", l.Entries, want)
+		}
+
+		// Symlink-aliased recorded backup missing from disk is still reserved in Pass 2.
+		sb2 := newSandbox(t, halves[0])
+		sb2.hostFile("alias/foo", "host original")
+		sb2.moduleFile("a", "alias/foo", "from a")
+		must(t, sb2.activate("a"))
+		realDir := filepath.Join(sb2.host, "real")
+		must(t, os.Rename(filepath.Join(sb2.host, "alias"), realDir))
+		must(t, os.Symlink(realDir, filepath.Join(sb2.host, "alias")))
+		must(t, os.Remove(filepath.Join(realDir, "foo.orig")))
+
+		sb2.hostFile("real/foo", "new original")
+		sb2.moduleFile("b", "real/foo", "from b")
+		must(t, sb2.activate("b"))
+		l2, err := sb2.s.LoadLedger("b")
+		must(t, err)
+		if want := filepath.Join(sb2.host, "real/foo.orig.1"); len(l2.Entries) != 1 || l2.Entries[0].Backup != want {
+			t.Fatalf("b aliased backup = %+v, want %q (avoiding a's alias/foo.orig)", l2.Entries, want)
+		}
+	})
+}
+
+func TestSymlinkedTreeRootRefusedAndSymlinkedModuleDirAllowed(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		shared := filepath.Join(sb.root, "shared")
+		must(t, os.MkdirAll(filepath.Join(shared, "etc"), 0o755))
+		must(t, os.WriteFile(filepath.Join(shared, "etc/rc"), []byte("shared\n"), 0o644))
+
+		// Symlinked home/ or system/ root itself is refused everywhere.
+		modDir := sb.module("symtree")
+		must(t, os.MkdirAll(modDir, 0o755))
+		must(t, os.Symlink(shared, filepath.Join(modDir, sb.s.Subdir)))
+
+		if ok, err := sb.s.HasTree("symtree"); err == nil || ok || !strings.Contains(err.Error(), "is a symlink") {
+			t.Fatalf("HasTree(symtree) = %v, %v; want symlink error", ok, err)
+		}
+		if err := sb.activate("symtree"); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+			t.Fatalf("Activate(symtree) err = %v, want symlink error", err)
+		}
+		sb.assertNoLedgers()
+
+		// Symlinked module directory containing a real tree directory still works.
+		realMod := filepath.Join(sb.root, "realmod")
+		must(t, os.MkdirAll(filepath.Join(realMod, sb.s.Subdir, "etc"), 0o755))
+		must(t, os.WriteFile(filepath.Join(realMod, sb.s.Subdir, "etc/ok"), []byte("ok\n"), 0o644))
+		linkMod := sb.module("symmod")
+		must(t, os.MkdirAll(filepath.Dir(linkMod), 0o755))
+		must(t, os.Symlink(realMod, linkMod))
+
+		if ok, err := sb.s.HasTree("symmod"); err != nil || !ok {
+			t.Fatalf("HasTree(symmod) = %v, %v; want true, nil", ok, err)
+		}
+		must(t, sb.activate("symmod"))
+		if got := sb.read("ok"); got != "ok\n" {
+			t.Fatalf("symmod deployed = %q, want ok", got)
+		}
+
+		// Replacing an active module's tree root with a symlink fails Stale and Audit.
+		tree := filepath.Join(realMod, sb.s.Subdir)
+		must(t, os.RemoveAll(tree))
+		must(t, os.Symlink(shared, tree))
+		if _, err := sb.s.Stale("symmod"); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+			t.Fatalf("Stale(symmod) err = %v, want symlink error", err)
+		}
+		findings, _, err := sb.s.Audit("symmod", sb.stack)
+		must(t, err)
+		if joined := strings.Join(findings, "\n"); !strings.Contains(joined, "is a symlink") {
+			t.Fatalf("Audit(symmod) findings = %v, want symlink finding", findings)
+		}
+
+		// Regular file as module directory (ENOTDIR) returns false, nil in HasTree.
+		fileMod := sb.module("notadir")
+		must(t, os.WriteFile(fileMod, []byte("x"), 0o644))
+		if ok, err := sb.s.HasTree("notadir"); err != nil || ok {
+			t.Fatalf("HasTree(notadir) = %v, %v; want false, nil", ok, err)
+		}
+	})
+}
+
+func TestAuditReportsVisibleModeDriftOnUnreadableCopy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file mode bits")
+	}
+	sb := newSandbox(t, halves[1])
+	sb.hostFile("app.conf", "original\n")
+	sb.moduleFile("p", "app.conf", "from p\n")
+	must(t, sb.activate("p"))
+
+	// Make deployed copy 0000 in a searchable dir and remove its backup:
+	// content hash is unreadable (note), but mode drift and missing backup are visible (findings).
+	conf := filepath.Join(sb.host, "app.conf")
+	must(t, os.Chmod(conf, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(conf, 0o644) })
+	must(t, os.Remove(filepath.Join(sb.host, "app.conf.orig")))
+
+	findings, notes, err := sb.s.Audit("p", sb.stack)
+	must(t, err)
+	joined := strings.Join(findings, "\n")
+	if !strings.Contains(joined, "mode/owner is 0000") {
+		t.Errorf("Audit missed visible mode drift on 0000 copy:\nfindings=%v\nnotes=%v", findings, notes)
+	}
+	if !strings.Contains(joined, "recorded backup") || !strings.Contains(joined, "is missing") {
+		t.Errorf("Audit missed missing backup on 0000 copy:\nfindings=%v", findings)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "cannot inspect without root") {
+		t.Errorf("Audit notes = %v, want 1 root-only content note", notes)
+	}
 }

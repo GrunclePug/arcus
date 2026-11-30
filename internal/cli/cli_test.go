@@ -3062,6 +3062,142 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		}
 		must(t, e.run("doctor"))
 	})
+
+	t.Run("system crash recovery across ledger save, old ledger removal, and state save", func(t *testing.T) {
+		for _, window := range []string{"windowA", "windowB"} {
+			t.Run(window, func(t *testing.T) {
+				e := newEnv(t)
+				oldDir := e.module("old", "", map[string]string{
+					"home/.oldrc":         "home old\n",
+					"system/etc/old.conf": "sys old\n",
+				})
+				must(t, e.run("on", "-y", "old"))
+
+				newDir := filepath.Join(filepath.Dir(oldDir), "new")
+				sysLedgerDir := filepath.Join(e.root, "var/lib/arcus/ledger")
+				oldPath := filepath.Join(sysLedgerDir, "old.json")
+				newPath := filepath.Join(sysLedgerDir, "new.json")
+
+				// Simulate crash right after writing new.json (windowA) or right after removing old.json (windowB),
+				// before state.json was updated from "old" to "new".
+				raw, err := os.ReadFile(oldPath)
+				must(t, err)
+				var l layer.Ledger
+				must(t, json.Unmarshal(raw, &l))
+				l.Module = "new"
+				l.Entries[0].Src = filepath.Join(newDir, "system/etc/old.conf")
+				data, err := json.MarshalIndent(&l, "", "  ")
+				must(t, err)
+				must(t, os.WriteFile(newPath, data, 0o644))
+				if window == "windowB" {
+					must(t, os.Remove(oldPath))
+				}
+
+				// Re-running mv converges cleanly without losing /etc/old.conf.
+				must(t, e.run("mv", "old", "new"))
+				if got := e.read("etc/old.conf"); got != "sys old\n" {
+					t.Errorf("deployed system file lost during %s recovery: %q", window, got)
+				}
+				if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+					t.Errorf("old system ledger still present after %s recovery: %v", window, err)
+				}
+				if got := e.state(true).Modules; !slices.Equal(got, []string{"new"}) {
+					t.Errorf("system modules after %s recovery = %v, want [new]", window, got)
+				}
+				must(t, e.run("doctor"))
+			})
+		}
+	})
+
+	t.Run("stale system destination records refused while genuine non-layer system retry succeeds", func(t *testing.T) {
+		// Stale non-layer system package ownership under "stale" is refused when renaming an unrelated module onto it.
+		e := newEnv(t)
+		e.module("stale", "[packages]\npacman = [\"htop\"]\n", nil)
+		must(t, e.run("on", "-y", "stale"))
+		must(t, os.RemoveAll(filepath.Join(e.home, ".config/arcus/modules/stale")))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+		e.module("old", "", map[string]string{"home/.oldrc": "x\n"})
+		if err := e.run("mv", "old", "stale"); err == nil || !strings.Contains(err.Error(), "still records resources") {
+			t.Fatalf("mv onto stale system package state err = %v", err)
+		}
+
+		// Stale active system ledger in the same modules dir is refused even when old has a system/ dir.
+		e2 := newEnv(t)
+		e2.module("stale", "", map[string]string{"system/etc/stale.conf": "stale\n"})
+		must(t, e2.run("on", "-y", "stale"))
+		must(t, os.RemoveAll(filepath.Join(e2.home, ".config/arcus/modules/stale")))
+		must(t, os.WriteFile(e2.hostPath(), []byte("modules = []\n"), 0o644))
+		e2.module("old", "", map[string]string{"system/etc/old.conf": "old\n"})
+		if err := e2.run("mv", "old", "stale"); err == nil || !strings.Contains(err.Error(), "still records resources") {
+			t.Fatalf("mv off module onto stale active system ledger err = %v", err)
+		}
+		// Even if old is on in host.toml (e.g. home-only), stale's ledger does not match oldDir/system.
+		must(t, os.WriteFile(e2.hostPath(), []byte("modules = [\"old\"]\n"), 0o644))
+		if err := e2.run("mv", "old", "stale"); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("mv mismatched system module onto stale active system ledger err = %v", err)
+		}
+
+		// Host file already listing newName is refused.
+		e3 := newEnv(t)
+		e3.module("old", "", map[string]string{"home/.oldrc": "x\n"})
+		must(t, os.MkdirAll(filepath.Dir(e3.hostPath()), 0o755))
+		must(t, os.WriteFile(e3.hostPath(), []byte("modules = [\"taken\"]\n"), 0o644))
+		if err := e3.run("mv", "old", "taken"); err == nil || !strings.Contains(err.Error(), "host file already lists") {
+			t.Fatalf("mv onto name already in host.toml err = %v", err)
+		}
+
+		// Genuine retry for a non-layer system module (packages only) after system half renamed.
+		e4 := newEnv(t)
+		oldDir := e4.module("old", "[packages]\npacman = [\"htop\"]\n", nil)
+		must(t, e4.run("on", "-y", "old"))
+		newDir := filepath.Join(filepath.Dir(oldDir), "new")
+		// Simulate exec-system -mv having already renamed sst.Owned["pacman"]["old"] -> ["new"].
+		must(t, e4.app("").sudo([]string{"-mv", "-home", e4.home, "-config", filepath.Join(e4.home, ".config/arcus"), "--", "old", "new", oldDir, newDir}))
+		sudosBefore := e4.sudos
+		must(t, e4.run("mv", "old", "new"))
+		if e4.sudos != sudosBefore {
+			t.Errorf("non-layer system retry called sudo again (%d -> %d)", sudosBefore, e4.sudos)
+		}
+		if got := e4.hostModules(); !slices.Equal(got, []string{"new"}) {
+			t.Errorf("host modules after non-layer retry = %v, want [new]", got)
+		}
+		must(t, e4.run("doctor"))
+
+		// Active system module renamed onto stale system state (inSystem && sst.Has(newName)) refused before sudo,
+		// and renameHalf refuses st.Has(newName) directly as well.
+		e5 := newEnv(t)
+		e5.module("stale", "[packages]\npacman = [\"htop\"]\n", nil)
+		oldDir5 := e5.module("old", "", map[string]string{"system/etc/old.conf": "old\n"})
+		must(t, e5.run("on", "-y", "stale"))
+		must(t, e5.run("on", "-y", "old"))
+		must(t, os.RemoveAll(filepath.Join(e5.home, ".config/arcus/modules/stale")))
+		must(t, os.WriteFile(e5.hostPath(), []byte("modules = [\"old\"]\n"), 0o644))
+		sudosBefore = e5.sudos
+		if err := e5.run("mv", "old", "stale"); err == nil || !strings.Contains(err.Error(), "still records resources") {
+			t.Fatalf("mv active system module onto stale system state err = %v", err)
+		}
+		if e5.sudos != sudosBefore {
+			t.Errorf("mv called sudo on inSystem && sst.Has(newName) (%d -> %d)", sudosBefore, e5.sudos)
+		}
+		a5 := e5.app("")
+		must(t, a5.load(&opts{}))
+		if err := a5.renameHalf(a5.systemHalf(), "old", "stale", oldDir5, filepath.Join(filepath.Dir(oldDir5), "stale")); err == nil || !strings.Contains(err.Error(), "still records resources") {
+			t.Fatalf("renameHalf onto stale system state err = %v", err)
+		}
+
+		// User-half hold ledger is caught even when old has no user records (!inUser).
+		e6 := newEnv(t)
+		e6.module("old", "", map[string]string{"system/etc/old.conf": "old\n"})
+		must(t, e6.run("on", "-y", "old"))
+		must(t, layer.NewHome(e6.home, filepath.Join(e6.home, ".local/state/arcus"), nil).Hold())
+		sudosBefore = e6.sudos
+		if err := e6.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+			t.Fatalf("mv with user hold and !inUser err = %v, want doctor -fix refusal", err)
+		}
+		if e6.sudos != sudosBefore {
+			t.Errorf("mv called sudo despite user hold (%d -> %d)", sudosBefore, e6.sudos)
+		}
+	})
 }
 
 func TestCrossModuleBackupCollision(t *testing.T) {

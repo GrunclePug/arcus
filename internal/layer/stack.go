@@ -102,20 +102,35 @@ func (s *Stacker) tree(module string) string {
 	return filepath.Join(dir, s.Subdir)
 }
 
+// statTree inspects module's tree root (home or system) without following a
+// symlink at the tree root itself (a symlinked module directory still works).
+// Missing or non-directory roots report ok=false, err=nil; symlinked roots and
+// lookup errors return an error.
+func (s *Stacker) statTree(module string) (tree string, ok bool, err error) {
+	tree = s.tree(module)
+	if tree == "" {
+		return "", false, nil
+	}
+	info, err := os.Lstat(tree)
+	if err != nil {
+		if isAbsent(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("inspecting %s: %w", tree, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("%s is a symlink; a module tree must be a real directory", tree)
+	}
+	if !info.IsDir() {
+		return "", false, nil
+	}
+	return tree, true, nil
+}
+
 // HasTree reports whether module has anything for this half to deploy.
 func (s *Stacker) HasTree(module string) (bool, error) {
-	tree := s.tree(module)
-	if tree == "" {
-		return false, nil
-	}
-	info, err := os.Stat(tree)
-	if err != nil {
-		if errors.Is(err, iofs.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspecting %s: %w", tree, err)
-	}
-	return info.IsDir(), nil
+	_, ok, err := s.statTree(module)
+	return ok, err
 }
 
 // hostPathFor maps a file inside a module tree onto the target.
@@ -564,15 +579,53 @@ type backupRef struct {
 }
 
 type backupInventory struct {
-	kept      []backupRef
-	departing map[string]bool
-	reserved  map[string]bool
+	kept           []backupRef
+	departing      map[string]bool
+	survivingHosts map[string]bool
+	reserved       map[string]bool
+}
+
+func (s *Stacker) reservePath(reserved map[string]bool, path string) {
+	for _, a := range s.hostAliases(path) {
+		reserved[a] = true
+	}
 }
 
 func (s *Stacker) reserveHost(reserved map[string]bool, host string) {
-	reserved[host] = true
+	s.reservePath(reserved, host)
 	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
-		reserved[dir] = true
+		s.reservePath(reserved, dir)
+	}
+}
+
+func (s *Stacker) isReserved(reserved map[string]bool, path string) bool {
+	for _, a := range s.hostAliases(path) {
+		if reserved[a] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Stacker) uniqueBackupPath(base string, reserved, vacant map[string]bool) (string, error) {
+	for i := 0; ; i++ {
+		candidate := base
+		if i > 0 {
+			candidate = fmt.Sprintf("%s.%d", base, i)
+		}
+		if s.isReserved(reserved, candidate) {
+			continue
+		}
+		if vacant[candidate] {
+			return candidate, nil
+		}
+		ok, err := statExists(candidate)
+		if err != nil {
+			return "", fmt.Errorf("checking %q: %w", candidate, err)
+		}
+		if !ok {
+			return candidate, nil
+		}
 	}
 }
 
@@ -589,7 +642,9 @@ func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
 //   - kept: recorded backups that stay protected when module activates;
 //   - departing: backups currently on disk that teardown restores or removes
 //     before module activates (Preview only, when off is non-empty);
-//   - reserved: paths Pass 2 must avoid when picking new backup names.
+//   - survivingHosts: host paths still deployed by surviving layers;
+//   - reserved: paths (and symlink aliases) Pass 2 must avoid when picking new
+//     backup names.
 //
 // When off is non-empty, stack layers in currentStack are projected bottom to
 // top with teardownEntry's splice rule: a departing layer's backup transfers
@@ -598,8 +653,9 @@ func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
 // are never removed by off and always stay in kept.
 func (s *Stacker) backupInventory(module string, currentStack []string, off map[string]bool) (*backupInventory, error) {
 	inv := &backupInventory{
-		departing: map[string]bool{},
-		reserved:  map[string]bool{},
+		departing:      map[string]bool{},
+		survivingHosts: map[string]bool{},
+		reserved:       map[string]bool{},
 	}
 	names, err := s.ListLedgers()
 	if err != nil {
@@ -623,8 +679,11 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 		if backup == "" {
 			return
 		}
-		inv.kept = append(inv.kept, backupRef{module: owner, path: backup, aliases: s.hostAliases(backup)})
-		inv.reserved[backup] = true
+		aliases := s.hostAliases(backup)
+		inv.kept = append(inv.kept, backupRef{module: owner, path: backup, aliases: aliases})
+		for _, a := range aliases {
+			inv.reserved[a] = true
+		}
 	}
 
 	if len(off) == 0 {
@@ -634,6 +693,9 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 				continue
 			}
 			for _, e := range l.Entries {
+				if ok, err := statExists(e.Src); ok || err != nil {
+					inv.survivingHosts[e.Host] = true
+				}
 				s.reserveHost(inv.reserved, e.Host)
 				addKept(name, e.Backup)
 			}
@@ -654,6 +716,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 			continue
 		}
 		for _, e := range l.Entries {
+			inv.survivingHosts[e.Host] = true
 			s.reserveHost(inv.reserved, e.Host)
 			addKept(name, e.Backup)
 		}
@@ -676,6 +739,9 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 			continue
 		}
 		for _, e := range l.Entries {
+			if ok, err := statExists(e.Src); ok || err != nil {
+				inv.survivingHosts[e.Host] = true
+			}
 			s.reserveHost(inv.reserved, e.Host)
 			effBackup := e.Backup
 			if hasCarried[e.Host] {
@@ -713,19 +779,12 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 }
 
 func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []string, checkAccess bool, freed, off map[string]bool) ([]Entry, error) {
-	tree := s.tree(module)
-	if tree == "" {
+	if s.tree(module) == "" {
 		return nil, fmt.Errorf("module %q does not exist", module)
 	}
-	info, err := os.Stat(tree)
-	if err != nil {
-		if errors.Is(err, iofs.ErrNotExist) {
-			return nil, nil // nothing to deploy in this half
-		}
-		return nil, fmt.Errorf("inspecting %s: %w", tree, err)
-	}
-	if !info.IsDir() {
-		return nil, nil // nothing to deploy in this half
+	tree, ok, err := s.statTree(module)
+	if err != nil || !ok {
+		return nil, err
 	}
 
 	inv, err := s.backupInventory(module, currentStack, off)
@@ -736,6 +795,9 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 	// Non-root previews of the system half cannot inspect root-only
 	// directories such as /etc/sudoers.d; root checks strictly in exec-system.
 	unprivSystemPreview := !checkAccess && s.Copy && os.Geteuid() != 0
+	isVacant := func(p string) bool {
+		return (freed[p] && !inv.survivingHosts[p]) || inv.departing[p]
+	}
 
 	type candidate struct {
 		entry      Entry
@@ -773,7 +835,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 		}
 		parentCleared := false
 		if dir, perr := s.parentLink(host); dir != "" {
-			if !checkAccess && (freed[dir] || inv.departing[dir]) {
+			if !checkAccess && isVacant(dir) {
 				parentCleared = true
 			} else {
 				symlinkHits = append(symlinkHits, symlinkHit{dir, host})
@@ -810,7 +872,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 
 		needBackup := false
 		if !parentCleared {
-			if info, lerr := os.Lstat(host); lerr == nil && !freed[host] && !inv.departing[host] {
+			if info, lerr := os.Lstat(host); lerr == nil && !isVacant(host) {
 				if info.IsDir() {
 					problems = append(problems, fmt.Sprintf("%s: module provides a file but the host has a directory", host))
 					return nil
@@ -837,17 +899,22 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 	}
 
 	// Pass 2: assign backup names avoiding planned hosts/ancestors, surviving
-	// ledgers' hosts and backups, and backups chosen earlier in this pass.
+	// ledgers' hosts and backups (including symlink aliases), and backups
+	// chosen earlier in this pass.
+	var vacant map[string]bool
+	if !checkAccess {
+		vacant = inv.departing
+	}
 	plan := make([]Entry, len(candidates))
 	for i, c := range candidates {
 		e := c.entry
 		if c.needBackup {
-			backup, err := uniquePath(e.Host+"."+ownerTag(e.Host, below), reserved)
+			backup, err := s.uniqueBackupPath(e.Host+"."+ownerTag(e.Host, below), reserved, vacant)
 			if err != nil {
 				return nil, err
 			}
 			e.Backup = backup
-			reserved[backup] = true
+			s.reservePath(reserved, backup)
 		}
 		plan[i] = e
 	}
@@ -1373,14 +1440,70 @@ func verifyRenameDir(path string) error {
 	return d.Close()
 }
 
+// sameRenamedLedger reports whether newL is the exact result of renaming oldL
+// from oldDir to newDir (an interrupted rename between saveLedger(new) and
+// removeLedger(old)).
+func (s *Stacker) sameRenamedLedger(oldL, newL *Ledger, oldDir, newDir string) bool {
+	if oldL == nil || newL == nil || len(oldL.Entries) != len(newL.Entries) || !slices.Equal(oldL.CreatedDirs, newL.CreatedDirs) {
+		return false
+	}
+	oldRoot, newRoot := filepath.Join(oldDir, s.Subdir), filepath.Join(newDir, s.Subdir)
+	for i, oe := range oldL.Entries {
+		ne := newL.Entries[i]
+		wantSrc := newRoot + strings.TrimPrefix(oe.Src, oldRoot)
+		if ne.Host != oe.Host || ne.Kind != oe.Kind || ne.Backup != oe.Backup ||
+			ne.SHA256 != oe.SHA256 || ne.Mode != oe.Mode || ne.UID != oe.UID || ne.GID != oe.GID ||
+			ne.Src != wantSrc {
+			return false
+		}
+	}
+	return true
+}
+
+// ledgerPointsUnder reports whether every entry in l has Src beneath
+// filepath.Join(dir, s.Subdir).
+func (s *Stacker) ledgerPointsUnder(l *Ledger, dir string) bool {
+	if l == nil {
+		return false
+	}
+	prefix := filepath.Join(dir, s.Subdir) + string(filepath.Separator)
+	for _, e := range l.Entries {
+		if !strings.HasPrefix(e.Src, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// renameRecovery reports whether oldName/newName are mid-commit from an
+// interrupted Rename in this half:
+//   - removeOldOnly (Window A): new.json was saved matching old.json rewritten
+//     to newDir, before old.json was removed and state.json updated.
+//   - saveStateOnly (Window B): old.json was removed after saving new.json
+//     pointing under newDir, before state.json was updated.
+func (s *Stacker) renameRecovery(oldL, newL *Ledger, pos, newPos int, oldDir, newDir string) (removeOldOnly, saveStateOnly bool) {
+	if pos < 0 || newPos >= 0 || newL == nil || newL.Status != StatusActive {
+		return false, false
+	}
+	if oldL != nil && oldL.Status == StatusActive && s.sameRenamedLedger(oldL, newL, oldDir, newDir) {
+		return true, false
+	}
+	if oldL == nil && s.ledgerPointsUnder(newL, newDir) {
+		return false, true
+	}
+	return false, false
+}
+
 // CheckRenameLedgers verifies that renaming oldName to newName in this half
 // will not leave behind an orphan/interrupted ledger, collide with a ledger
 // already at newName, or miss an orphan/interrupted ledger referencing backups
-// of oldName. When allowCoherentNew is true (used by mv's unprivileged system
-// preflight on a retry after the system half was already renamed), an active
-// newName ledger that is in activeStack is permitted; orphan, interrupted, and
-// missing-ledger anomalies are still refused.
-func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []string, allowCoherentNew bool) error {
+// of oldName. Interrupted rename commit windows (new ledger already saved
+// before old ledger removal or state save) are recognized so retrying mv
+// converges cleanly. When allowCoherentNew is true (used by mv's unprivileged
+// system preflight on a retry after the system half was already renamed), an
+// active newName ledger that is in activeStack is permitted; orphan,
+// interrupted, and missing-ledger anomalies are still refused.
+func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, activeStack []string, allowCoherentNew bool) error {
 	if err := s.CheckHold(); err != nil {
 		return err
 	}
@@ -1388,30 +1511,34 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []stri
 	if err != nil {
 		return err
 	}
-	pos := slices.Index(activeStack, oldName)
-	switch {
-	case oldL != nil && pos < 0:
-		return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", oldName, s.Subdir, oldL.Status)
-	case oldL != nil && oldL.Status != StatusActive:
-		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, oldName, oldL.Status)
-	case oldL == nil && pos >= 0:
-		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", oldName, s.Subdir)
-	}
-
 	newL, err := s.LoadLedger(newName)
 	if err != nil {
 		return err
 	}
+	pos := slices.Index(activeStack, oldName)
 	newPos := slices.Index(activeStack, newName)
-	switch {
-	case newL != nil && newPos < 0:
-		return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", newName, s.Subdir, newL.Status)
-	case newL != nil && newL.Status != StatusActive:
-		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, newName, newL.Status)
-	case newL == nil && newPos >= 0:
-		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", newName, s.Subdir)
-	case newL != nil && !allowCoherentNew:
-		return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
+	removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir)
+
+	if !removeOldOnly && !saveStateOnly {
+		switch {
+		case oldL != nil && pos < 0:
+			return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", oldName, s.Subdir, oldL.Status)
+		case oldL != nil && oldL.Status != StatusActive:
+			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, oldName, oldL.Status)
+		case oldL == nil && pos >= 0:
+			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", oldName, s.Subdir)
+		}
+
+		switch {
+		case newL != nil && newPos < 0:
+			return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", newName, s.Subdir, newL.Status)
+		case newL != nil && newL.Status != StatusActive:
+			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, newName, newL.Status)
+		case newL == nil && newPos >= 0:
+			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", newName, s.Subdir)
+		case newL != nil && !allowCoherentNew:
+			return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
+		}
 	}
 
 	names, err := s.ListLedgers()
@@ -1439,7 +1566,7 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []stri
 		if !refsOld {
 			continue
 		}
-		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil {
+		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil || removeOldOnly {
 			return fmt.Errorf("%s ledger (%s) still references backups of %q; run 'arcus doctor -fix' first", name, other.Status, oldName)
 		}
 	}
@@ -1449,15 +1576,27 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []stri
 // CheckRename verifies that renaming oldName to newName in this half has
 // consistent ledgers and won't follow a symlinked parent or hit a lookup error
 // when relinking home links or retagging other ledgers' backups.
-func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) error {
-	if err := s.CheckRenameLedgers(oldName, newName, activeStack, false); err != nil {
+func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeStack []string) error {
+	if err := s.CheckRenameLedgers(oldName, newName, oldDir, newDir, activeStack, false); err != nil {
 		return err
+	}
+	oldL, err := s.LoadLedger(oldName)
+	if err != nil {
+		return err
+	}
+	newL, err := s.LoadLedger(newName)
+	if err != nil {
+		return err
+	}
+	pos := slices.Index(activeStack, oldName)
+	newPos := slices.Index(activeStack, newName)
+	if removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir); removeOldOnly || saveStateOnly {
+		return nil
 	}
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
 		return err
 	}
-	pos := slices.Index(activeStack, oldName)
 	if pos < 0 || stack[pos] == nil {
 		return nil
 	}
@@ -1531,14 +1670,28 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 // with module directory moving from oldDir to newDir. activeStack uses the old
 // name.
 func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []string) error {
-	if err := s.CheckRename(oldName, newName, activeStack); err != nil {
+	if err := s.CheckRename(oldName, newName, oldDir, newDir, activeStack); err != nil {
 		return err
+	}
+	oldL, err := s.LoadLedger(oldName)
+	if err != nil {
+		return err
+	}
+	newL, err := s.LoadLedger(newName)
+	if err != nil {
+		return err
+	}
+	pos := slices.Index(activeStack, oldName)
+	newPos := slices.Index(activeStack, newName)
+	if removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir); removeOldOnly {
+		return s.removeLedger(oldName)
+	} else if saveStateOnly {
+		return nil
 	}
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
 		return err
 	}
-	pos := slices.Index(activeStack, oldName)
 	if pos < 0 || stack[pos] == nil {
 		return nil
 	}
