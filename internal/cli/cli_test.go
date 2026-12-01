@@ -1665,6 +1665,95 @@ func TestHomeFileReplacesDroppedLink(t *testing.T) {
 	}
 }
 
+// Swapping an outgoing module that backed up a matching home symlink for a
+// module declaring that link succeeds in one apply and records ownership; a
+// restored non-matching path still fails and partial batches own only their
+// succeeded prefix.
+func TestHomeLinkSwapRestoredSymlink(t *testing.T) {
+	t.Run("matching symlink restored on swap is owned and removed on off", func(t *testing.T) {
+		e := newEnv(t)
+		host := filepath.Join(e.home, "foo")
+		want := filepath.Join(e.home, "Sync", "foo")
+		must(t, os.Symlink(want, host))
+
+		e.module("a", "", map[string]string{"home/foo": "layered"})
+		e.module("b", `conflicts = ["a"]`+"\n"+`links = { "foo" = "Sync/foo" }`, nil)
+		must(t, e.run("on", "-y", "a"))
+
+		must(t, e.run("on", "-y", "b"))
+		got, err := os.Readlink(host)
+		must(t, err)
+		if got != want {
+			t.Fatalf("readlink = %q, want %q", got, want)
+		}
+		contains(t, e.state(false).Owned[state.HomeLinks]["b"], "foo -> Sync/foo")
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+
+		must(t, e.run("off", "-y", "b"))
+		if _, err := os.Lstat(host); !errors.Is(err, iofs.ErrNotExist) {
+			t.Errorf("link survived off b: %v", err)
+		}
+	})
+
+	t.Run("mismatched target or regular file restored on swap is still refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T, home string)
+		}{
+			{"wrong symlink target", func(t *testing.T, home string) {
+				must(t, os.Symlink(filepath.Join(home, "Other", "foo"), filepath.Join(home, "foo")))
+			}},
+			{"regular file", func(t *testing.T, home string) {
+				must(t, os.WriteFile(filepath.Join(home, "foo"), []byte("orig"), 0o644))
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newEnv(t)
+				tc.setup(t, e.home)
+				e.module("a", "", map[string]string{"home/foo": "layered"})
+				e.module("b", `conflicts = ["a"]`+"\n"+`links = { "foo" = "Sync/foo" }`, nil)
+				must(t, e.run("on", "-y", "a"))
+
+				err := e.run("on", "-y", "b")
+				if err == nil || !strings.Contains(err.Error(), "~/foo already exists and isn't a link to ~/Sync/foo") {
+					t.Fatalf("err = %v", err)
+				}
+				if len(e.state(false).Owned[state.HomeLinks]) != 0 {
+					t.Errorf("unexpected ownership on failure: %v", e.state(false).Owned[state.HomeLinks])
+				}
+			})
+		}
+	})
+
+	t.Run("partial failure owns only succeeded prefix, not matching links after failure", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.Symlink(filepath.Join(e.home, "Sync", "a"), filepath.Join(e.home, "a")))
+		must(t, os.WriteFile(filepath.Join(e.home, "b"), []byte("block"), 0o644))
+		must(t, os.Symlink(filepath.Join(e.home, "Sync", "c"), filepath.Join(e.home, "c")))
+
+		e.module("old", "", map[string]string{
+			"home/a": "layered-a",
+			"home/b": "layered-b",
+			"home/c": "layered-c",
+		})
+		e.module("new", `conflicts = ["old"]`+"\n"+`links = { "a" = "Sync/a", "b" = "Sync/b", "c" = "Sync/c" }`, nil)
+		must(t, e.run("on", "-y", "old"))
+
+		err := e.run("on", "-y", "new")
+		if err == nil || !strings.Contains(err.Error(), "~/b already exists and isn't a link to ~/Sync/b") {
+			t.Fatalf("err = %v", err)
+		}
+		owned := e.state(false).Owned[state.HomeLinks]["new"]
+		if !slices.Equal(owned, []string{"a -> Sync/a"}) {
+			t.Errorf("owned = %v, want [a -> Sync/a]", owned)
+		}
+	})
+}
+
 // Turning on a module that conflicts with one the host file lists swaps
 // them; one a profile brings in is refused.
 func TestOnSwapsConflicts(t *testing.T) {
