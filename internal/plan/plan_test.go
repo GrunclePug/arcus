@@ -1944,3 +1944,50 @@ func TestRestackAddedFileHashStability(t *testing.T) {
 		}
 	}
 }
+
+func TestRestackPreFlightKeptModules(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "state")
+	k1Dir := filepath.Join(root, "mods", "k1")
+	k2Dir := filepath.Join(root, "mods", "k2")
+	for _, p := range []string{home, filepath.Join(k1Dir, "home/foo"), filepath.Join(k2Dir, "home")} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(k1Dir, "home/foo/bar"), []byte("bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(k2Dir, "home/other"), []byte("o\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hl := layer.NewHome(home, stateDir, map[string]string{"k1": k1Dir, "k2": k2Dir})
+	if err := hl.Activate(context.Background(), "k1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hl.Activate(context.Background(), "k2", []string{"k1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// k1 drops foo/bar; k2 adds file foo.
+	if err := os.RemoveAll(filepath.Join(k1Dir, "home/foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(k2Dir, "home/foo"), []byte("file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{
+		Desired: []string{"k1", "k2"},
+		Modules: module.Set{"k1": {Name: "k1", Dir: k1Dir}, "k2": {Name: "k2", Dir: k2Dir}},
+	}
+	h := Half{State: &state.State{Modules: []string{"k1", "k2"}}, Layer: hl}
+	steps, err := User(in, h)
+	if err != nil {
+		t.Fatalf("User(k1/k2 held-dir handoff) failed: %v", err)
+	}
+	wantPlus := "+ " + filepath.Join(home, "foo")
+	if len(steps) != 1 || steps[0].Op != Restack || !slices.Contains(steps[0].Changes, wantPlus) {
+		t.Fatalf("steps = %+v, want %q without backup annotation", steps, wantPlus)
+	}
+}

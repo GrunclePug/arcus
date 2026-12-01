@@ -3394,6 +3394,243 @@ func TestRestackRootOnlyHashMatch(t *testing.T) {
 	}
 }
 
+func TestRestackPreFlightRefusesBeforeTeardown(t *testing.T) {
+	t.Run("conflicting file added to active lower module fails at plan and apply leaving stack intact", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			setup   func(t *testing.T, e *env, aDir string)
+			wantErr string
+		}{
+			{
+				name: "symlinked parent",
+				setup: func(t *testing.T, e *env, aDir string) {
+					outside := filepath.Join(e.root, "outside")
+					must(t, os.MkdirAll(outside, 0o755))
+					must(t, os.Symlink(outside, filepath.Join(e.home, "sym")))
+					must(t, os.MkdirAll(filepath.Join(aDir, "home/sym"), 0o755))
+					must(t, os.WriteFile(filepath.Join(aDir, "home/sym/rc"), []byte("x\n"), 0o644))
+				},
+				wantErr: "is a symlink",
+			},
+			{
+				name: "host directory",
+				setup: func(t *testing.T, e *env, aDir string) {
+					must(t, os.MkdirAll(filepath.Join(e.home, "dir"), 0o755))
+					must(t, os.WriteFile(filepath.Join(aDir, "home/dir"), []byte("file\n"), 0o644))
+				},
+				wantErr: "host has a directory",
+			},
+			{
+				name: "regular-file ancestor",
+				setup: func(t *testing.T, e *env, aDir string) {
+					must(t, os.WriteFile(filepath.Join(e.home, "reg"), []byte("file\n"), 0o644))
+					must(t, os.MkdirAll(filepath.Join(aDir, "home/reg"), 0o755))
+					must(t, os.WriteFile(filepath.Join(aDir, "home/reg/sub"), []byte("x\n"), 0o644))
+				},
+				wantErr: "is not a directory",
+			},
+			{
+				name: "disallowed system path",
+				setup: func(t *testing.T, e *env, aDir string) {
+					must(t, os.MkdirAll(filepath.Join(aDir, "system/usr/bin"), 0o755))
+					must(t, os.WriteFile(filepath.Join(aDir, "system/usr/bin/bad"), []byte("x\n"), 0o644))
+				},
+				wantErr: "outside the allowed directories",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newEnv(t)
+				aDir := e.module("a", "", map[string]string{"home/a": "a\n", "system/etc/a": "sa\n"})
+				e.module("b", "", map[string]string{"home/b": "b\n", "system/etc/b": "sb\n"})
+				must(t, e.run("on", "-y", "a"))
+				must(t, e.run("on", "-y", "b"))
+
+				tc.setup(t, e, aDir)
+				for _, args := range [][]string{{"plan"}, {"apply", "-y"}} {
+					if err := e.run(args...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("%v err = %v, want %q", args, err, tc.wantErr)
+					}
+				}
+				if got := e.state(false).Modules; !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("user stack mutated on refusal: %v", got)
+				}
+				if got := e.state(true).Modules; !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("system stack mutated on refusal: %v", got)
+				}
+				if got := e.read("home/u/a"); got != "a\n" {
+					t.Errorf("home/u/a = %q", got)
+				}
+				if got := e.read("home/u/b"); got != "b\n" {
+					t.Errorf("home/u/b = %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("lower layer cannot claim directory or ancestor still deployed by returning upper layer", func(t *testing.T) {
+		e := newEnv(t)
+		aDir := e.module("a", "", map[string]string{"home/a": "a\n", "system/etc/a": "sa\n"})
+		e.module("b", "", map[string]string{"home/dir/item": "item\n", "home/file": "f\n", "system/etc/file": "sf\n"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+
+		// Lower a adds file at b's directory.
+		must(t, os.WriteFile(filepath.Join(aDir, "home/dir"), []byte("clash\n"), 0o644))
+		if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("lower file vs returning upper dir err = %v", err)
+		}
+		must(t, os.Remove(filepath.Join(aDir, "home/dir")))
+
+		// Lower a adds dir/child below b's file (home link and system copy).
+		must(t, os.MkdirAll(filepath.Join(aDir, "home/file"), 0o755))
+		must(t, os.WriteFile(filepath.Join(aDir, "home/file/sub"), []byte("clash\n"), 0o644))
+		if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("lower child vs returning upper home file err = %v", err)
+		}
+		must(t, os.RemoveAll(filepath.Join(aDir, "home/file")))
+
+		must(t, os.MkdirAll(filepath.Join(aDir, "system/etc/file"), 0o755))
+		must(t, os.WriteFile(filepath.Join(aDir, "system/etc/file/sub"), []byte("clash\n"), 0o644))
+		if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("lower child vs returning upper system file err = %v", err)
+		}
+		if got := e.state(false).Modules; !slices.Equal(got, []string{"a", "b"}) {
+			t.Errorf("user stack mutated: %v", got)
+		}
+		if got := e.state(true).Modules; !slices.Equal(got, []string{"a", "b"}) {
+			t.Errorf("system stack mutated: %v", got)
+		}
+	})
+
+	t.Run("kept module replaces held dir with file and unbacked file link with dir", func(t *testing.T) {
+		e := newEnv(t)
+		dir := e.module("a", "", map[string]string{"home/held/bar": "bar\n", "home/link": "link\n"})
+		must(t, e.run("on", "-y", "a"))
+
+		// Replace held/bar with file held, and link with link/sub.
+		must(t, os.RemoveAll(filepath.Join(dir, "home/held")))
+		must(t, os.WriteFile(filepath.Join(dir, "home/held"), []byte("now file\n"), 0o644))
+		must(t, os.Remove(filepath.Join(dir, "home/link")))
+		must(t, os.MkdirAll(filepath.Join(dir, "home/link"), 0o755))
+		must(t, os.WriteFile(filepath.Join(dir, "home/link/sub"), []byte("nested\n"), 0o644))
+
+		must(t, e.run("apply", "-y"))
+		if strings.Contains(e.out.String(), filepath.Join(e.home, "held")+" (the file there is kept as a backup)") {
+			t.Errorf("unexpected backup annotation for replaced held dir:\n%s", e.out.String())
+		}
+		if got := e.read("home/u/held"); got != "now file\n" {
+			t.Errorf("held = %q", got)
+		}
+		if got := e.read("home/u/link/sub"); got != "nested\n" {
+			t.Errorf("link/sub = %q", got)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("backed file link replaced by directory refuses as non-directory ancestor", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.WriteFile(filepath.Join(e.home, "foo"), []byte("orig\n"), 0o644))
+		dir := e.module("a", "", map[string]string{"home/foo": "from a\n"})
+		must(t, e.run("on", "-y", "a"))
+
+		must(t, os.Remove(filepath.Join(dir, "home/foo")))
+		must(t, os.MkdirAll(filepath.Join(dir, "home/foo"), 0o755))
+		must(t, os.WriteFile(filepath.Join(dir, "home/foo/bar"), []byte("nested\n"), 0o644))
+
+		err := e.run("apply", "-y")
+		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("backed foo -> foo/bar err = %v, want not-a-directory", err)
+		}
+		if strings.Contains(err.Error(), "arcus's own data") || strings.Contains(err.Error(), "remove it first") {
+			t.Errorf("misleading error: %v", err)
+		}
+		if got := e.state(false).Modules; !slices.Equal(got, []string{"a"}) {
+			t.Errorf("stack mutated: %v", got)
+		}
+	})
+
+	t.Run("lower kept k1 drops held dir for upper kept k2 and new top module n", func(t *testing.T) {
+		e := newEnv(t)
+		k1 := e.module("k1", "", map[string]string{"home/d1/x": "x\n", "home/d2/y": "y\n"})
+		k2 := e.module("k2", "", map[string]string{"home/keep": "k\n"})
+		must(t, e.run("on", "-y", "k1"))
+		must(t, e.run("on", "-y", "k2"))
+
+		must(t, os.RemoveAll(filepath.Join(k1, "home/d1")))
+		must(t, os.RemoveAll(filepath.Join(k1, "home/d2")))
+		must(t, os.WriteFile(filepath.Join(k2, "home/d1"), []byte("from k2\n"), 0o644))
+		e.module("n", "", map[string]string{"home/d2": "from n\n"})
+
+		must(t, e.run("on", "-y", "n"))
+		if got := e.read("home/u/d1"); got != "from k2\n" {
+			t.Errorf("d1 = %q", got)
+		}
+		if got := e.read("home/u/d2"); got != "from n\n" {
+			t.Errorf("d2 = %q", got)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("reordered stack with foreign directory succeeds under apply -f", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.WriteFile(filepath.Join(e.home, "foo"), []byte("orig\n"), 0o644))
+		e.module("a", "", map[string]string{"home/foo": "from a\n"})
+		e.module("b", "", map[string]string{"home/foo": "from b\n"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+
+		// Replace live top deployment with a foreign directory and reorder [a, b] -> [b, a].
+		must(t, os.Remove(filepath.Join(e.home, "foo")))
+		must(t, os.MkdirAll(filepath.Join(e.home, "foo"), 0o755))
+		must(t, os.WriteFile(filepath.Join(e.home, "foo/inside"), []byte("user\n"), 0o644))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"b\", \"a\"]\n"), 0o644))
+
+		must(t, e.run("apply", "-y", "-f"))
+		if got := e.read("home/u/foo"); got != "from a\n" {
+			t.Errorf("foo = %q, want from a", got)
+		}
+		if got := e.read("home/u/.arcus/foo/foreign/inside"); got != "user\n" {
+			t.Errorf("foreign aside = %q, want user", got)
+		}
+	})
+
+	t.Run("moved deployed dir and symlinked .arcus preserve teardown symlink advice", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.WriteFile(filepath.Join(e.home, "cfg"), []byte("orig\n"), 0o644))
+		aDir := e.module("a", "", map[string]string{"home/sub/f": "f\n", "home/cfg": "cfg\n"})
+		must(t, e.run("on", "-y", "a"))
+
+		// Move deployed directory sub/ into module dir and symlink it back, plus add sub/g.
+		moved := filepath.Join(aDir, "moved-sub")
+		must(t, os.Rename(filepath.Join(e.home, "sub"), moved))
+		must(t, os.Symlink(moved, filepath.Join(e.home, "sub")))
+		must(t, os.WriteFile(filepath.Join(aDir, "home/sub/g"), []byte("g\n"), 0o644))
+
+		err := e.run("apply", "-y")
+		if err == nil || !strings.Contains(err.Error(), "make it a real directory again") {
+			t.Fatalf("moved deployed dir err = %v, want teardown advice", err)
+		}
+		if strings.Contains(err.Error(), "remove it first") || strings.Contains(err.Error(), "arcus's own data") {
+			t.Errorf("dangerous/wrong advice: %v", err)
+		}
+
+		// Restore sub/, then replace .arcus with a symlink to moved .arcus.
+		must(t, os.Remove(filepath.Join(e.home, "sub")))
+		must(t, os.Rename(moved, filepath.Join(e.home, "sub")))
+		movedArcus := filepath.Join(e.root, "moved-arcus")
+		must(t, os.Rename(filepath.Join(e.home, ".arcus"), movedArcus))
+		must(t, os.Symlink(movedArcus, filepath.Join(e.home, ".arcus")))
+
+		err = e.run("apply", "-y")
+		if err == nil || !strings.Contains(err.Error(), "make it a real directory again") {
+			t.Fatalf("symlinked .arcus err = %v, want teardown advice", err)
+		}
+		if strings.Contains(err.Error(), "remove it first") {
+			t.Errorf("dangerous advice on symlinked .arcus: %v", err)
+		}
+	})
+}
+
 func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 	t.Run("user orphan ledger refused without sudo and succeeds after doctor -fix", func(t *testing.T) {
 		e := newEnv(t)

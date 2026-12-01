@@ -206,7 +206,7 @@ func TestPreviewShowsReplacedFiles(t *testing.T) {
 		sb.hostFile("existing", "host")
 		sb.moduleFile("p", "existing", "p")
 		sb.moduleFile("p", "new", "p")
-		entries, err := sb.s.Preview("p", nil, nil, nil, nil)
+		entries, err := sb.s.Preview("p", nil, nil, nil, nil, nil)
 		must(t, err)
 		if len(entries) != 2 {
 			t.Fatalf("entries = %+v", entries)
@@ -233,7 +233,7 @@ func TestUnprivilegedSystemPreviewToleratesProtectedDirAndFreedAncestor(t *testi
 		t.Cleanup(func() { _ = os.Chmod(prot, 0o755) })
 
 		sb.moduleFile("p", "sudoers.d/rule", "from p")
-		if _, err := sb.s.Preview("p", nil, nil, nil, nil); err != nil {
+		if _, err := sb.s.Preview("p", nil, nil, nil, nil, nil); err != nil {
 			t.Fatalf("unprivileged system Preview failed on protected dir: %v", err)
 		}
 		if err := sb.activate("p"); err == nil {
@@ -246,7 +246,7 @@ func TestUnprivilegedSystemPreviewToleratesProtectedDirAndFreedAncestor(t *testi
 		sb.hostFile("foo", "regular file")
 		sb.moduleFile("p", "foo/bar", "from p")
 		freed := map[string]bool{filepath.Join(sb.host, "foo"): true}
-		if _, err := sb.s.Preview("p", nil, nil, freed, nil); err != nil {
+		if _, err := sb.s.Preview("p", nil, nil, freed, nil, nil); err != nil {
 			t.Fatalf("Preview failed with freed regular-file ancestor: %v", err)
 		}
 	})

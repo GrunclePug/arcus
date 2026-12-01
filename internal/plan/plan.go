@@ -1716,7 +1716,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		var dropped []string
 		for _, c := range stale {
 			line := fmt.Sprintf("%c %s", c.Op, c.Host)
-			if _, err := os.Lstat(c.Host); c.Op == '+' && err == nil && !freed[c.Host] {
+			if info, err := os.Lstat(c.Host); c.Op == '+' && err == nil && !info.IsDir() && !freed[c.Host] {
 				line = fmt.Sprintf("! %s%s", c.Host, keptAsBackup)
 			}
 			changes = append(changes, line)
@@ -1727,36 +1727,42 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		if len(stale) > 0 {
 			from = min(from, i)
 		}
-		if err := h.Layer.Frees(name, dropped, freed); err != nil {
-			return p, err
+		if len(dropped) > 0 {
+			if err := h.Layer.Frees(name, dropped, freed); err != nil {
+				return p, err
+			}
 		}
 	}
 
-	// New layers are previewed against the layers below them, which runs
-	// the pre-flight checks now and shows which existing files get
-	// replaced. Kept layers above a new one are off when it goes on.
+	// Layers being activated (kept restacked layers and new layers) are
+	// previewed against the layers below them, which runs pre-flight checks
+	// before any teardown and shows which existing files new layers replace.
 	offBase := make(map[string]bool, len(p.off))
 	for _, s := range p.off {
 		offBase[s.Module] = true
 	}
+	restacked := make(map[string]bool, len(kept)-from)
+	for _, name := range kept[from:] {
+		restacked[name] = true
+	}
 	for j := from; j < len(target); j++ {
 		name := target[j]
-		if slices.Contains(kept, name) {
-			continue
-		}
 		free := maps.Clone(freed)
 		off := maps.Clone(offBase)
-		for _, above := range target[j+1:] {
-			if slices.Contains(kept[from:], above) {
+		for _, above := range target[j:] {
+			if restacked[above] {
 				off[above] = true
 				if err := h.Layer.Frees(above, nil, free); err != nil {
 					return p, err
 				}
 			}
 		}
-		entries, err := h.Layer.Preview(name, target[:j], h.State.Modules, free, off)
+		entries, err := h.Layer.Preview(name, target[:j], h.State.Modules, free, off, restacked)
 		if err != nil {
 			return p, err
+		}
+		if slices.Contains(kept, name) {
+			continue
 		}
 		var replaced []string
 		for _, e := range entries {
