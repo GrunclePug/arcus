@@ -1226,8 +1226,10 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 // Enable step, every unit present afterwards is recorded so an Also=-only
 // unit deployed by an earlier stage whose Also= targets were already enabled
 // is owned immediately; on a failed Enable step, partial indirect enablement
-// is still recorded so nothing arcus enabled is lost track of. Packages go in
-// one transaction.
+// is still recorded so nothing arcus enabled is lost track of. For Link steps,
+// every link that succeeded and matches afterwards is recorded so a matching
+// symlink restored by UserTeardown is owned without claiming unattempted links
+// after a failure. Packages go in one transaction.
 func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save func() error) error {
 	kind := steps[0].Kind()
 	var before, beforeAny, beforeDirect map[string]bool
@@ -1248,7 +1250,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 			beforeAny = map[string]bool{}
 		}
 		maps.Copy(beforeAny, indAny)
-	} else {
+	} else if steps[0].Op != plan.Link {
 		before, err = a.present(kind)
 		if err != nil {
 			return err
@@ -1261,6 +1263,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	}
 	var runErr error
 	enableSucceeded := 0
+	var linked map[string]bool
 	switch steps[0].Op {
 	case plan.Install:
 		if kind == state.AUR {
@@ -1288,10 +1291,12 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 			}
 		}
 	case plan.Link:
+		linked = make(map[string]bool, len(all))
 		for _, n := range all {
 			if runErr = a.link(n); runErr != nil {
 				break
 			}
+			linked[n] = true
 		}
 	}
 
@@ -1345,6 +1350,16 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 							}
 						}
 					}
+				}
+			}
+			st.Own(kind, s.Module, owned)
+			continue
+		}
+		if steps[0].Op == plan.Link {
+			var owned []string
+			for _, n := range s.Names {
+				if linked[n] && after[n] {
+					owned = append(owned, n)
 				}
 			}
 			st.Own(kind, s.Module, owned)
@@ -1524,9 +1539,10 @@ func (a *app) reEnableUnits(kind string, names []string, r *system.Runner) error
 	return enableErr
 }
 
-// link creates a home link, and its parent directories. It refuses to
-// replace anything already at the path, and refuses if any ledger records
-// deployed files at, below, or above the path.
+// link creates a home link and its parent directories, or accepts an existing
+// symlink that already points at the exact target. It refuses to replace
+// anything else at the path, and refuses if any ledger records deployed files
+// at, below, or above the path.
 func (a *app) link(name string) error {
 	p, target, ok := module.SplitLink(name)
 	if !ok {
@@ -1544,7 +1560,11 @@ func (a *app) link(name string) error {
 		}
 		return fmt.Errorf("~/%s has files deployed by %s; turn %s off or drop the link instead of moving it away", p, strings.Join(mods, ", "), pronoun)
 	}
+	want := filepath.Join(a.paths.Home, target)
 	if _, err := os.Lstat(host); err == nil {
+		if dest, rerr := os.Readlink(host); rerr == nil && dest == want {
+			return nil
+		}
 		return fmt.Errorf("~/%s already exists and isn't a link to ~/%s: move it away, then apply again", p, target)
 	} else if !errors.Is(err, iofs.ErrNotExist) {
 		return err
@@ -1552,5 +1572,5 @@ func (a *app) link(name string) error {
 	if err := os.MkdirAll(filepath.Dir(host), 0o755); err != nil {
 		return err
 	}
-	return os.Symlink(filepath.Join(a.paths.Home, target), host)
+	return os.Symlink(want, host)
 }
