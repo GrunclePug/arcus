@@ -152,8 +152,21 @@ func (s *Stacker) copyHost(host string) bool {
 // and the one with symlinks resolved, since ~/.config/arcus is usually a
 // link into a checkout that $HOME also reaches directly.
 func (s *Stacker) OwnData(host string) bool {
+	return s.ownDataWithCleared(host, "")
+}
+
+func resolveHost(host, clearedDir string, fn func(string) string) string {
+	if clearedDir != "" {
+		if rel, err := filepath.Rel(filepath.Dir(clearedDir), host); err == nil {
+			return filepath.Join(fn(filepath.Dir(clearedDir)), rel)
+		}
+	}
+	return filepath.Join(fn(filepath.Dir(host)), filepath.Base(host))
+}
+
+func (s *Stacker) ownDataWithCleared(host, clearedDir string) bool {
 	// The parent only: a deployed file is itself a link into a module.
-	real := filepath.Join(resolved(filepath.Dir(host)), filepath.Base(host))
+	real := resolveHost(host, clearedDir, resolved)
 	for _, dir := range append([]string{s.StateDir}, slices.Collect(maps.Values(s.Dirs))...) {
 		if isWithin(host, dir) || isWithin(real, resolved(dir)) {
 			return true
@@ -210,7 +223,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 	}
 
 	// Phase 1: plan and pre-flight every path before touching anything.
-	plan, err := s.planActivation(module, below, activeStack, true, nil, nil)
+	plan, err := s.planActivation(module, below, activeStack, true, nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -320,15 +333,17 @@ func deploy(e Entry) error {
 // running the same pre-flight checks except the write-permission one, so the
 // user can preview the root half. Entries with a Backup replace an existing
 // file. Paths in freed count as empty: steps that run first remove them.
-// currentStack is the live stack before this run's teardowns and off names the
-// modules in currentStack that tear down before module activates; together
-// they project which recorded backups stay protected and which depart.
-func (s *Stacker) Preview(module string, activeStack, currentStack []string, freed, off map[string]bool) ([]Entry, error) {
+// currentStack is the live stack before this run's teardowns, off names the
+// modules in currentStack that tear down before module activates, and
+// restacked names the kept modules torn down and re-activated by a restack;
+// together they project which recorded backups, hosts and created directories
+// stay protected and which depart.
+func (s *Stacker) Preview(module string, activeStack, currentStack []string, freed, off, restacked map[string]bool) ([]Entry, error) {
 	below, err := s.loadStack(activeStack)
 	if err != nil {
 		return nil, err
 	}
-	return s.planActivation(module, below, currentStack, false, freed, off)
+	return s.planActivation(module, below, currentStack, false, freed, off, restacked)
 }
 
 // Frees adds to freed the paths that taking module's entries for hosts off
@@ -379,6 +394,58 @@ func (s *Stacker) parentLink(host string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func hasPath(paths map[string]bool, dir string, strict bool) bool {
+	for p := range paths {
+		if (!strict || p != dir) && isWithin(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// nonDirAncestor returns the shallowest ancestor between Target and host that
+// will block host as a non-directory (either restored/returning, or present on
+// disk as a non-directory and not vacant). Caller checks parentLink first.
+func (s *Stacker) nonDirAncestor(host string, isVacant func(string) bool, restored, returning map[string]bool) (string, error) {
+	var dirs []string
+	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+		dirs = append([]string{dir}, dirs...)
+	}
+	for _, dir := range dirs {
+		if restored[dir] || returning[dir] {
+			return dir, nil
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if isAbsent(err) {
+				return "", nil
+			}
+			return "", fmt.Errorf("inspecting %s: %w", dir, err)
+		}
+		if !info.IsDir() {
+			if isVacant(dir) {
+				return "", nil
+			}
+			return dir, nil
+		}
+	}
+	return "", nil
+}
+
+// srcSurvives reports whether a recorded entry's source file still survives as
+// a deployable entry (matching Stale: not in a skipped cache, not absent, and
+// not turned into a directory).
+func (s *Stacker) srcSurvives(e Entry) bool {
+	if s.inCache(e) {
+		return false
+	}
+	info, err := os.Lstat(e.Src)
+	if err != nil {
+		return !isAbsent(err)
+	}
+	return !info.IsDir()
 }
 
 // symlinkedParent returns the first existing directory between Target and
@@ -491,8 +558,12 @@ func followSymlinks(path string) string {
 // so symlinked parents like ~/alias -> ~/real (even when dangling) still match
 // deployments under ~/real. The final component stays unresolved.
 func (s *Stacker) hostAliases(host string) []string {
+	return s.hostAliasesWithCleared(host, "")
+}
+
+func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 	out := []string{host}
-	real := filepath.Join(followSymlinks(filepath.Dir(host)), filepath.Base(host))
+	real := resolveHost(host, clearedDir, followSymlinks)
 	if real != host {
 		out = append(out, real)
 		realTarget := followSymlinks(s.Target)
@@ -587,10 +658,16 @@ type backupRef struct {
 }
 
 type backupInventory struct {
-	kept           []backupRef
-	departing      map[string]bool
-	survivingHosts map[string]bool
-	reserved       map[string]bool
+	kept              []backupRef
+	departing         map[string]bool
+	survivingHosts    map[string]bool
+	reserved          map[string]bool
+	departingDirs     map[string]bool
+	restoredHosts     map[string]bool
+	returningHosts    map[string]bool
+	offHosts          map[string]bool
+	offTopHosts       map[string]bool
+	offGroupedBackups map[string]bool
 }
 
 func (s *Stacker) reservePath(reserved map[string]bool, path string) {
@@ -649,22 +726,30 @@ func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
 	return backupRef{}, false
 }
 
-// backupInventory loads all other ledgers on disk once and computes:
+// backupInventory loads all other ledgers on disk once (including module's own
+// ledger when previewing a restacked kept module in off) and computes:
 //   - kept: recorded backups that stay protected when module activates;
-//   - departing: backups currently on disk that teardown restores or removes
-//     before module activates (Preview only, when off is non-empty);
 //   - survivingHosts: host paths still deployed by surviving layers;
 //   - reserved: paths (and symlink aliases) Pass 2 must avoid when picking new
-//     backup names.
+//     backup names;
+//   - preview-only projections of teardown and restack state:
+//   - departing: backups currently on disk that teardown restores or removes;
+//   - departingDirs: directories created by deactivating layers;
+//   - restoredHosts: hosts whose bottom-most departing backup will be restored;
+//   - returningHosts: hosts deployed by another restacked layer still in off;
+//   - offHosts / offTopHosts: hosts deployed by deactivating layers (and those
+//     still topmost, with no surviving layer above them);
+//   - offGroupedBackups: grouped backups (.arcus/<file>/...) owned by
+//     deactivating layers.
 //
-// When off is non-empty, stack layers in currentStack are projected bottom to
-// top with teardownEntry's splice rule: a departing layer's backup transfers
-// to the next surviving layer above it for the same host, and is only freed if
-// no surviving layer deploys that host. Non-stack (orphan/interrupted) ledgers
-// are never removed by off and always stay in kept.
-func (s *Stacker) backupInventory(module string, currentStack []string, off map[string]bool) (*backupInventory, error) {
+// During Preview, stack layers in currentStack are projected bottom to top
+// with teardownEntry's splice rule: a departing (or dropped) entry's backup
+// transfers to the next surviving layer above it for the same host, and is
+// only freed if no surviving layer deploys that host. Non-stack
+// (orphan/interrupted) ledgers are never removed by off and always stay in
+// kept.
+func (s *Stacker) backupInventory(module string, currentStack []string, preview bool, off, restacked map[string]bool) (*backupInventory, error) {
 	inv := &backupInventory{
-		departing:      map[string]bool{},
 		survivingHosts: map[string]bool{},
 		reserved:       map[string]bool{},
 	}
@@ -672,9 +757,13 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 	if err != nil {
 		return nil, err
 	}
+	inStack := make(map[string]bool, len(currentStack))
+	for _, name := range currentStack {
+		inStack[name] = true
+	}
 	ledgers := make(map[string]*Ledger, len(names))
 	for _, name := range names {
-		if name == HoldLedger || name == module {
+		if name == HoldLedger || (name == module && (!off[name] || !inStack[name])) {
 			continue
 		}
 		l, err := s.LoadLedger(name)
@@ -697,7 +786,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 		}
 	}
 
-	if len(off) == 0 {
+	if !preview {
 		for _, name := range names {
 			l := ledgers[name]
 			if l == nil {
@@ -714,10 +803,14 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 		return inv, nil
 	}
 
-	inStack := make(map[string]bool, len(currentStack))
-	for _, name := range currentStack {
-		inStack[name] = true
-	}
+	inv.departing = map[string]bool{}
+	inv.departingDirs = map[string]bool{}
+	inv.restoredHosts = map[string]bool{}
+	inv.returningHosts = map[string]bool{}
+	inv.offHosts = map[string]bool{}
+	inv.offTopHosts = map[string]bool{}
+	inv.offGroupedBackups = map[string]bool{}
+
 	for _, name := range names {
 		if inStack[name] {
 			continue
@@ -734,33 +827,62 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 	}
 
 	carried := map[string]string{}
-	hasCarried := map[string]bool{}
 	for _, name := range currentStack {
 		l := ledgers[name]
 		if l == nil {
 			continue
 		}
+		deactivating := off[name] || restacked[name]
+		returning := off[name] && restacked[name] && name != module
+		if deactivating {
+			for _, d := range l.CreatedDirs {
+				inv.departingDirs[d] = true
+			}
+			for _, e := range l.Entries {
+				inv.offHosts[e.Host] = true
+				inv.offTopHosts[e.Host] = true
+				if e.Backup != "" {
+					if _, grouped, ok := parseBackupPath(e.Host, e.Backup); ok && grouped {
+						inv.offGroupedBackups[e.Backup] = true
+					}
+				}
+			}
+		} else {
+			for _, e := range l.Entries {
+				delete(inv.offTopHosts, e.Host)
+			}
+		}
 		if off[name] {
 			for _, e := range l.Entries {
-				if !hasCarried[e.Host] {
+				if returning && s.srcSurvives(e) {
+					inv.returningHosts[e.Host] = true
+				}
+				if _, ok := carried[e.Host]; !ok {
 					carried[e.Host] = e.Backup
-					hasCarried[e.Host] = true
 				}
 			}
 			continue
 		}
 		for _, e := range l.Entries {
-			if ok, err := statExists(e.Src); ok || err != nil {
-				inv.survivingHosts[e.Host] = true
+			if restacked[name] && !s.srcSurvives(e) {
+				if _, ok := carried[e.Host]; !ok {
+					carried[e.Host] = e.Backup
+				}
+				continue
 			}
+			inv.survivingHosts[e.Host] = true
 			s.reserveHost(inv.reserved, e.Host)
 			effBackup := e.Backup
-			if hasCarried[e.Host] {
-				effBackup = carried[e.Host]
+			if b, ok := carried[e.Host]; ok {
+				effBackup = b
 				delete(carried, e.Host)
-				delete(hasCarried, e.Host)
 			}
 			addKept(name, effBackup)
+		}
+	}
+	for h, b := range carried {
+		if b != "" {
+			inv.restoredHosts[h] = true
 		}
 	}
 
@@ -789,7 +911,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, off map[
 	return inv, nil
 }
 
-func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []string, checkAccess bool, freed, off map[string]bool) ([]Entry, error) {
+func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []string, checkAccess bool, freed, off, restacked map[string]bool) ([]Entry, error) {
 	if s.tree(module) == "" {
 		return nil, fmt.Errorf("module %q does not exist", module)
 	}
@@ -798,7 +920,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 		return nil, err
 	}
 
-	inv, err := s.backupInventory(module, currentStack, off)
+	inv, err := s.backupInventory(module, currentStack, !checkAccess, off, restacked)
 	if err != nil {
 		return nil, err
 	}
@@ -807,7 +929,38 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 	// directories such as /etc/sudoers.d; root checks strictly in exec-system.
 	unprivSystemPreview := !checkAccess && s.Copy && os.Geteuid() != 0
 	isVacant := func(p string) bool {
-		return (freed[p] && !inv.survivingHosts[p]) || inv.departing[p]
+		return (freed[p] && !inv.survivingHosts[p] && !inv.restoredHosts[p]) || inv.departing[p]
+	}
+
+	var dirWillClear func(string) (bool, error)
+	dirWillClear = func(dir string) (bool, error) {
+		if hasPath(inv.survivingHosts, dir, false) || hasPath(inv.returningHosts, dir, false) || hasPath(inv.restoredHosts, dir, false) {
+			return false, nil
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if isAbsent(err) || (unprivSystemPreview && errors.Is(err, iofs.ErrPermission)) {
+				return true, nil
+			}
+			return false, fmt.Errorf("inspecting %s: %w", dir, err)
+		}
+		for _, de := range entries {
+			child := filepath.Join(dir, de.Name())
+			if de.IsDir() {
+				if de.Name() != BackupDir && filepath.Base(dir) != BackupDir && !inv.departingDirs[child] {
+					return false, nil
+				}
+				ok, err := dirWillClear(child)
+				if err != nil || !ok {
+					return false, err
+				}
+				continue
+			}
+			if !isVacant(child) {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 
 	type candidate struct {
@@ -840,7 +993,19 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 			return err
 		}
 
-		if s.OwnData(host) {
+		parentDir, perr := s.parentLink(host)
+		clearedDir := ""
+		if !checkAccess && parentDir != "" {
+			if isVacant(parentDir) && !inv.returningHosts[parentDir] {
+				clearedDir = parentDir
+			} else if hasPath(inv.offHosts, parentDir, true) {
+				return nil
+			} else if !inv.survivingHosts[parentDir] && (inv.restoredHosts[parentDir] || inv.returningHosts[parentDir]) {
+				problems = append(problems, fmt.Sprintf("cannot place %q: ancestor %q is not a directory", host, parentDir))
+				return nil
+			}
+		}
+		if s.ownDataWithCleared(host, clearedDir) {
 			problems = append(problems, fmt.Sprintf("%s: refusing to layer over arcus's own data", host))
 			return nil
 		}
@@ -848,16 +1013,13 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 			problems = append(problems, fmt.Sprintf("%s: outside the allowed directories (%s)", host, strings.Join(s.Allowed, ", ")))
 			return nil
 		}
-		if hit, ok := backupCollision(s.hostAliases(host), inv.kept); ok {
+		if hit, ok := backupCollision(s.hostAliasesWithCleared(host, clearedDir), inv.kept); ok {
 			problems = append(problems, fmt.Sprintf("%s: collides with backup %s kept by %s", host, hit.path, hit.module))
 			return nil
 		}
-		parentCleared := false
-		if dir, perr := s.parentLink(host); dir != "" {
-			if !checkAccess && isVacant(dir) {
-				parentCleared = true
-			} else {
-				symlinkHits = append(symlinkHits, symlinkHit{dir, host})
+		if parentDir != "" {
+			if clearedDir == "" {
+				symlinkHits = append(symlinkHits, symlinkHit{parentDir, host})
 				return nil
 			}
 		} else if perr != nil && !(unprivSystemPreview && errors.Is(perr, iofs.ErrPermission)) {
@@ -867,6 +1029,14 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 		if checkAccess {
 			if err := VerifyWritePrivilege(host); err != nil {
 				problems = append(problems, err.Error())
+				return nil
+			}
+		} else if parentDir == "" {
+			if anc, aerr := s.nonDirAncestor(host, isVacant, inv.restoredHosts, inv.returningHosts); anc != "" {
+				problems = append(problems, fmt.Sprintf("cannot place %q: ancestor %q is not a directory", host, anc))
+				return nil
+			} else if aerr != nil && !(unprivSystemPreview && errors.Is(aerr, iofs.ErrPermission)) {
+				lookupErrs = append(lookupErrs, aerr.Error())
 				return nil
 			}
 		}
@@ -890,13 +1060,24 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 		}
 
 		needBackup := false
-		if !parentCleared {
+		if clearedDir == "" {
 			if info, lerr := os.Lstat(host); lerr == nil && !isVacant(host) {
 				if info.IsDir() {
-					problems = append(problems, fmt.Sprintf("%s: module provides a file but the host has a directory", host))
-					return nil
+					cleared := !checkAccess && inv.offTopHosts[host] // Deactivate owns foreign-directory replacement (and -f).
+					if !cleared && !checkAccess && inv.departingDirs[host] {
+						var derr error
+						if cleared, derr = dirWillClear(host); derr != nil {
+							lookupErrs = append(lookupErrs, derr.Error())
+							return nil
+						}
+					}
+					if !cleared {
+						problems = append(problems, fmt.Sprintf("%s: module provides a file but the host has a directory", host))
+						return nil
+					}
+				} else {
+					needBackup = true
 				}
-				needBackup = true
 			} else if lerr != nil && !isAbsent(lerr) && !(unprivSystemPreview && errors.Is(lerr, iofs.ErrPermission)) {
 				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting %s: %v", host, lerr))
 				return nil
@@ -908,6 +1089,9 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 				return nil
 			}
 			if dir, berr := s.checkBackupDirs(host, checkAccess && s.Copy); dir != "" {
+				if !checkAccess && hasPath(inv.offGroupedBackups, dir, true) {
+					return nil
+				}
 				symlinkHits = append(symlinkHits, symlinkHit{dir, backupBucket(host)})
 				return nil
 			} else if berr != nil && !(unprivSystemPreview && errors.Is(berr, iofs.ErrPermission)) {

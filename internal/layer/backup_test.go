@@ -193,7 +193,7 @@ func TestBackupDirObstructionsRefused(t *testing.T) {
 					}
 					obstruct(t, sb, target, kind)
 
-					if _, err := sb.s.Preview("a", nil, nil, nil, nil); err == nil {
+					if _, err := sb.s.Preview("a", nil, nil, nil, nil, nil); err == nil {
 						t.Fatalf("Preview succeeded with %s obstructing %s", kind, where)
 					}
 					if err := sb.activate("a"); err == nil {
@@ -406,7 +406,7 @@ func TestUnprivilegedSystemPreviewAndAuditWithRestrictedBackupDir(t *testing.T) 
 	must(t, os.Chmod(arcusDir, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(arcusDir, 0o755) })
 
-	entries, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil)
+	entries, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unprivileged system Preview failed on restricted .arcus: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestUnprivilegedSystemPreviewAndAuditWithRestrictedBackupDir(t *testing.T) 
 func TestReservedBackupDirRejectedInTreeAndStale(t *testing.T) {
 	eachHalf(t, func(t *testing.T, sb *sandbox) {
 		sb.moduleFile("bad", "sub/.arcus/foo", "bad")
-		if _, err := sb.s.Preview("bad", nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {
+		if _, err := sb.s.Preview("bad", nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {
 			t.Fatalf("Preview(.arcus) err = %v, want reserved directory error", err)
 		}
 		if err := sb.activate("bad"); err == nil || !strings.Contains(err.Error(), `reserved directory ".arcus"`) {

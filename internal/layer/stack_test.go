@@ -2472,7 +2472,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 
 			sb.moduleFile("b", "foo.orig", "from b")
 
-			if _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
+			if _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
 				t.Fatalf("Preview err = %v, want backup collision naming a without removal advice", err)
 			}
 			if err := sb.activate("b"); err == nil || !strings.Contains(err.Error(), "kept by a") || !strings.Contains(err.Error(), backup) || strings.Contains(err.Error(), "remove it first") {
@@ -2508,7 +2508,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 
 			sb.moduleFile("b", "foo.orig/rc", "from b")
 			for name, err := range map[string]error{
-				"Preview":  func() error { _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil); return err }(),
+				"Preview":  func() error { _, err := sb.s.Preview("b", sb.stack, sb.stack, nil, nil, nil); return err }(),
 				"Activate": sb.activate("b"),
 			} {
 				if err == nil {
@@ -2578,7 +2578,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 
 			// Turning a off frees foo.orig (even though it's currently a symlink on disk).
 			sb.moduleFile("b", "foo.orig/rc", "from b")
-			entries, err := sb.s.Preview("b", nil, sb.stack, nil, map[string]bool{"a": true})
+			entries, err := sb.s.Preview("b", nil, sb.stack, nil, map[string]bool{"a": true}, nil)
 			if err != nil {
 				t.Fatalf("Preview with a turning off failed: %v", err)
 			}
@@ -2592,13 +2592,13 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 			must(t, sb.activate("c"))
 			moveBackupToLegacy(t, sb, "c", "foo.a")
 
-			if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "kept by c") || strings.Contains(err.Error(), "remove it first") {
+			if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}, nil); err == nil || !strings.Contains(err.Error(), "kept by c") || strings.Contains(err.Error(), "remove it first") {
 				t.Fatalf("Preview with spliced backup err = %v, want collision naming c", err)
 			}
 
 			// Meanwhile foo.a is removed when a tears down, so deploying foo.a is allowed.
 			sb.moduleFile("d", "foo.a", "from d")
-			if entries, err := sb.s.Preview("d", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err != nil {
+			if entries, err := sb.s.Preview("d", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}, nil); err != nil {
 				t.Fatalf("Preview onto departing spliced-out backup foo.a failed: %v", err)
 			} else if len(entries) != 1 || entries[0].Backup != "" {
 				t.Fatalf("Preview onto foo.a entries = %+v, want no backup", entries)
@@ -2615,7 +2615,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		moveBackupToLegacy(t, sb, "c", "foo.a")
 
 		sb.moduleFile("b", "foo.a", "from b")
-		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}); err != nil {
+		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, nil, map[string]bool{"a": true}, nil); err != nil {
 			t.Fatalf("Preview onto foo.a when a had no backup failed: %v", err)
 		}
 	})
@@ -2638,7 +2638,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		freed := map[string]bool{}
 		must(t, sb.s.Frees("a", nil, freed))
 		sb.moduleFile("b", "foo/rc", "from b")
-		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, freed, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+		if _, err := sb.s.Preview("b", []string{"c"}, sb.stack, freed, map[string]bool{"a": true}, nil); err == nil || !strings.Contains(err.Error(), "is a symlink") {
 			t.Fatalf("Preview through surviving upper symlink err = %v, want symlink refusal", err)
 		}
 
@@ -2649,7 +2649,7 @@ func TestActivationRefusesOtherLayerBackupCollision(t *testing.T) {
 		sb2.moduleFile("a", "bar", "from a")
 		must(t, sb2.activate("a"))
 		sb2.moduleFile("b", "bar", "from b")
-		entries, err := sb2.s.Preview("b", nil, sb2.stack, nil, map[string]bool{"a": true})
+		entries, err := sb2.s.Preview("b", nil, sb2.stack, nil, map[string]bool{"a": true}, nil)
 		must(t, err)
 		wantBackup := filepath.Join(sb2.host, ".arcus/bar/orig")
 		if len(entries) != 1 || entries[0].Backup != wantBackup {
@@ -2787,4 +2787,88 @@ func TestAuditReportsVisibleModeDriftOnUnreadableCopy(t *testing.T) {
 	if len(notes) != 1 || !strings.Contains(notes[0], "cannot inspect without root") {
 		t.Errorf("Audit notes = %v, want 1 root-only content note", notes)
 	}
+}
+
+func TestPreviewRestackKeptModule(t *testing.T) {
+	t.Run("dirWillClear handles returning layers, .arcus backups, foreign asides, and non-deactivating layers", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "foo/bar", "from a")
+		sb.moduleFile("b", "foo/bar", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b")) // creates foo/.arcus/bar/a
+
+		// Returning upper b still deploys foo/bar: preview of a replacing foo with a file must refuse.
+		must(t, os.RemoveAll(filepath.Join(sb.module("a"), "home/etc/foo")))
+		sb.moduleFile("a", "foo", "file a")
+		freed := map[string]bool{}
+		must(t, sb.s.Frees("a", nil, freed))
+		must(t, sb.s.Frees("b", nil, freed))
+		off := map[string]bool{"a": true, "b": true}
+		restacked := map[string]bool{"a": true, "b": true}
+		if _, err := sb.s.Preview("a", nil, sb.stack, freed, off, restacked); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("returning upper layer should block dirWillClear, got: %v", err)
+		}
+
+		// Once b also drops foo/bar, foo/.arcus/bar/a departs and foo clears.
+		must(t, os.RemoveAll(filepath.Join(sb.module("b"), "home/etc/foo")))
+		if _, err := sb.s.Preview("a", nil, sb.stack, freed, off, restacked); err != nil {
+			t.Fatalf("held dir with departing .arcus backup should clear: %v", err)
+		}
+
+		// Leftover foreign aside inside foo/.arcus/bar refuses.
+		foreign := filepath.Join(sb.host, "foo/.arcus/bar/foreign")
+		must(t, os.WriteFile(foreign, []byte("user"), 0o644))
+		if _, err := sb.s.Preview("a", nil, sb.stack, freed, off, restacked); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("leftover foreign aside should block dirWillClear, got: %v", err)
+		}
+		must(t, os.Remove(foreign))
+
+		// Unmanaged file inside foo refuses.
+		extra := filepath.Join(sb.host, "foo/keep")
+		must(t, os.WriteFile(extra, []byte("mine"), 0o644))
+		if _, err := sb.s.Preview("a", nil, sb.stack, freed, off, restacked); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("unmanaged file inside held dir should refuse, got: %v", err)
+		}
+		must(t, os.Remove(extra))
+
+		// A non-deactivating lower layer's CreatedDirs must not be treated as departingDirs.
+		sbStay := newSandbox(t, halves[0])
+		sbStay.moduleFile("stay", "held/sub/f", "from stay")
+		must(t, sbStay.activate("stay"))
+		must(t, os.Remove(filepath.Join(sbStay.host, "held/sub/f")))
+		sbStay.moduleFile("top", "held", "file top")
+		if _, err := sbStay.s.Preview("top", sbStay.stack, sbStay.stack, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("non-deactivating lower layer CreatedDirs should not clear, got: %v", err)
+		}
+	})
+
+	t.Run("missing restored host and ancestor still refuse", func(t *testing.T) {
+		// Missing host with a bottom-most departing backup (restoredHosts) blocks dirWillClear.
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "foo/bar", "from a")
+		must(t, sb.activate("a"))
+		sb.hostFile("foo/origfile", "orig")
+		sb.moduleFile("b", "foo/origfile", "from b")
+		must(t, sb.activate("b"))
+		must(t, os.Remove(filepath.Join(sb.host, "foo/origfile")))
+		must(t, os.RemoveAll(filepath.Join(sb.module("a"), "home/etc/foo")))
+		sb.moduleFile("a", "foo", "file a")
+		freed := map[string]bool{}
+		must(t, sb.s.Frees("a", nil, freed))
+		must(t, sb.s.Frees("b", nil, freed))
+		if _, err := sb.s.Preview("a", nil, sb.stack, freed, map[string]bool{"a": true, "b": true}, map[string]bool{"a": true}); err == nil || !strings.Contains(err.Error(), "host has a directory") {
+			t.Fatalf("restored missing host should block dirWillClear, got: %v", err)
+		}
+
+		// Restored missing ancestor refuses even when currently absent on disk.
+		sb2 := newSandbox(t, halves[0])
+		sb2.hostFile("anc", "orig")
+		sb2.moduleFile("a", "anc", "from a")
+		must(t, sb2.activate("a"))
+		must(t, os.Remove(filepath.Join(sb2.host, "anc")))
+		sb2.moduleFile("b", "anc/sub", "from b")
+		if _, err := sb2.s.Preview("b", nil, sb2.stack, nil, map[string]bool{"a": true}, nil); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("restored missing ancestor err = %v, want not-a-directory", err)
+		}
+	})
 }
