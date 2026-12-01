@@ -8,6 +8,7 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -21,8 +22,10 @@ import (
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/machine"
+	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/arcus/internal/system"
 	"github.com/grunclepug/arcus/internal/system/fake"
 )
 
@@ -2330,26 +2333,402 @@ func TestCrossKindPacmanAURHandOver(t *testing.T) {
 	})
 }
 
-// Releasing a local own build while another module lists the same package
-// under pacman or AUR refuses before anything runs.
-func TestRefusesLocalCrossKindMove(t *testing.T) {
-	e := newEnv(t)
-	t.Setenv("XDG_CACHE_HOME", "")
-	e.module("a", "[packages]\nlocal = [\"foo\"]\naur = [\"applet\"]\n", map[string]string{
-		"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
-	})
-	must(t, e.run("on", "-y", "a"))
-	e.sys.SetRequires("applet foo")
-	e.module("b", "conflicts = [\"a\"]\n[packages]\npacman = [\"foo\"]\n", nil)
+// Cross-kind moves between local own builds and pacman/AUR succeed in one
+// apply, keep the package explicit and owned, clear Built hashes when local
+// ownership ends, and refuse simultaneous local + pacman/aur declarations.
+func TestLocalCrossKindMoves(t *testing.T) {
+	t.Run("local to pacman with outgoing AUR depender (explicit and asdeps)", func(t *testing.T) {
+		for _, dep := range []bool{false, true} {
+			name := "explicit"
+			if dep {
+				name = "asdeps"
+			}
+			t.Run(name, func(t *testing.T) {
+				e := newEnv(t)
+				t.Setenv("XDG_CACHE_HOME", "")
+				e.module("a", "[packages]\nlocal = [\"foo\"]\naur = [\"applet\"]\n", map[string]string{
+					"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+				})
+				must(t, e.run("on", "-y", "a"))
+				if dep {
+					e.sys.SetDeps("foo")
+				}
+				e.sys.SetRequires("applet foo")
+				e.module("b", "conflicts = [\"a\"]\n[packages]\npacman = [\"foo\"]\n", nil)
 
-	err := e.run("on", "-y", "b")
-	if err == nil || !strings.Contains(err.Error(), "own build foo is being released while module b lists it under pacman") {
-		t.Fatalf("err = %v", err)
-	}
-	contains(t, e.sys.Packages(), "foo", "applet")
-	if got := e.hostModules(); !slices.Equal(got, []string{"a"}) {
-		t.Errorf("host modules changed on refusal: %v", got)
-	}
+				must(t, e.run("on", "-y", "b"))
+				out := e.out.String()
+				if !strings.Contains(out, "sudo pacman -S foo") {
+					t.Errorf("plan output missing pacman replacement caveat:\n%s", out)
+				}
+				contains(t, e.sys.Packages(), "foo")
+				lacks(t, e.sys.Packages(), "applet")
+				lacks(t, e.sys.Deps(), "foo")
+				contains(t, e.state(true).Owned[state.Pacman]["b"], "foo")
+				if len(e.state(true).Owned[state.Local]) != 0 || len(e.state(true).Built) != 0 {
+					t.Errorf("local state not cleared: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+				}
+				must(t, e.run("plan"))
+				if !strings.Contains(e.out.String(), "Nothing to do.") {
+					t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+				}
+				must(t, e.run("doctor"))
+			})
+		}
+	})
+
+	t.Run("local to aur with outgoing AUR depender and asdeps", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("a", "[packages]\nlocal = [\"foo\"]\naur = [\"applet\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+		must(t, e.run("on", "-y", "a"))
+		e.sys.SetDeps("foo")
+		e.sys.SetRequires("applet foo")
+		e.module("b", "conflicts = [\"a\"]\n[packages]\naur = [\"foo\"]\n", nil)
+
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.sys.Packages(), "foo")
+		lacks(t, e.sys.Packages(), "applet")
+		lacks(t, e.sys.Deps(), "foo")
+		contains(t, e.state(false).Owned[state.AUR]["b"], "foo")
+		if len(e.state(true).Owned[state.Local]) != 0 || len(e.state(true).Built) != 0 {
+			t.Errorf("local state not cleared: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("mixed RemoveLocal and local to pacman clears both Built hashes and prints caveat", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("a", "[packages]\nlocal = [\"foo\", \"bar\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+			"pkg/bar/PKGBUILD": "pkgname=bar\npkgver=1\npkgrel=1\n",
+		})
+		must(t, e.run("on", "-y", "a"))
+		e.module("b", "conflicts = [\"a\"]\n[packages]\npacman = [\"foo\"]\n", nil)
+
+		must(t, e.run("on", "-y", "b"))
+		if out := e.out.String(); !strings.Contains(out, "sudo pacman -S foo") {
+			t.Errorf("mixed RemoveLocal output missing caveat:\n%s", out)
+		}
+		contains(t, e.sys.Packages(), "foo")
+		lacks(t, e.sys.Packages(), "bar")
+		contains(t, e.state(true).Owned[state.Pacman]["b"], "foo")
+		if len(e.state(true).Owned[state.Local]) != 0 || len(e.state(true).Built) != 0 {
+			t.Errorf("local state not cleared: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("pacman to local with staying depender and stale Built hash", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		pkg := "pkgname=foo\npkgver=1\npkgrel=1\n"
+		e.module("a", "[packages]\npacman = [\"foo\"]\n", nil)
+		must(t, e.run("on", "-y", "a"))
+		e.sys.SetPackages(append(e.sys.Packages(), "stay")...)
+		e.sys.SetRequires("stay foo")
+
+		e.module("b", "conflicts = [\"a\"]\n[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": pkg,
+		})
+		// Plant a stale Built hash matching b's recipe (as an older arcus could leave behind).
+		hash, err := module.RecipeHash(filepath.Join(e.home, ".config/arcus/modules/b/pkg/foo"))
+		must(t, err)
+		st := e.state(true)
+		st.Built = map[string]string{"foo": hash}
+		must(t, st.Save(filepath.Join(e.root, "var/lib/arcus/state.json")))
+
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.sys.Packages(), "foo", "stay")
+		lacks(t, e.sys.Deps(), "foo")
+		contains(t, e.state(true).Owned[state.Local]["b"], "foo")
+		if e.state(true).Built["foo"] != hash {
+			t.Errorf("Built[foo] = %q, want %q", e.state(true).Built["foo"], hash)
+		}
+		if len(e.state(true).Owned[state.Pacman]) != 0 {
+			t.Errorf("pacman state still owns: %v", e.state(true).Owned[state.Pacman])
+		}
+		for _, line := range e.sys.Log() {
+			if (strings.Contains(line, "-Rns") || strings.Contains(line, "--asdeps")) && strings.Contains(line, "foo") {
+				t.Errorf("foo should not be removed or demoted: %s", line)
+			}
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("aur to local with outgoing depender asdeps and failed makepkg keeps package", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("a", "[packages]\naur = [\"foo\", \"applet\"]\n", nil)
+		must(t, e.run("on", "-y", "a"))
+		e.sys.SetDeps("foo")
+		e.sys.SetRequires("applet foo")
+		e.module("b", "conflicts = [\"a\"]\n[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+
+		// A failed build keeps foo installed and explicit; retrying converges.
+		e.sys.Fail("makepkg")
+		if err := e.run("on", "-y", "b"); err == nil {
+			t.Fatal("on b succeeded despite failing makepkg")
+		}
+		contains(t, e.sys.Packages(), "foo")
+		lacks(t, e.sys.Packages(), "applet")
+		lacks(t, e.sys.Deps(), "foo")
+
+		e.sys.Fail("")
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.sys.Packages(), "foo")
+		lacks(t, e.sys.Deps(), "foo")
+		contains(t, e.state(true).Owned[state.Local]["b"], "foo")
+		if e.state(true).Built["foo"] == "" {
+			t.Error("Built[foo] missing after successful retry")
+		}
+		if len(e.state(false).Owned[state.AUR]) != 0 {
+			t.Errorf("AUR state still owns: %v", e.state(false).Owned[state.AUR])
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("protected package round-trips pacman to local to pacman cleanly", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.sys.SetPackages("base", "aurlock")
+		e.module("a", "[packages]\npacman = [\"aurlock\"]\n", nil)
+		e.module("b", "conflicts = [\"a\"]\n[packages]\nlocal = [\"aurlock\"]\n", map[string]string{
+			"pkg/aurlock/PKGBUILD": "pkgname=aurlock\npkgver=1\npkgrel=1\n",
+		})
+		must(t, os.WriteFile(filepath.Join(e.home, ".config/arcus/config.toml"), []byte("aur_helper = \"aurlock\"\n"), 0o644))
+		must(t, e.run("on", "-y", "a"))
+
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.state(true).Owned[state.Local]["b"], "aurlock")
+		if e.state(true).Built["aurlock"] == "" {
+			t.Fatal("Built[aurlock] missing")
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("protected local must not rebuild on next apply:\n%s", e.out.String())
+		}
+
+		// Move protected local back to pacman: kept installed, Built cleared, stays explicit even if dep.
+		e.sys.SetDeps("aurlock")
+		e.module("c", "conflicts = [\"b\"]\n[packages]\npacman = [\"aurlock\"]\n", nil)
+		must(t, e.run("on", "-y", "c"))
+		contains(t, e.sys.Packages(), "aurlock")
+		lacks(t, e.sys.Deps(), "aurlock")
+		if len(e.state(true).Owned[state.Local]) != 0 || len(e.state(true).Built) != 0 {
+			t.Errorf("local state not cleared for protected handover: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+		}
+		if len(e.state(true).Owned[state.Pacman]) != 0 {
+			t.Errorf("protected pacman package should not be adopted: %v", e.state(true).Owned[state.Pacman])
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan after protected handover:\n%s", e.out.String())
+		}
+	})
+
+	t.Run("legacy dual-owned AUR and local package survives outgoing AUR depender", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("b", "[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+		must(t, e.run("on", "-y", "b"))
+		// Seed legacy dual-ownership (pre-0.19.0 overlap): a owns foo + applet under AUR
+		// while b already owns foo under Local with a matching Built hash, and foo is --asdeps.
+		e.module("a", "[packages]\naur = [\"foo\", \"applet\"]\n", nil)
+		must(t, os.WriteFile(filepath.Join(e.home, ".local/state/arcus/host.toml"), []byte("modules = [\"a\", \"b\"]\n"), 0o644))
+		e.sys.SetPackages("foo", "applet")
+		e.sys.SetDeps("foo")
+		e.sys.SetRequires("applet foo")
+		ust := e.state(false)
+		ust.Own(state.AUR, "a", []string{"foo", "applet"})
+		must(t, ust.Save(filepath.Join(e.home, ".local/state/arcus/state.json")))
+
+		must(t, e.run("off", "-y", "a"))
+		contains(t, e.sys.Packages(), "foo")
+		lacks(t, e.sys.Packages(), "applet")
+		lacks(t, e.sys.Deps(), "foo")
+		contains(t, e.state(true).Owned[state.Local]["b"], "foo")
+		if len(e.state(false).Owned[state.AUR]) != 0 {
+			t.Errorf("AUR state still owns: %v", e.state(false).Owned[state.AUR])
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("multi-batch pacman to local replaces conflicting provides before later batch", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("a", "[packages]\npacman = [\"base\", \"app\"]\n", nil)
+		must(t, e.run("on", "-y", "a"))
+
+		e.module("b", "conflicts = [\"a\"]\n[packages]\npacman = [\"util\"]\nlocal = [\"base\", \"app\"]\n", map[string]string{
+			"pkg/base/PKGBUILD": "pkgname=base\npkgver=2\npkgrel=1\n",
+			"pkg/app/PKGBUILD":  "pkgname=app\npkgver=1\npkgrel=1\n",
+		})
+		// Installed repo base provides old-api, own-build base drops it, and batch-2
+		// app makedepends on base and conflicts with old-api.
+		e.sys.SetMeta("app makedepends base", "app conflicts old-api")
+		realPacman, err := exec.LookPath("pacman")
+		must(t, err)
+		wrapDir := t.TempDir()
+		marker := filepath.Join(wrapDir, "base-replaced")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = -Qi ]; then
+  if [ ! -f %q ]; then
+    %q "$@" | awk '/^Name[[:space:]]*:[[:space:]]*base$/{b=1} b && /^Provides[[:space:]]*:/{print "Provides        : old-api"; b=0; next} {print}'
+    exit $?
+  fi
+fi
+%q "$@"
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$1" = -U ]; then
+  case " $* " in */base-*.pkg.tar.*) touch %q ;; esac
+fi
+exit $rc
+`, marker, realPacman, realPacman, marker)
+		must(t, os.WriteFile(filepath.Join(wrapDir, "pacman"), []byte(script), 0o755))
+		t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.sys.Packages(), "base", "app", "util")
+		contains(t, e.state(true).Owned[state.Local]["b"], "base", "app")
+		contains(t, e.state(true).Owned[state.Pacman]["b"], "util")
+		if e.count("pacman -U") != 2 {
+			t.Errorf("expected two local batches, log:\n%s", strings.Join(e.sys.Log(), "\n"))
+		}
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("expected clean plan, got:\n%s", e.out.String())
+		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("failed installLocal prunes pre-existing orphan Built before recording ownership", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("b", "[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+		hash, err := module.RecipeHash(filepath.Join(e.home, ".config/arcus/modules/b/pkg/foo"))
+		must(t, err)
+		a := e.app("")
+		must(t, a.load(&opts{}))
+		// Build the cached package, then wrap pacman so -U installs foo and still fails.
+		r := &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: true}
+		step := plan.Step{Stage: plan.LocalPackages, Op: plan.InstallLocal, Module: "b", Names: []string{"foo"}, Recipe: hash}
+		must(t, a.build(step, r))
+		realPacman, err := exec.LookPath("pacman")
+		must(t, err)
+		wrapDir := t.TempDir()
+		script := fmt.Sprintf(`#!/bin/sh
+%q "$@"
+rc=$?
+if [ "$1" = -U ]; then exit 1; fi
+exit $rc
+`, realPacman)
+		must(t, os.WriteFile(filepath.Join(wrapDir, "pacman"), []byte(script), 0o755))
+		t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		st := &state.State{Built: map[string]string{"foo": hash}}
+		err = a.installLocal(st, []plan.Step{step}, r, func() error { return nil })
+		if err == nil {
+			t.Fatal("installLocal succeeded despite failing pacman -U")
+		}
+		contains(t, st.Owned[state.Local]["b"], "foo")
+		if len(st.Built) != 0 {
+			t.Errorf("orphan Built not pruned before recording ownership: %v", st.Built)
+		}
+	})
+
+	t.Run("doctor reports and fixes orphan Built alongside vanished local package", func(t *testing.T) {
+		e := newEnv(t)
+		t.Setenv("XDG_CACHE_HOME", "")
+		e.module("m", "[packages]\nlocal = [\"vanished\"]\n", map[string]string{
+			"pkg/vanished/PKGBUILD": "pkgname=vanished\npkgver=1\npkgrel=1\n",
+		})
+		must(t, e.run("on", "-y", "m"))
+		// Remove vanished outside arcus and plant an unrelated orphan Built hash.
+		e.sys.SetPackages()
+		st := e.state(true)
+		st.Built["orphan"] = "deadbeef"
+		must(t, st.Save(filepath.Join(e.root, "var/lib/arcus/state.json")))
+
+		err := e.run("doctor")
+		if err == nil || !strings.Contains(err.Error(), "doctor found 3 problem(s)") {
+			t.Fatalf("doctor err = %v\n%s", err, e.out.String())
+		}
+		out := e.out.String()
+		for _, want := range []string{
+			"own-build recipe hashes recorded with no owner: orphan",
+			"local recorded as added by arcus are gone (removed outside arcus): vanished",
+			"3 problem(s). 'arcus doctor -fix' applies the safe repairs.",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q:\n%s", want, out)
+			}
+		}
+
+		// -fix fixes both state problems and reports matching counts (host drift remains until apply).
+		err = e.run("doctor", "-fix")
+		if err == nil || !strings.Contains(err.Error(), "1 problem(s) need attention") {
+			t.Fatalf("doctor -fix err = %v\n%s", err, e.out.String())
+		}
+		fixOut := e.out.String()
+		for _, want := range []string{
+			"own-build recipe hashes recorded with no owner: orphan",
+			"local recorded as added by arcus are gone (removed outside arcus): vanished",
+			"3 problem(s), 2 fixed.",
+		} {
+			if !strings.Contains(fixOut, want) {
+				t.Errorf("doctor -fix output missing %q:\n%s", want, fixOut)
+			}
+		}
+		if got := strings.Count(fixOut, "forgot them"); got != 2 {
+			t.Errorf("doctor -fix reported %d 'forgot them' lines, want 2:\n%s", got, fixOut)
+		}
+		if len(e.state(true).Built) != 0 || len(e.state(true).Owned[state.Local]) != 0 {
+			t.Errorf("state after doctor -fix: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+		}
+	})
+
+	t.Run("refuses simultaneous local and pacman or aur declarations", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("a", "[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+		e.module("b", "[packages]\npacman = [\"foo\"]\n", nil)
+		must(t, e.run("on", "-y", "a"))
+
+		err := e.run("on", "-y", "b")
+		if err == nil || !strings.Contains(err.Error(), "packages.local of module a and packages.pacman of module b") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := e.hostModules(); !slices.Equal(got, []string{"a"}) {
+			t.Errorf("host modules changed on refusal: %v", got)
+		}
+	})
 }
 
 // exec-system never projects unexecuted AUR removals: if AURRemove has not run

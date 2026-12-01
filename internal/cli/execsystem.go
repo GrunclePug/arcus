@@ -142,7 +142,8 @@ func (a *app) execSystem(args []string) error {
 		batch = strings.Split(*local, ",")
 	}
 	// Root never projects unexecuted AUR removals: SystemTeardown only inspects
-	// Adopted (disjoint from AURRemove), and later stages verify the live system.
+	// Adopted (packages being taken over or moving to/from local, all disjoint
+	// from AURRemove), and later stages verify the live system.
 	sit, steps, err := a.systemPlan(in, h, s, batch, nil)
 	if err != nil {
 		return err
