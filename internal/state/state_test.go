@@ -301,3 +301,44 @@ func TestAppImageRecords(t *testing.T) {
 		t.Errorf("owned = %v", s.Owned[HomeAppImages])
 	}
 }
+
+// Built hashes follow Local ownership across transfers, releases, protected
+// hand-overs, Prune and PruneBuilt.
+func TestBuiltRecords(t *testing.T) {
+	s := &State{Built: map[string]string{
+		"kept":      "h1",
+		"moved":     "h2",
+		"removed":   "h3",
+		"protected": "h4",
+		"orphan":    "h5",
+	}}
+	s.Own(Local, "a", []string{"kept", "removed", "protected"})
+	s.Own(Local, "old", []string{"moved"})
+
+	if got := s.Clone().PruneBuilt(); !slices.Equal(got, []string{"orphan"}) {
+		t.Fatalf("PruneBuilt on clone = %v, want [orphan]", got)
+	}
+
+	declares := map[string][]string{"a": {"kept"}, "b": {"moved"}}
+	present := set("kept", "moved", "removed", "protected")
+	if remove := s.Reconcile(Local, []string{"a", "b"}, declares, []string{"protected"}, present); !slices.Equal(remove, []string{"removed"}) {
+		t.Fatalf("Reconcile remove = %v, want [removed]", remove)
+	}
+	if !maps.Equal(s.Built, map[string]string{"kept": "h1", "moved": "h2"}) {
+		t.Fatalf("Built after Reconcile = %v, want kept & moved only", s.Built)
+	}
+
+	// Prune removes built hashes for vanished packages and clears empty map.
+	if pruned := s.Prune(Local, set("kept")); !slices.Equal(pruned, []string{"moved"}) {
+		t.Fatalf("Prune = %v, want [moved]", pruned)
+	}
+	if !maps.Equal(s.Built, map[string]string{"kept": "h1"}) {
+		t.Fatalf("Built after Prune = %v", s.Built)
+	}
+	if pruned := s.Prune(Local, nil); !slices.Equal(pruned, []string{"kept"}) {
+		t.Fatalf("Prune all = %v, want [kept]", pruned)
+	}
+	if s.Built != nil {
+		t.Fatalf("Built = %v, want nil when empty", s.Built)
+	}
+}

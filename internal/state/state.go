@@ -49,8 +49,8 @@ type State struct {
 	// so anything that was already present is left alone.
 	Owned map[string]map[string][]string `json:"owned,omitempty"`
 
-	// Built records, per own build installed by arcus, the hash of the recipe
-	// it was built from, so apply rebuilds only when the recipe changes.
+	// Built records, per owned own build (in Owned[Local]), the hash of the
+	// recipe it was built from, so apply rebuilds only when the recipe changes.
 	Built map[string]string `json:"built,omitempty"`
 
 	// AppImages records, per AppImage path below $HOME that is owned as
@@ -190,6 +190,9 @@ func (s *State) Reconcile(kind string, order []string, declares map[string][]str
 		}
 	}
 	s.dropUnownedAppImages(kind)
+	if kind == Local {
+		s.PruneBuilt()
+	}
 	return remove
 }
 
@@ -212,6 +215,35 @@ func (s *State) Prune(kind string, present map[string]bool) []string {
 	}
 	if len(s.Owned[kind]) == 0 {
 		delete(s.Owned, kind)
+	}
+	if kind == Local {
+		s.PruneBuilt()
+	}
+	slices.Sort(pruned)
+	return pruned
+}
+
+// PruneBuilt forgets recipe hashes in Built whose package is not owned under
+// Local, and returns the forgotten package names sorted.
+func (s *State) PruneBuilt() []string {
+	if len(s.Built) == 0 {
+		return nil
+	}
+	owned := map[string]bool{}
+	for _, pkgs := range s.Owned[Local] {
+		for _, p := range pkgs {
+			owned[p] = true
+		}
+	}
+	var pruned []string
+	for pkg := range s.Built {
+		if !owned[pkg] {
+			delete(s.Built, pkg)
+			pruned = append(pruned, pkg)
+		}
+	}
+	if len(s.Built) == 0 {
+		s.Built = nil
 	}
 	slices.Sort(pruned)
 	return pruned
