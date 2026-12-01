@@ -130,8 +130,11 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 }
 
 // installLocal installs the packages of own builds in one transaction and
-// records them: ownership for what was absent before, and the recipe each
-// one was built from.
+// records them: on success, ownership (for every installed package not yet
+// owned under Local, including ones replacing an already-installed or
+// protected package) and the recipe each one was built from; on failure, only
+// packages newly present since before the transaction (an already-installed
+// replacement stays unowned and is retried on the next apply).
 func (a *app) installLocal(st *state.State, steps []plan.Step, r *system.Runner, save func() error) error {
 	var files []string
 	for _, s := range steps {
@@ -150,13 +153,33 @@ func (a *app) installLocal(st *state.State, steps []plan.Step, r *system.Runner,
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
+	// Clear any orphaned recipe hashes before recording ownership so a failed
+	// install cannot pair a stale hash with newly added ownership.
+	st.PruneBuilt()
+	ownedLocal := map[string]bool{}
+	for _, names := range st.Owned[state.Local] {
+		for _, n := range names {
+			ownedLocal[n] = true
+		}
+	}
 	for _, s := range steps {
-		st.Own(state.Local, s.Module, state.Added(s.Names, before, after))
+		pkg := s.Names[0]
 		if runErr == nil {
-			if st.Built == nil {
-				st.Built = map[string]string{}
+			if after[pkg] {
+				if !ownedLocal[pkg] {
+					st.Own(state.Local, s.Module, []string{pkg})
+					ownedLocal[pkg] = true
+				}
+				if st.Built == nil {
+					st.Built = map[string]string{}
+				}
+				st.Built[pkg] = s.Recipe
 			}
-			st.Built[s.Names[0]] = s.Recipe
+			continue
+		}
+		if added := state.Added(s.Names, before, after); len(added) > 0 && !ownedLocal[pkg] {
+			st.Own(state.Local, s.Module, added)
+			ownedLocal[pkg] = true
 		}
 	}
 	return errors.Join(runErr, save())

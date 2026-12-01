@@ -223,31 +223,47 @@ func (in Input) protected(kind string) []string {
 	return nil
 }
 
-// otherPackageKind returns the counterpart package kind that a pacman or AUR
-// package can hand over to without uninstalling or demoting it. Own builds
-// stay separate.
-func otherPackageKind(kind string) string {
+// otherPackageKinds returns the Arch package kinds that a package released
+// from kind can hand over to without uninstalling or demoting it, in fixed
+// order.
+func otherPackageKinds(kind string) []string {
 	switch kind {
 	case state.Pacman:
-		return state.AUR
+		return []string{state.AUR, state.Local}
 	case state.AUR:
-		return state.Pacman
+		return []string{state.Pacman, state.Local}
+	case state.Local:
+		return []string{state.Pacman, state.AUR}
 	}
-	return ""
+	return nil
+}
+
+// keptForKinds returns the other Arch package kinds in fixed order whose
+// desired modules declare pkg.
+func (in Input) keptForKinds(kind, pkg string) []string {
+	var dst []string
+	for _, other := range otherPackageKinds(kind) {
+		declares := in.Declares(other)
+		for _, name := range in.Desired {
+			if slices.Contains(declares[name], pkg) {
+				dst = append(dst, other)
+				break
+			}
+		}
+	}
+	return dst
 }
 
 // keepOnRelease returns the names of kind that reconciling must not remove:
-// protected packages, plus for pacman and AUR any package a desired module
-// declares in the other kind.
+// protected packages, plus for Arch package kinds any package a desired module
+// declares in another Arch package kind.
 func (in Input) keepOnRelease(kind string) []string {
 	keep := slices.Clone(in.protected(kind))
-	other := otherPackageKind(kind)
-	if other == "" {
-		return keep
-	}
-	declares := in.Declares(other)
-	for _, name := range in.Desired {
-		keep = append(keep, declares[name]...)
+	for _, other := range otherPackageKinds(kind) {
+		declares := in.Declares(other)
+		for _, name := range in.Desired {
+			keep = append(keep, declares[name]...)
+		}
 	}
 	return keep
 }
@@ -318,7 +334,7 @@ type Half struct {
 // and groups.
 func System(in Input, h Half) ([]Step, error) {
 	kind := in.RepositoryKind()
-	if err := checkReleasedLocal(in, h); err != nil {
+	if err := checkLocalOverlap(in); err != nil {
 		return nil, err
 	}
 	var steps []Step
@@ -350,20 +366,33 @@ func System(in Input, h Half) ([]Step, error) {
 	return steps, nil
 }
 
-// checkReleasedLocal refuses releasing an installed non-protected own build
-// while a desired module lists the same package under pacman or AUR: otherwise
-// RemoveLocal would uninstall or demote it while the other kind plans Adopt.
-func checkReleasedLocal(in Input, h Half) error {
-	released := in.Removals(h.State, state.Local, h.Installed)
-	if len(released) == 0 {
+// checkLocalOverlap refuses a desired Arch selection that declares the same
+// package under packages.local and also under packages.pacman or packages.aur.
+func checkLocalOverlap(in Input) error {
+	local := in.Declares(state.Local)
+	if local == nil {
 		return nil
 	}
-	for _, kind := range []string{state.Pacman, state.AUR} {
-		declares := in.Declares(kind)
+	localOwner := map[string]string{}
+	for _, mod := range in.Desired {
+		for _, pkg := range local[mod] {
+			if localOwner[pkg] == "" {
+				localOwner[pkg] = mod
+			}
+		}
+	}
+	if len(localOwner) == 0 {
+		return nil
+	}
+	for _, other := range []string{state.Pacman, state.AUR} {
+		declares := in.Declares(other)
 		for _, mod := range in.Desired {
 			for _, pkg := range declares[mod] {
-				if slices.Contains(released, pkg) {
-					return fmt.Errorf("own build %s is being released while module %s lists it under %s; apply once without any pacman or aur entry for %s (and make sure nothing still depends on it), then add it back", pkg, mod, kind, pkg)
+				if lmod := localOwner[pkg]; lmod != "" {
+					if lmod == mod {
+						return fmt.Errorf("package %s is listed in both packages.local and packages.%s of module %s; drop one of them", pkg, other, mod)
+					}
+					return fmt.Errorf("package %s is listed in packages.local of module %s and packages.%s of module %s; drop one of them", pkg, lmod, other, mod)
 				}
 			}
 		}
@@ -887,6 +916,30 @@ func packageRemovals(in Input, h Half, op string, stage Stage, kind string) []St
 			s.Changes = append(s.Changes, fmt.Sprintf("= %s: needed by %s", n, strings.Join(h.RequiredBy[n], " ")))
 		}
 	}
+	if kind == state.Local {
+		after := h.State.Clone()
+		in.Reconcile(after, kind, h.Installed)
+		for _, owner := range slices.Sorted(maps.Keys(h.State.Owned[kind])) {
+			for _, n := range h.State.Owned[kind][owner] {
+				if slices.Contains(s.Names, n) || slices.Contains(s.Kept, n) || !h.Installed[n] {
+					continue
+				}
+				stillOwned := false
+				for _, names := range after.Owned[kind] {
+					if slices.Contains(names, n) {
+						stillOwned = true
+						break
+					}
+				}
+				if stillOwned {
+					continue
+				}
+				if dst := in.keptForKinds(kind, n); len(dst) > 0 {
+					s.Changes = append(s.Changes, "= "+crossKindMessage(kind, n, owner, slices.Contains(in.protected(kind), n), dst))
+				}
+			}
+		}
+	}
 	return steps
 }
 
@@ -959,9 +1012,15 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 			if gone[q] {
 				continue
 			}
+			installed := h.Packages[q]
+			if slices.Contains(targets, q) {
+				if inc, ok := h.Incoming[q]; ok {
+					installed = inc
+				}
+			}
 			for _, t := range targets {
 				p, ok := h.Incoming[t]
-				if !ok || t == q || !(conflicts(p, q, h.Packages[q]) || conflicts(h.Packages[q], t, p)) {
+				if !ok || t == q || !(conflicts(p, q, installed) || conflicts(installed, t, p)) {
 					continue
 				}
 				if module := listed[q]; module != "" {
@@ -1390,6 +1449,20 @@ func conflicts(p system.Package, other string, o system.Package) bool {
 	return false
 }
 
+func crossKindMessage(kind, pkg, owner string, protected bool, dst []string) string {
+	kept := "kept"
+	if protected {
+		kept = "protected and kept"
+	}
+	if kind == state.Local {
+		if len(dst) == 1 && dst[0] == state.Pacman {
+			return fmt.Sprintf("%s: %s, %s for pacman (own build stays until replaced; 'sudo pacman -S %s' replaces it now), forgotten", pkg, owner, kept, pkg)
+		}
+		return fmt.Sprintf("%s: %s, %s for %s (own build stays until replaced), forgotten", pkg, owner, kept, strings.Join(dst, "/"))
+	}
+	return fmt.Sprintf("%s: %s, %s for %s, forgotten", pkg, owner, kept, strings.Join(dst, "/"))
+}
+
 // handOvers lists how reconciling kind changes its record without removing
 // anything: a resource that moves to another module as "<name>: <old> →
 // <new>", one that is dropped as "<name>: <old>, <why>, forgotten".
@@ -1409,15 +1482,20 @@ func handOvers(in Input, st *state.State, kind string, present map[string]bool) 
 					break
 				}
 			}
+			dst := in.keptForKinds(kind, n)
 			switch {
 			case to != "":
 				moves = append(moves, fmt.Sprintf("%s: %s → %s", n, owner, to))
 			case present != nil && !present[n]:
 				moves = append(moves, fmt.Sprintf("%s: %s, already gone, forgotten", n, owner))
 			case slices.Contains(in.protected(kind), n):
-				moves = append(moves, fmt.Sprintf("%s: %s, protected and kept, forgotten", n, owner))
-			case otherPackageKind(kind) != "":
-				moves = append(moves, fmt.Sprintf("%s: %s, kept for %s, forgotten", n, owner, otherPackageKind(kind)))
+				if kind == state.Local && len(dst) > 0 {
+					moves = append(moves, crossKindMessage(kind, n, owner, true, dst))
+				} else {
+					moves = append(moves, fmt.Sprintf("%s: %s, protected and kept, forgotten", n, owner))
+				}
+			case len(dst) > 0:
+				moves = append(moves, crossKindMessage(kind, n, owner, false, dst))
 			default:
 				moves = append(moves, fmt.Sprintf("%s: %s, kept, forgotten", n, owner))
 			}
@@ -1472,9 +1550,11 @@ func additions(in Input, st *state.State, op string, stage Stage, kind string, p
 	return append(adopt, steps...)
 }
 
-// Adopted returns the packages that the plan of the system half takes over,
-// and those of the user half if h.User is set, sorted. Own builds are never
-// taken over: they are installed again, as explicitly installed.
+// Adopted returns the installed packages that must be marked explicitly
+// installed in SystemTeardown before removals run, sorted: repository and AUR
+// packages being taken over (and user half's AUR when h.User is set), plus
+// installed packages moving into or out of own builds so a recursive -Rns on
+// an outgoing depender cannot remove them.
 func Adopted(in Input, h Half) []string {
 	steps := additions(in, h.State, Install, Packages, in.RepositoryKind(), h.Installed)
 	if h.User != nil {
@@ -1486,13 +1566,70 @@ func Adopted(in Input, h Half) []string {
 			names = append(names, s.Names...)
 		}
 	}
+	ownedLocal := map[string]bool{}
+	ownedOther := map[string]bool{}
+	if h.State != nil {
+		for _, pkgs := range h.State.Owned[state.Local] {
+			for _, p := range pkgs {
+				ownedLocal[p] = true
+			}
+		}
+		for _, pkgs := range h.State.Owned[state.Pacman] {
+			for _, p := range pkgs {
+				ownedOther[p] = true
+			}
+		}
+	}
+	if h.User != nil {
+		for _, pkgs := range h.User.Owned[state.AUR] {
+			for _, p := range pkgs {
+				ownedOther[p] = true
+			}
+		}
+	}
+	// Installed packages moving into own builds (including protected ones and
+	// legacy dual-owned packages whose pacman/AUR record is being dropped).
+	if local := in.Declares(state.Local); local != nil {
+		for _, mod := range in.Desired {
+			for _, pkg := range local[mod] {
+				if h.Installed[pkg] && (!ownedLocal[pkg] || ownedOther[pkg]) {
+					names = append(names, pkg)
+				}
+			}
+		}
+	}
+	// Installed own builds being released and handed over to pacman or AUR
+	// (even if protected or already owned by the destination).
+	if h.State != nil && len(h.State.Owned[state.Local]) > 0 {
+		after := h.State.Clone()
+		in.Reconcile(after, state.Local, h.Installed)
+		stillLocal := map[string]bool{}
+		for _, pkgs := range after.Owned[state.Local] {
+			for _, p := range pkgs {
+				stillLocal[p] = true
+			}
+		}
+		for pkg := range ownedLocal {
+			if h.Installed[pkg] && !stillLocal[pkg] && len(in.keptForKinds(state.Local, pkg)) > 0 {
+				names = append(names, pkg)
+			}
+		}
+	}
 	slices.Sort(names)
 	return slices.Compact(names)
 }
 
-// localInstalls plans one install per own build that is missing, was built
-// from a different recipe, or is to be rebuilt.
+// localInstalls plans one install per own build that is missing, not owned
+// under Local, built from a different recipe, or requested for rebuild.
 func localInstalls(in Input, h Half) ([]Step, error) {
+	ownedLocal := map[string]bool{}
+	if h.State != nil {
+		for _, pkgs := range h.State.Owned[state.Local] {
+			for _, p := range pkgs {
+				ownedLocal[p] = true
+			}
+		}
+	}
 	var steps []Step
 	covered := map[string]bool{}
 	declares := in.Declares(state.Local)
@@ -1506,7 +1643,7 @@ func localInstalls(in Input, h Half) ([]Step, error) {
 			if err != nil {
 				return nil, err
 			}
-			if h.Installed[pkg] && h.State.Built[pkg] == hash && !slices.Contains(in.Rebuild, pkg) {
+			if h.Installed[pkg] && ownedLocal[pkg] && h.State.Built[pkg] == hash && !slices.Contains(in.Rebuild, pkg) {
 				continue
 			}
 			steps = append(steps, Step{Stage: LocalPackages, Op: InstallLocal, Module: name, Names: []string{pkg}, Recipe: hash})

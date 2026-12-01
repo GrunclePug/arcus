@@ -453,9 +453,18 @@ func TestOwnBuilds(t *testing.T) {
 		t.Fatalf("merged: %+v", merged)
 	}
 
-	// Installed from this recipe: nothing to do, unless a rebuild is asked for.
+	// Installed with a matching Built hash but no Local owner (legacy stale Built):
+	// still plans InstallLocal, and MarkAdopted if not explicit.
 	h.Installed = set("waylock-arcus")
+	h.Explicit = set("waylock-arcus")
 	h.State.Built = map[string]string{"waylock-arcus": hash}
+	if steps, _ := System(in, h); !reflect.DeepEqual(steps, []Step{install}) {
+		t.Fatalf("stale unowned Built: %+v, want %+v", steps, []Step{install})
+	}
+
+	// Installed, owned under Local, and built from this recipe: nothing to do,
+	// unless a rebuild is asked for.
+	h.State.Own(state.Local, "wl-base", []string{"waylock-arcus"})
 	if steps, _ := System(in, h); len(steps) != 0 {
 		t.Fatalf("current build: %+v", steps)
 	}
@@ -464,6 +473,14 @@ func TestOwnBuilds(t *testing.T) {
 		t.Fatalf("rebuild: %+v", steps)
 	}
 	in.Rebuild = nil
+
+	// Transferring an owned build to another module with the same recipe only hands over.
+	m2 := &module.Module{Name: "wl-alt", Dir: dir}
+	m2.Packages.Local = []string{"waylock-arcus"}
+	inTransfer := Input{Desired: []string{"wl-alt"}, Modules: module.Set{"wl-base": m, "wl-alt": m2}}
+	if steps, err := System(inTransfer, h); err != nil || !reflect.DeepEqual(steps, []Step{{Stage: Packages, Op: HandOver, Of: state.Local, Changes: []string{"waylock-arcus: wl-base → wl-alt"}}}) {
+		t.Fatalf("local-to-local transfer: %+v, err=%v", steps, err)
+	}
 
 	// A changed recipe is rebuilt.
 	if err := os.WriteFile(filepath.Join(recipe, "bordercolors.patch"), []byte("+color"), 0o644); err != nil {
@@ -474,7 +491,6 @@ func TestOwnBuilds(t *testing.T) {
 	}
 
 	// Turned off: an owned build is removed.
-	h.State.Own(state.Local, "wl-base", []string{"waylock-arcus"})
 	in.Desired = nil
 	if steps, _ := System(in, h); !reflect.DeepEqual(steps, []Step{{Stage: Packages, Op: RemoveLocal, Names: []string{"waylock-arcus"}}}) {
 		t.Fatalf("off: %+v", steps)
@@ -544,6 +560,34 @@ func TestConflicts(t *testing.T) {
 	m.Packages.Pacman = append(m.Packages.Pacman, "alacritty")
 	if _, err := Conflicts(in, h, []Step{install}); err == nil || err.Error() != "foot conflicts with alacritty, which module stream lists" {
 		t.Fatalf("got %v", err)
+	}
+
+	// When a package is replaced in the same transaction, check conflicts
+	// against its incoming metadata rather than its obsolete installed copy.
+	bm := &module.Module{Name: "b"}
+	bm.Packages.Local = []string{"base", "app"}
+	bin := Input{Desired: []string{"b"}, Modules: module.Set{"b": bm}}
+	batch := []Step{
+		{Stage: LocalPackages, Op: InstallLocal, Module: "b", Names: []string{"base"}},
+		{Stage: LocalPackages, Op: InstallLocal, Module: "b", Names: []string{"app"}},
+	}
+	bh := Half{
+		Packages: map[string]system.Package{"base": {Provides: []string{"old-api"}}},
+		Incoming: map[string]system.Package{
+			"base": {},
+			"app":  {Conflicts: []string{"old-api"}},
+		},
+	}
+	got, err = Conflicts(bin, bh, batch)
+	if err != nil {
+		t.Fatalf("same-batch replacement should not conflict with dropped provide: %v", err)
+	}
+	if !reflect.DeepEqual(got, batch) {
+		t.Fatalf("got  %+v\nwant %+v", got, batch)
+	}
+	bh.Incoming["base"] = system.Package{Provides: []string{"old-api"}}
+	if _, err := Conflicts(bin, bh, batch); err == nil || err.Error() != "app conflicts with base, which module b lists" {
+		t.Fatalf("same-batch genuine conflict: got %v", err)
 	}
 }
 
@@ -1109,41 +1153,187 @@ func TestCrossKindHandOver(t *testing.T) {
 	})
 }
 
-// Releasing an installed non-protected own build while a desired module lists
-// the same package under pacman or AUR is refused at plan time.
-func TestRefusesReleasedLocalListedElsewhere(t *testing.T) {
+// Cross-kind moves between local own builds and pacman/AUR hand ownership over
+// without uninstalling or demoting, surface the custom-build caveat on local
+// releases, and protect --asdeps movers with MarkAdopted in SystemTeardown.
+func TestLocalCrossKindHandOver(t *testing.T) {
+	recipeDir := func(t *testing.T, pkg string) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		rdir := filepath.Join(dir, "pkg", pkg)
+		if err := os.MkdirAll(rdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rdir, "PKGBUILD"), []byte("pkgname="+pkg+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hash, err := module.RecipeHash(rdir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, hash
+	}
+
+	t.Run("local to pacman hands over with caveat and adopts", func(t *testing.T) {
+		modules := module.Set{"a": {Name: "a"}, "b": {Name: "b"}}
+		modules["b"].Packages.Pacman = []string{"foo"}
+		st := &state.State{}
+		st.Own(state.Local, "a", []string{"foo"})
+		in := Input{Desired: []string{"b"}, Modules: modules}
+		h := Half{State: st, Layer: layer.NewSystem(t.TempDir(), t.TempDir(), nil), Installed: set("foo"), Explicit: set("foo")}
+		steps, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{
+			{Stage: Packages, Op: HandOver, Of: state.Local, Changes: []string{"foo: a, kept for pacman (own build stays until replaced; 'sudo pacman -S foo' replaces it now), forgotten"}},
+			{Stage: Packages, Op: Adopt, Of: state.Pacman, Module: "b", Names: []string{"foo"}},
+		}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+
+	t.Run("local to aur hands over and marks explicit even if protected", func(t *testing.T) {
+		modules := module.Set{"a": {Name: "a"}, "b": {Name: "b"}}
+		modules["b"].Packages.AUR = []string{"foo"}
+		st := &state.State{}
+		st.Own(state.Local, "a", []string{"foo"})
+		in := Input{Desired: []string{"b"}, Modules: modules, Protected: []string{"foo"}}
+		h := Half{State: st, Layer: layer.NewSystem(t.TempDir(), t.TempDir(), nil), Installed: set("foo")}
+		steps, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{
+			{Stage: SystemTeardown, Op: MarkAdopted, Names: []string{"foo"}},
+			{Stage: Packages, Op: HandOver, Of: state.Local, Changes: []string{"foo: a, protected and kept for aur (own build stays until replaced), forgotten"}},
+		}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+
+	t.Run("mixed RemoveLocal and local to pacman appends caveat notice", func(t *testing.T) {
+		modules := module.Set{"a": {Name: "a"}, "b": {Name: "b"}}
+		modules["b"].Packages.Pacman = []string{"foo"}
+		st := &state.State{}
+		st.Own(state.Local, "a", []string{"bar", "foo"})
+		in := Input{Desired: []string{"b"}, Modules: modules}
+		h := Half{State: st, Layer: layer.NewSystem(t.TempDir(), t.TempDir(), nil), Installed: set("bar", "foo"), Explicit: set("bar", "foo")}
+		steps, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{
+			{Stage: Packages, Op: RemoveLocal, Names: []string{"bar"}, Changes: []string{"= foo: a, kept for pacman (own build stays until replaced; 'sudo pacman -S foo' replaces it now), forgotten"}},
+			{Stage: Packages, Op: Adopt, Of: state.Pacman, Module: "b", Names: []string{"foo"}},
+		}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+
+	t.Run("pacman to local hands over, marks explicit if dep, and installs local", func(t *testing.T) {
+		dir, hash := recipeDir(t, "foo")
+		modules := module.Set{"a": {Name: "a"}, "b": {Name: "b", Dir: dir}}
+		modules["b"].Packages.Local = []string{"foo"}
+		st := &state.State{}
+		st.Own(state.Pacman, "a", []string{"foo"})
+		in := Input{Desired: []string{"b"}, Modules: modules, Protected: []string{"foo"}}
+		h := Half{State: st, Layer: layer.NewSystem(t.TempDir(), t.TempDir(), nil), Installed: set("foo")}
+		steps, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{
+			{Stage: SystemTeardown, Op: MarkAdopted, Names: []string{"foo"}},
+			{Stage: Packages, Op: HandOver, Of: state.Pacman, Changes: []string{"foo: a, protected and kept, forgotten"}},
+			{Stage: LocalPackages, Op: InstallLocal, Module: "b", Names: []string{"foo"}, Recipe: hash},
+		}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+
+	t.Run("aur to local hands over in User without Remove", func(t *testing.T) {
+		modules := module.Set{"a": {Name: "a"}, "b": {Name: "b"}}
+		modules["b"].Packages.Local = []string{"foo"}
+		st := &state.State{}
+		st.Own(state.AUR, "a", []string{"foo"})
+		in := Input{Desired: []string{"b"}, Modules: modules}
+		h := Half{State: st, Layer: layer.NewHome(t.TempDir(), t.TempDir(), nil), Installed: set("foo")}
+		steps, err := User(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{{Stage: AURRemove, Op: HandOver, Of: state.AUR, Changes: []string{"foo: a, kept for local, forgotten"}}}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+
+	t.Run("legacy dual-owned AUR and local package still emits MarkAdopted", func(t *testing.T) {
+		dir, hash := recipeDir(t, "foo")
+		modules := module.Set{"b": {Name: "b", Dir: dir}}
+		modules["b"].Packages.Local = []string{"foo"}
+		in := Input{
+			Repository: state.Pacman,
+			Desired:    []string{"b"},
+			Modules:    modules,
+		}
+		h := Half{
+			State: &state.State{
+				Owned: map[string]map[string][]string{state.Local: {"b": {"foo"}}},
+				Built: map[string]string{"foo": hash},
+			},
+			User:      &state.State{Owned: map[string]map[string][]string{state.AUR: {"a": {"foo"}}}},
+			Layer:     layer.NewSystem(t.TempDir(), t.TempDir(), nil),
+			Installed: map[string]bool{"foo": true},
+			Explicit:  map[string]bool{},
+		}
+		steps, err := System(in, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Step{{Stage: SystemTeardown, Op: MarkAdopted, Names: []string{"foo"}}}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("got  %+v\nwant %+v", steps, want)
+		}
+	})
+}
+
+// Listing the same package under packages.local and packages.pacman/aur in the
+// desired Arch selection is refused at plan time.
+func TestRefusesLocalOverlap(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		desired   []string
-		pacman    map[string][]string
-		aur       map[string][]string
-		reqBy     map[string][]string
-		protected []string
-		wantErr   string
+		name    string
+		repo    string
+		desired []string
+		local   map[string][]string
+		pacman  map[string][]string
+		aur     map[string][]string
+		wantErr string
 	}{
-		{"local to pacman", []string{"b"}, map[string][]string{"b": {"foo"}}, nil, nil, nil, "own build foo is being released while module b lists it under pacman"},
-		{"local to aur when kept", []string{"b"}, nil, map[string][]string{"b": {"foo"}}, map[string][]string{"foo": {"stay"}}, nil, "own build foo is being released while module b lists it under aur"},
-		{"same module local to pacman", []string{"a"}, map[string][]string{"a": {"foo"}}, nil, nil, nil, "own build foo is being released while module a lists it under pacman"},
-		{"protected own build allowed", []string{"b"}, map[string][]string{"b": {"foo"}}, nil, nil, []string{"foo"}, ""},
+		{"same module local and pacman", state.Pacman, []string{"a"}, map[string][]string{"a": {"foo"}}, map[string][]string{"a": {"foo"}}, nil, "both packages.local and packages.pacman of module a"},
+		{"same module local and aur", state.Pacman, []string{"a"}, map[string][]string{"a": {"foo"}}, nil, map[string][]string{"a": {"foo"}}, "both packages.local and packages.aur of module a"},
+		{"cross module local and pacman", state.Pacman, []string{"a", "b"}, map[string][]string{"a": {"foo"}}, map[string][]string{"b": {"foo"}}, nil, "packages.local of module a and packages.pacman of module b"},
+		{"cross module local and aur", state.Pacman, []string{"a", "b"}, map[string][]string{"a": {"foo"}}, nil, map[string][]string{"b": {"foo"}}, "packages.local of module a and packages.aur of module b"},
+		{"apt host ignores arch overlap", state.Apt, []string{"a"}, map[string][]string{"a": {"foo"}}, map[string][]string{"a": {"foo"}}, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			modules := module.Set{"a": {Name: "a"}, "b": {Name: "b"}}
+			for m, pkgs := range tc.local {
+				modules[m].Packages.Local = pkgs
+			}
 			for m, pkgs := range tc.pacman {
 				modules[m].Packages.Pacman = pkgs
 			}
 			for m, pkgs := range tc.aur {
 				modules[m].Packages.AUR = pkgs
 			}
-			st := &state.State{}
-			st.Own(state.Local, "a", []string{"foo"})
-			in := Input{Desired: tc.desired, Modules: modules, Protected: tc.protected}
-			h := Half{
-				State:      st,
-				Layer:      layer.NewSystem(t.TempDir(), t.TempDir(), nil),
-				Installed:  set("foo"),
-				RequiredBy: tc.reqBy,
-				Explicit:   set("foo"),
-			}
+			in := Input{Repository: tc.repo, Desired: tc.desired, Modules: modules}
+			h := Half{State: &state.State{}, Layer: layer.NewSystem(t.TempDir(), t.TempDir(), nil)}
 			_, err := System(in, h)
 			switch {
 			case tc.wantErr == "" && err != nil:

@@ -648,17 +648,21 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, direc
 }
 
 // adoptInfo reads what marking the packages to take over needs: the user
-// half's state, when a module lists an AUR package that is installed, then
-// which packages are explicitly installed, when anything is taken over.
+// half's state, when a module lists an AUR or own-build package that is
+// installed, then which packages are explicitly installed, when anything is
+// taken over or moving across own builds.
 func (a *app) adoptInfo(in plan.Input, s *plan.Half) error {
-	for _, names := range in.Declares(state.AUR) {
-		if slices.ContainsFunc(names, func(n string) bool { return s.Installed[n] }) {
-			st, err := a.userHalf().loadState()
-			if err != nil {
-				return err
+loadUser:
+	for _, kind := range []string{state.AUR, state.Local} {
+		for _, names := range in.Declares(kind) {
+			if slices.ContainsFunc(names, func(n string) bool { return s.Installed[n] }) {
+				st, err := a.userHalf().loadState()
+				if err != nil {
+					return err
+				}
+				s.User = st
+				break loadUser
 			}
-			s.User = st
-			break
 		}
 	}
 	if len(plan.Adopted(in, *s)) == 0 {
@@ -672,8 +676,9 @@ func (a *app) adoptInfo(in plan.Input, s *plan.Half) error {
 // systemPlan plans the system half, including the removal of installed
 // packages that the packages it installs conflict with. When stage is
 // SystemTeardown or SystemSetup, conflict queries are skipped because those
-// stages never emit RemoveConflicting. When batch isn't nil, it installs only
-// the own builds it names: the root stage of one batch (see plan.Local).
+// stages never emit RemoveConflicting. Own-build conflict checks are deferred
+// to per-batch planning (plan.Local, and LocalPackages replans when batch
+// names the batch to install).
 func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []string, aurRemoved map[string]bool) (plan.Half, []plan.Step, error) {
 	sit, err := a.situation(in, h, aurRemoved)
 	if err != nil {
@@ -717,6 +722,9 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	if !in.Supports(state.Pacman) {
 		return sit, steps, nil
 	}
+	if stage == plan.Packages {
+		local = nil
+	}
 	if len(repo) == 0 && len(local) == 0 {
 		return sit, steps, nil
 	}
@@ -750,8 +758,32 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 			sit.Incoming[pkg] = info
 		}
 	}
-	steps, err = plan.Conflicts(in, sit, steps)
-	return sit, steps, err
+	if stage == plan.LocalPackages {
+		steps, err = plan.Conflicts(in, sit, steps)
+		return sit, steps, err
+	}
+	// Defer own-build conflict checks to per-batch planning (plan.Local and
+	// LocalPackages replans) so an earlier batch can replace a conflicting
+	// package before a later batch checks conflicts.
+	var deferred []plan.Step
+	nonLocal := slices.DeleteFunc(slices.Clone(steps), func(s plan.Step) bool {
+		if s.Op == plan.InstallLocal {
+			deferred = append(deferred, s)
+			return true
+		}
+		return false
+	})
+	nonLocal, err = plan.Conflicts(in, sit, nonLocal)
+	if err != nil {
+		return sit, nil, err
+	}
+	if len(deferred) > 0 {
+		// plan.System emits steps in stage order, so a stable sort restores
+		// deferred LocalPackages steps to their original slot.
+		nonLocal = append(nonLocal, deferred...)
+		slices.SortStableFunc(nonLocal, func(a, b plan.Step) int { return int(a.Stage) - int(b.Stage) })
+	}
+	return sit, nonLocal, nil
 }
 
 // localInfo returns what an own build will provide, conflict with and
@@ -1419,11 +1451,6 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		return err
 	}
 	in.Reconcile(st, kind, present)
-	if kind == state.Local {
-		for _, n := range want {
-			delete(st.Built, n)
-		}
-	}
 	return save()
 }
 

@@ -661,6 +661,18 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		r.note("file moved aside by -f: %s (inspect it and remove it when no longer needed)", f)
 	}
 
+	if h.name == "system" {
+		if stale := st.Clone().PruneBuilt(); len(stale) > 0 {
+			r.fixable("own-build recipe hashes recorded with no owner: %s", strings.Join(stale, " "))
+			if fix && r.repairing() {
+				st.PruneBuilt()
+				if save() {
+					r.repaired("forgot them")
+				}
+			}
+		}
+	}
+
 	in := plan.Input{Repository: a.packages.Name()}
 	for _, kind := range h.kinds {
 		if !in.Supports(kind) || len(st.Owned[kind]) == 0 {
