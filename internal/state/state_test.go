@@ -37,6 +37,47 @@ func TestLockExcludesConcurrentWriters(t *testing.T) {
 	}
 	r1.Release()
 	r2.Release()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("lock mode = %o, want 0600", perm)
+	}
+
+	// Pre-existing world-readable lock file is tightened on exclusive acquire.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tight, err := AcquireLock(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tight.Release()
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("tightened lock mode = %o, want 0600", perm)
+	}
+
+	// Symlinked lock files are refused.
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), ".lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireLock(link, true); err == nil {
+		t.Fatal("exclusive lock followed symlink")
+	}
+	if _, err := AcquireLock(link, false); err == nil {
+		t.Fatal("shared lock followed symlink")
+	}
 }
 
 func TestStateRoundTrip(t *testing.T) {

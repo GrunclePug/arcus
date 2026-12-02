@@ -281,7 +281,7 @@ func TestOnOffRoundTrip(t *testing.T) {
 	if e.sudos != 2 {
 		t.Errorf("sudo ran %d times, want 2", e.sudos)
 	}
-	if !strings.Contains(strings.Join(e.sys.Log(), "\n"), "systemctl enable --now seatd.service") {
+	if !strings.Contains(strings.Join(e.sys.Log(), "\n"), "systemctl enable --now -- seatd.service") {
 		t.Error("units with now = true must be started")
 	}
 
@@ -1043,7 +1043,7 @@ func TestAdoptMarksExplicit(t *testing.T) {
 	if got := e.sys.Deps(); len(got) != 0 {
 		t.Errorf("deps = %v", got)
 	}
-	if e.count("pacman -D --asexplicit applet foot") != 1 || e.count("pacman -D") != 1 {
+	if e.count("pacman -D --asexplicit -- applet foot") != 1 || e.count("pacman -D") != 1 {
 		t.Errorf("log:\n%s", strings.Join(e.sys.Log(), "\n"))
 	}
 	must(t, e.run("plan"))
@@ -1094,7 +1094,7 @@ func TestAdoptReadsTheUserStateDir(t *testing.T) {
 	e.sys.SetDeps("applet", "foot") // applet: recorded for a, so not taken over
 
 	must(t, e.run("on", "-y", "b"))
-	if e.count("pacman -D --asexplicit foot") != 1 {
+	if e.count("pacman -D --asexplicit -- foot") != 1 {
 		t.Errorf("log:\n%s", strings.Join(e.sys.Log(), "\n"))
 	}
 	contains(t, e.sys.Deps(), "applet")
@@ -1215,8 +1215,8 @@ func TestConflictingPackagesAreReplaced(t *testing.T) {
 			}
 		}
 	}
-	if len(order) != 5 || order[0] != "pacman -Rdd --noconfirm river-classic" || !strings.HasPrefix(order[1], "pacman -S ") ||
-		!strings.HasPrefix(order[2], "makepkg") || order[3] != "pacman -Rdd --noconfirm waylock" || !strings.HasPrefix(order[4], "pacman -U") {
+	if len(order) != 5 || order[0] != "pacman -Rdd --noconfirm -- river-classic" || !strings.HasPrefix(order[1], "pacman -S ") ||
+		!strings.HasPrefix(order[2], "makepkg") || order[3] != "pacman -Rdd --noconfirm -- waylock" || !strings.HasPrefix(order[4], "pacman -U") {
 		t.Errorf("calls:\n%s", strings.Join(order, "\n"))
 	}
 	st := e.state(true)
@@ -4521,6 +4521,99 @@ func TestSystemLayerDigestAndPlanOutputAndOwnBuildStaging(t *testing.T) {
 		must(t, os.Symlink(outside, matches[0]))
 		if err := e.run("on", "-y", "m"); err == nil || !strings.Contains(err.Error(), "staging foo") {
 			t.Fatalf("on m with symlinked cached archive = %v, want staging refusal", err)
+		}
+	})
+}
+
+func TestExecSystemHardening(t *testing.T) {
+	t.Run("root env scrub allowlist", func(t *testing.T) {
+		env := map[string]string{
+			"SUDO_USER":         "alice",
+			"SUDO_UID":          "1000",
+			"SUDO_GID":          "1000",
+			"TERM":              "xterm-256color",
+			"LANG":              "en_US.UTF-8",
+			"LC_TIME":           "C",
+			"TZ":                "UTC",
+			"NO_COLOR":          "1",
+			"PATH":              "/tmp/evil:/usr/bin",
+			"HOME":              "/home/alice",
+			"TMPDIR":            "/tmp/evil",
+			"APT_CONFIG":        "/tmp/evil.conf",
+			"DPKG_ROOT":         "/tmp/evil",
+			"SYSTEMD_UNIT_PATH": "/tmp/evil",
+			"LD_PRELOAD":        "/tmp/evil.so",
+			"BASH_ENV":          "/tmp/evil.sh",
+		}
+		var list []string
+		for k, v := range env {
+			list = append(list, k+"="+v)
+		}
+		scrubRootEnvWith(list,
+			func(k, v string) error { env[k] = v; return nil },
+			func(k string) error { delete(env, k); return nil },
+		)
+		for _, want := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "LC_TIME", "TZ", "NO_COLOR"} {
+			if _, ok := env[want]; !ok {
+				t.Errorf("expected %s to be preserved", want)
+			}
+		}
+		if env["PATH"] != rootPath {
+			t.Errorf("PATH = %q, want %q", env["PATH"], rootPath)
+		}
+		if env["HOME"] != "/root" {
+			t.Errorf("HOME = %q, want /root", env["HOME"])
+		}
+		for _, drop := range []string{"TMPDIR", "APT_CONFIG", "DPKG_ROOT", "SYSTEMD_UNIT_PATH", "LD_PRELOAD", "BASH_ENV"} {
+			if _, ok := env[drop]; ok {
+				t.Errorf("expected %s to be unset", drop)
+			}
+		}
+	})
+
+	t.Run("exec-system -mv validates module and paths", func(t *testing.T) {
+		e := newEnv(t)
+		oldDir := e.module("old", "[packages]\npacman = [\"htop\"]\n", nil)
+		e.module("taken", "", nil)
+		must(t, e.run("on", "-y", "old"))
+		cfg := filepath.Join(e.home, ".config/arcus")
+		goodNew := filepath.Join(filepath.Dir(oldDir), "fresh")
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"rename machine", []string{"machine", "fresh", oldDir, goodNew}},
+			{"rename to machine", []string{"old", "machine", oldDir, filepath.Join(filepath.Dir(oldDir), "machine")}},
+			{"unknown module", []string{"ghost", "fresh", oldDir, goodNew}},
+			{"existing destination", []string{"old", "taken", oldDir, filepath.Join(filepath.Dir(oldDir), "taken")}},
+			{"wrong oldDir", []string{"old", "fresh", "/tmp/other/old", "/tmp/other/fresh"}},
+			{"wrong newDir", []string{"old", "fresh", oldDir, "/tmp/other/fresh"}},
+			{"relative path", []string{"old", "fresh", "old", "fresh"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := e.app("").sudo(append([]string{"-mv", "-home", e.home, "-config", cfg, "--"}, tc.args...))
+				if err == nil {
+					t.Fatalf("%s: expected refusal", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("doctor notes user-writable binary without failing", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("a", "", nil)
+		must(t, e.run("on", "-y", "a"))
+		bin := filepath.Join(t.TempDir(), "arcus")
+		must(t, os.WriteFile(bin, []byte("bin"), 0o755))
+		e.exe = bin
+		e.out.Reset()
+		must(t, e.run("doctor"))
+		if !strings.Contains(e.out.String(), "is writable by the current user") {
+			t.Fatalf("expected writable-binary note:\n%s", e.out.String())
+		}
+		if !strings.Contains(e.out.String(), "No problems found.") {
+			t.Fatalf("writable-binary note must not fail doctor:\n%s", e.out.String())
 		}
 	})
 }

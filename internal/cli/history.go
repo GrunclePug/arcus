@@ -155,9 +155,7 @@ func subjectOf(args []string) string {
 }
 
 // snapshot reads what the history records: the host file, both halves'
-// state and ledgers, and the machine module's manifest. The system half
-// and the machine module are read under the system half's shared lock, so
-// they are one consistent set.
+// state and ledgers, and the machine module's manifest.
 func (a *app) snapshot() (map[string][]byte, error) {
 	files := map[string][]byte{}
 	if err := readInto(files, "host.toml", a.paths.HostFile()); err != nil {
@@ -166,34 +164,13 @@ func (a *app) snapshot() (map[string][]byte, error) {
 	if err := a.readHalf(files, a.userHalf(), ""); err != nil {
 		return nil, err
 	}
-	sh := a.systemHalf()
-	lockFile := filepath.Join(sh.dir, ".lock")
-	for {
-		_, err := os.Stat(lockFile)
-		existed := err == nil
-		system := map[string][]byte{}
-		if err := func() error {
-			lock, err := sh.lock(false)
-			if err != nil {
-				return err
-			}
-			defer lock.Release()
-			if err := a.readHalf(system, sh, "system/"); err != nil {
-				return err
-			}
-			return readInto(system, "machine/module.toml", filepath.Join(a.paths.Machine, machine.Name, "module.toml"))
-		}(); err != nil {
-			return nil, err
-		}
-		// Without a lock file the shared lock is a no-op: if root created
-		// one meanwhile, it may have been writing, so read again under it.
-		if _, err := os.Stat(lockFile); existed || err != nil {
-			for k, v := range system {
-				files[k] = v
-			}
-			return files, nil
-		}
+	if err := a.readHalf(files, a.systemHalf(), "system/"); err != nil {
+		return nil, err
 	}
+	if err := readInto(files, "machine/module.toml", filepath.Join(a.paths.Machine, machine.Name, "module.toml")); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 // readHalf reads a half's state and the ledgers it lists.

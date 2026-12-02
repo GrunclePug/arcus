@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/grunclepug/arcus/internal/config"
+	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/state"
@@ -118,7 +119,30 @@ func (a *app) execSystem(args []string) error {
 		if fs.NArg() != 4 {
 			return errors.New("exec-system -mv: want <old> <new> <old dir> <new dir>")
 		}
-		return a.renameHalf(h, fs.Arg(0), fs.Arg(1), fs.Arg(2), fs.Arg(3))
+		oldName, newName, oldDir, newDir := fs.Arg(0), fs.Arg(1), fs.Arg(2), fs.Arg(3)
+		for _, name := range []string{oldName, newName} {
+			if err := module.ValidateName(name); err != nil {
+				return err
+			}
+			if name == machine.Name {
+				return fmt.Errorf("exec-system -mv: %q is the machine module and cannot be renamed", name)
+			}
+		}
+		m := a.modules[oldName]
+		if m == nil {
+			return fmt.Errorf("exec-system -mv: unknown module %q", oldName)
+		}
+		if filepath.Dir(m.Dir) == a.paths.Machine {
+			return fmt.Errorf("exec-system -mv: %q is under the machine module directory", oldName)
+		}
+		if a.modules[newName] != nil || a.profiles[newName] != nil {
+			return fmt.Errorf("exec-system -mv: %q already exists", newName)
+		}
+		wantNewDir := filepath.Join(filepath.Dir(m.Dir), newName)
+		if oldDir != m.Dir || newDir != wantNewDir {
+			return fmt.Errorf("exec-system -mv: paths (%q -> %q) do not match module %q (%q -> %q)", oldDir, newDir, oldName, m.Dir, wantNewDir)
+		}
+		return a.renameHalf(h, oldName, newName, oldDir, newDir)
 	}
 
 	in, err := a.input(fs.Args())
@@ -181,6 +205,17 @@ func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error
 		if err := module.ValidateName(name); err != nil {
 			return err
 		}
+		if name == machine.Name {
+			return fmt.Errorf("%q is the machine module and cannot be renamed", name)
+		}
+	}
+	for _, dir := range []string{oldDir, newDir} {
+		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+			return fmt.Errorf("invalid module directory %q", dir)
+		}
+	}
+	if newDir != filepath.Join(filepath.Dir(oldDir), newName) {
+		return fmt.Errorf("new directory %q does not match %q in %q", newDir, newName, filepath.Dir(oldDir))
 	}
 	st, err := h.loadState()
 	if err != nil {

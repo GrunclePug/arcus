@@ -828,17 +828,12 @@ func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 	return p, err == nil, err
 }
 
-// plan computes the steps of both halves. The system half is read under a
-// shared lock, which is released again before any root step runs. note, if
+// plan computes the steps of both halves. The system half is read without a
+// lock; root re-plans under the exclusive system lock before acting. note, if
 // not nil, receives what the user plan leaves alone that is worth saying,
 // as plan.Half.Note describes.
 func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 	sh := a.systemHalf()
-	lock, err := sh.lock(false)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Release()
 
 	us, err := a.situation(in, a.userHalf(), nil)
 	if err != nil {

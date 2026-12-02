@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/layer"
@@ -130,13 +131,13 @@ func (a *app) cmdDoctor(args []string) error {
 	}
 	userLeft := ur.issues
 	if o.fix && ur.repairable > 0 {
-		userLeft = a.auditHalf(uh, io.Discard, false).issues // under the lock held
+		userLeft = a.auditHalf(uh, io.Discard).issues // under the lock held
 	}
 
 	// The system half is checked read-only first; sudo is only asked for
 	// when there is something to repair.
 	var buf bytes.Buffer
-	sr := a.auditHalf(a.systemHalf(), &buf, true)
+	sr := a.auditHalf(a.systemHalf(), &buf)
 	systemLeft, systemFixed, sudoFailed := sr.issues, 0, false
 	if o.fix && sr.repairable > 0 {
 		err := a.begin()
@@ -148,7 +149,7 @@ func (a *app) cmdDoctor(args []string) error {
 			fmt.Fprintf(a.stdout, "    → system repairs incomplete: %v\n", err)
 		}
 		var after bytes.Buffer
-		systemLeft = a.auditHalf(a.systemHalf(), &after, true).issues
+		systemLeft = a.auditHalf(a.systemHalf(), &after).issues
 		if systemLeft > 0 {
 			fmt.Fprint(a.stdout, strings.Replace(after.String(), "System half:", "System half, what is left:", 1))
 		}
@@ -185,19 +186,10 @@ func (a *app) cmdDoctor(args []string) error {
 	}
 }
 
-// auditHalf checks a half read-only into w, under its shared lock when
-// lock is set.
-func (a *app) auditHalf(h *half, w io.Writer, lock bool) *report {
+// auditHalf checks a half read-only into w.
+func (a *app) auditHalf(h *half, w io.Writer) *report {
 	r := &report{w: w}
 	fmt.Fprintf(w, "%s half:\n", strings.ToUpper(h.name[:1])+h.name[1:])
-	if lock {
-		l, err := h.lock(false)
-		if err != nil {
-			r.problem("%v", err)
-			return r
-		}
-		defer l.Release()
-	}
 	if st, err := h.loadState(); err != nil {
 		r.problem("%v", err)
 	} else {
@@ -302,6 +294,25 @@ func (a *app) doctorMachine(o *opts, r *report) {
 	}
 	a.doctorDanglingUnitLinks(r)
 	a.doctorApprovals(r)
+	a.doctorBinary(r)
+}
+
+// doctorBinary notes when the running arcus binary or its parent directory is
+// writable by the current non-root user.
+func (a *app) doctorBinary(r *report) {
+	if a.euid == 0 || a.exe == nil {
+		return
+	}
+	exe, err := a.exe()
+	if err != nil || exe == "" {
+		return
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil && real != "" {
+		exe = real
+	}
+	if syscall.Access(exe, accessW) == nil || syscall.Access(filepath.Dir(exe), accessW) == nil {
+		r.note("arcus binary %s (or its directory) is writable by the current user; install it root-owned in /usr/local/bin", exe)
+	}
 }
 
 // doctorDanglingUnitLinks reports broken systemd enablement symlinks in the
@@ -587,6 +598,9 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		l, err := h.layer.LoadLedger(name)
 		if err != nil {
 			r.problem("%v", err)
+			continue
+		}
+		if l == nil {
 			continue
 		}
 		switch on := slices.Contains(st.Modules, name); {

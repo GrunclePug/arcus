@@ -17,23 +17,31 @@ type Lock struct {
 }
 
 // AcquireLock takes the lock without blocking. Read-only commands pass
-// exclusive=false so that several of them may run at once. A shared lock
-// opens the file read-only, so the user can take one on the system half's
-// root-owned lock file; if that file doesn't exist yet, there is no state to
-// protect and the returned lock is a no-op.
+// exclusive=false so that several of them may run at once. Lock files are
+// owner-only (0600); if a shared lock's file doesn't exist yet, there is no
+// state to protect and the returned lock is a no-op.
 func AcquireLock(path string, exclusive bool) (*Lock, error) {
 	var f *os.File
 	var err error
 	if exclusive {
-		f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+		f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	} else {
-		f, err = os.Open(path)
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if errors.Is(err, iofs.ErrNotExist) {
 			return &Lock{}, nil
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("opening lock file: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("inspecting lock file %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("lock file %s is not a regular file", path)
 	}
 
 	how := syscall.LOCK_SH
@@ -46,6 +54,12 @@ func AcquireLock(path string, exclusive bool) (*Lock, error) {
 			return nil, fmt.Errorf("another arcus process is running (lock %s is held)", path)
 		}
 		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+	if exclusive && info.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("tightening lock file %s mode: %w", path, err)
+		}
 	}
 	return &Lock{f: f}, nil
 }

@@ -88,8 +88,32 @@ type app struct {
 	recreateHost bool // rollback: the host file is missing and is saved anyway
 }
 
+const rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+func keepRootEnv(name string) bool {
+	switch name {
+	case "SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "TZ", "NO_COLOR":
+		return true
+	}
+	return strings.HasPrefix(name, "LC_")
+}
+
+func scrubRootEnvWith(environ []string, setenv func(string, string) error, unsetenv func(string) error) {
+	for _, kv := range environ {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || !keepRootEnv(name) {
+			_ = unsetenv(name)
+		}
+	}
+	_ = setenv("PATH", rootPath)
+	_ = setenv("HOME", "/root")
+}
+
 // Run runs one arcus command; version is the running arcus's.
 func Run(ctx context.Context, version string, args []string) error {
+	if len(args) > 0 && args[0] == "exec-system" && os.Geteuid() == 0 {
+		scrubRootEnvWith(os.Environ(), os.Setenv, os.Unsetenv)
+	}
 	a := &app{
 		ctx:   ctx,
 		stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
@@ -256,7 +280,13 @@ func (h *half) statePath() string { return filepath.Join(h.dir, "state.json") }
 func (h *half) loadState() (*state.State, error) { return state.Load(h.statePath()) }
 
 // lock takes the half's lock. An exclusive lock creates the state directory.
+// The system half's lock is root-only (0600), so unprivileged reads skip it:
+// state and ledgers are atomically replaced, and root re-plans under the
+// exclusive lock before mutating anything.
 func (h *half) lock(exclusive bool) (*state.Lock, error) {
+	if h.name == "system" && !exclusive {
+		return &state.Lock{}, nil
+	}
 	if exclusive {
 		if err := os.MkdirAll(h.dir, 0o755); err != nil {
 			return nil, fmt.Errorf("creating %s: %w", h.dir, err)
@@ -335,7 +365,11 @@ func (a *app) execSudo(args []string) error {
 	if err != nil {
 		return fmt.Errorf("locating the arcus binary: %w", err)
 	}
-	cmd := exec.Command("sudo", append([]string{"--", exe, "exec-system"}, args...)...)
+	sudoBin := "sudo"
+	if _, err := os.Stat("/usr/bin/sudo"); err == nil {
+		sudoBin = "/usr/bin/sudo"
+	}
+	cmd := exec.Command(sudoBin, append([]string{"--", exe, "exec-system"}, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin, a.stdout, a.stderr
 	return cmd.Run()
 }

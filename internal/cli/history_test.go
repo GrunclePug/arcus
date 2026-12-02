@@ -197,24 +197,33 @@ func (s *stdinThatLocks) Read(p []byte) (int, error) {
 	return s.r.Read(p)
 }
 
-func TestBusySystemLockSkipsTheEntryAndTheNextRecordsIt(t *testing.T) {
+func TestSystemLockIsOwnerOnlyAndDoesNotBlockUnprivilegedReads(t *testing.T) {
 	e := histEnv(t)
 	e.module("a", "", map[string]string{"home/.a": "a"})
-	e.module("b", "", map[string]string{"home/.b": "b"})
 	e.module("s", "[packages]\npacman = [\"s\"]\n", nil)
-	must(t, e.run("on", "-y", "s")) // the system lock file exists
-	in := &stdinThatLocks{path: filepath.Join(e.root, "var/lib/arcus/.lock"), r: strings.NewReader("y\n")}
+	must(t, e.run("on", "-y", "s")) // creates the system lock file
+
+	lockPath := filepath.Join(e.root, "var/lib/arcus/.lock")
+	info, err := os.Stat(lockPath)
+	must(t, err)
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("system lock mode = %o, want 0600", perm)
+	}
+
+	// Holding an exclusive lock on the system half must not block unprivileged
+	// plan, doctor, or user-only operations and their history snapshots.
+	in := &stdinThatLocks{path: lockPath, r: strings.NewReader("y\n")}
 	a := e.app("")
 	a.stdin = in
 	e.out.Reset()
 	must(t, a.run([]string{"on", "a"}))
-	in.lock.Release()
-	if !strings.Contains(e.out.String(), "this command isn't recorded") {
-		t.Errorf("no warning:\n%s", e.out.String())
+	defer in.lock.Release()
+	if strings.Contains(e.out.String(), "this command isn't recorded") {
+		t.Errorf("unexpected history skip:\n%s", e.out.String())
 	}
-	e.wantSubjects("on -y s")
-	must(t, e.run("on", "-y", "b"))
-	e.wantSubjects("on -y b", "unrecorded changes", "on -y s")
+	e.wantSubjects("on a", "on -y s")
+	must(t, e.run("plan"))
+	must(t, e.run("doctor"))
 }
 
 func TestRollback(t *testing.T) {

@@ -240,6 +240,9 @@ func (s *Stacker) DanglingBackups() (dangling, foreignAsides []string, err error
 		if err != nil {
 			return nil, nil, err
 		}
+		if l == nil {
+			continue
+		}
 		for _, e := range l.Entries {
 			ledgerHosts = append(ledgerHosts, e.Host)
 			if e.Backup != "" {
