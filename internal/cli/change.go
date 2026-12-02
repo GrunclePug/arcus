@@ -350,7 +350,7 @@ func (a *app) present(kind string) (map[string]bool, error) {
 	case state.Groups:
 		return system.Groups(a.user)
 	case state.HomeDirs:
-		return a.homeDirs()
+		return a.homeDirs(true)
 	case state.HomeLinks:
 		return a.homeLinks()
 	case state.HomeAppImages:
@@ -362,8 +362,10 @@ func (a *app) present(kind string) (map[string]bool, error) {
 }
 
 // homeDirs reports which of the home directories that a module lists or
-// the user half records exist.
-func (a *app) homeDirs() (map[string]bool, error) {
+// the user half records exist. follow uses Stat (so symlinked directories
+// count as present for additions); !follow uses Lstat (real directories only,
+// for removals).
+func (a *app) homeDirs(follow bool) (map[string]bool, error) {
 	st, err := a.userHalf().loadState()
 	if err != nil {
 		return nil, err
@@ -376,8 +378,12 @@ func (a *app) homeDirs() (map[string]bool, error) {
 		names = append(names, owned...)
 	}
 	present := map[string]bool{}
+	stat := os.Lstat
+	if follow {
+		stat = os.Stat
+	}
 	for _, n := range names {
-		if info, err := os.Stat(filepath.Join(a.paths.Home, n)); err == nil && info.IsDir() {
+		if info, err := stat(filepath.Join(a.paths.Home, n)); err == nil && info.IsDir() {
 			present[n] = true
 		}
 	}
@@ -423,6 +429,9 @@ func (a *app) presentForRemoval(kind string) (map[string]bool, error) {
 		}
 		maps.Copy(direct, indirectAny)
 		return direct, nil
+	}
+	if kind == state.HomeDirs {
+		return a.homeDirs(false)
 	}
 	return a.present(kind)
 }
@@ -502,6 +511,11 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 			return plan.Half{}, err
 		}
 		*q.into = m
+	}
+	if h.name == "user" && needs(in, st, state.HomeDirs) {
+		if s.RealDirs, err = a.homeDirs(false); err != nil {
+			return plan.Half{}, err
+		}
 	}
 	unitKind, user := state.UserUnits, true
 	if h.name == "system" {
@@ -1285,8 +1299,14 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 			}
 		}
 	case plan.Mkdir:
+		uh := a.userHalf()
 		for _, d := range all {
-			if runErr = os.MkdirAll(filepath.Join(a.paths.Home, d), 0o755); runErr != nil {
+			host := filepath.Join(a.paths.Home, d)
+			if uh.layer.OwnData(host) {
+				runErr = fmt.Errorf("~/%s: refusing to place a directory inside arcus's own data", d)
+				break
+			}
+			if runErr = os.MkdirAll(host, 0o755); runErr != nil {
 				break
 			}
 		}
@@ -1425,10 +1445,15 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		}
 	case plan.Unlink:
 		// Only links that still point at their target go; anything else
-		// there now is the user's.
+		// there now is the user's. Unsafe legacy records inside OwnData are
+		// skipped so off forgets them without touching protected files.
+		uh := a.userHalf()
 		for _, n := range want {
 			p, target, _ := module.SplitLink(n)
 			host := filepath.Join(a.paths.Home, p)
+			if uh.layer.OwnData(host) {
+				continue
+			}
 			if got, rerr := os.Readlink(host); rerr == nil && got == filepath.Join(a.paths.Home, target) {
 				if err = os.Remove(host); err != nil {
 					break
@@ -1453,9 +1478,19 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 			}
 		}
 	case plan.Rmdir:
-		// Only empty ones go; a directory with files in it is left alone.
+		// Only empty real directories go; non-empty directories, files,
+		// symlinks, and unsafe legacy OwnData records are left alone.
+		uh := a.userHalf()
 		for _, d := range want {
-			if rmErr := os.Remove(filepath.Join(a.paths.Home, d)); rmErr != nil && !errors.Is(rmErr, syscall.ENOTEMPTY) && !errors.Is(rmErr, syscall.EEXIST) {
+			host := filepath.Join(a.paths.Home, d)
+			if uh.layer.OwnData(host) {
+				continue
+			}
+			if rmErr := syscall.Rmdir(host); rmErr != nil &&
+				!errors.Is(rmErr, syscall.ENOTEMPTY) &&
+				!errors.Is(rmErr, syscall.EEXIST) &&
+				!errors.Is(rmErr, syscall.ENOENT) &&
+				!errors.Is(rmErr, syscall.ENOTDIR) {
 				err = rmErr
 				break
 			}
@@ -1549,7 +1584,11 @@ func (a *app) link(name string) error {
 		return fmt.Errorf("bad link %q", name)
 	}
 	host := filepath.Join(a.paths.Home, p)
-	mods, err := a.userHalf().layer.LedgerCollisions(host, nil)
+	uh := a.userHalf()
+	if uh.layer.OwnData(host) {
+		return fmt.Errorf("~/%s: refusing to place a link inside arcus's own data", p)
+	}
+	mods, err := uh.layer.LedgerCollisions(host, nil)
 	if err != nil {
 		return err
 	}

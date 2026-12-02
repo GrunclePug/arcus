@@ -51,6 +51,12 @@ type Stacker struct {
 	StateDir string
 	// Dirs maps every known module name to its directory.
 	Dirs map[string]string
+	// ProtectedDirs are additional directories (beyond StateDir and Dirs)
+	// that no module may deploy into.
+	ProtectedDirs []string
+	// ProtectedFiles are files (such as the running binary) that no module
+	// may deploy over or replace via an ancestor.
+	ProtectedFiles []string
 	// MachineDir is the root-owned machine-local module directory (such as
 	// /etc/arcus/modules), exempt from SourceReadable when matched by resolved
 	// directory identity.
@@ -175,8 +181,21 @@ func resolveHost(host, clearedDir string, fn func(string) string) string {
 func (s *Stacker) ownDataWithCleared(host, clearedDir string) bool {
 	// The parent only: a deployed file is itself a link into a module.
 	real := resolveHost(host, clearedDir, resolved)
-	for _, dir := range append([]string{s.StateDir}, slices.Collect(maps.Values(s.Dirs))...) {
+	dirs := slices.Concat([]string{s.StateDir}, s.ProtectedDirs, slices.Collect(maps.Values(s.Dirs)))
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
 		if isWithin(host, dir) || isWithin(real, resolved(dir)) {
+			return true
+		}
+	}
+	for _, file := range s.ProtectedFiles {
+		if file == "" {
+			continue
+		}
+		rf := resolved(file)
+		if isWithin(host, file) || isWithin(file, host) || isWithin(real, rf) || isWithin(rf, real) {
 			return true
 		}
 	}

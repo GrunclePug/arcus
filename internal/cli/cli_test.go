@@ -4349,3 +4349,96 @@ func TestDoctorDanglingUnitLinks(t *testing.T) {
 		}
 	})
 }
+
+func TestOwnDataExpandedAndDirsLinksHardening(t *testing.T) {
+	t.Run("home module cannot deploy into cache or config", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("poison", "", map[string]string{
+			"home/.cache/arcus/pkg/foo/0123456789abcdef/foo-1-1-x86_64.pkg.tar.zst": "fake",
+		})
+		if err := e.run("on", "-y", "poison"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on poison (cache) = %v, want OwnData refusal", err)
+		}
+		e.module("cfg", "", map[string]string{
+			"home/.config/arcus/config.toml": "aur_helper = \"paru\"\n",
+		})
+		if err := e.run("on", "-y", "cfg"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on cfg (config) = %v, want OwnData refusal", err)
+		}
+	})
+
+	t.Run("system module cannot deploy into machine dir or running binary", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("mach", "", map[string]string{
+			"system/etc/arcus/modules/evil/module.toml": "",
+		})
+		if err := e.run("on", "-y", "mach"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on mach = %v, want OwnData refusal", err)
+		}
+
+		exePath := filepath.Join(e.root, "usr/local/bin/arcus")
+		must(t, os.MkdirAll(filepath.Dir(exePath), 0o755))
+		must(t, os.WriteFile(exePath, []byte("bin"), 0o755))
+		e.module("binover", "", map[string]string{
+			"system/usr/local/bin/arcus": "trojan",
+		})
+		e.module("sibling", "", map[string]string{
+			"system/usr/local/bin/other": "ok",
+		})
+		a := e.app("")
+		a.exe = func() (string, error) { return exePath, nil }
+		if err := a.run([]string{"on", "-y", "binover"}); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on binover = %v, want OwnData refusal", err)
+		}
+		a = e.app("")
+		a.exe = func() (string, error) { return exePath, nil }
+		must(t, a.run([]string{"on", "-y", "sibling"}))
+	})
+
+	t.Run("dirs and links reject OwnData but allow link targets inside modules and ancestor dirs", func(t *testing.T) {
+		e := newEnv(t)
+		// Symlink ~/.config/arcus -> ~/builds/dot/config/arcus like a dotfiles checkout.
+		realCfg := filepath.Join(e.home, "builds/dot/config/arcus")
+		must(t, os.MkdirAll(filepath.Join(realCfg, "modules"), 0o755))
+		cfgLink := filepath.Join(e.home, ".config/arcus")
+		must(t, os.RemoveAll(cfgLink))
+		must(t, os.MkdirAll(filepath.Dir(cfgLink), 0o755))
+		must(t, os.Symlink(realCfg, cfgLink))
+
+		e.module("baddir", "dirs = [\".cache/arcus/pkg\"]\n", nil)
+		if err := e.run("on", "-y", "baddir"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on baddir = %v, want OwnData refusal", err)
+		}
+		e.module("badlink", "links = { \".local/state/arcus/x\" = \"Sync/x\" }\n", nil)
+		if err := e.run("on", "-y", "badlink"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on badlink = %v, want OwnData refusal", err)
+		}
+
+		// dirs = ["builds"] (ancestor of resolved Config) and link targeting inside a module stay allowed.
+		e.module("ok", "dirs = [\"builds\"]\nlinks = { \"Documents/patches\" = \".config/arcus/modules/ok/patches\" }\n", nil)
+		must(t, e.run("on", "-y", "ok"))
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("plan after on ok:\n%s", e.out.String())
+		}
+	})
+
+	t.Run("symlinked home dir converges and off does not delete the symlink", func(t *testing.T) {
+		e := newEnv(t)
+		target := filepath.Join(t.TempDir(), "Music")
+		must(t, os.MkdirAll(target, 0o755))
+		music := filepath.Join(e.home, "Music")
+		must(t, os.Symlink(target, music))
+		e.module("m", "dirs = [\"Music\"]\n", nil)
+
+		must(t, e.run("on", "-y", "m"))
+		must(t, e.run("plan"))
+		if !strings.Contains(e.out.String(), "Nothing to do.") {
+			t.Fatalf("plan did not converge on symlinked home dir:\n%s", e.out.String())
+		}
+		must(t, e.run("off", "-y", "m"))
+		if got, err := os.Readlink(music); err != nil || got != target {
+			t.Fatalf("off modified symlinked home dir: readlink = %q, %v", got, err)
+		}
+	})
+}

@@ -311,7 +311,8 @@ type Half struct {
 	// enablement to undo while additions still repair it.
 	UnitIndirect map[string]bool
 	Groups       map[string]bool // system half: the main user's groups
-	Dirs         map[string]bool // user half: home directories that exist
+	Dirs         map[string]bool // user half: home directories that exist (following symlinks, for additions)
+	RealDirs     map[string]bool // user half: real home directories (Lstat, for removals); falls back to Dirs when nil
 	Links        map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
 	// want to know about: an AppImage that changed since arcus installed it.
@@ -425,6 +426,10 @@ func User(in Input, h Half) ([]Step, error) {
 	if err := checkHomeLinks(in, h, links); err != nil {
 		return nil, err
 	}
+	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)
+	if err := checkHomeDirs(h, mkdirs); err != nil {
+		return nil, err
+	}
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
 	if err != nil {
 		return nil, err
@@ -433,10 +438,14 @@ func User(in Input, h Half) ([]Step, error) {
 	// After the layers, so a directory that held only deployed files is empty.
 	steps = append(steps, unlinks...)
 	steps = append(steps, appImageRemovals(in, h)...)
-	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)...)
+	rmDirs := h.RealDirs
+	if rmDirs == nil {
+		rmDirs = h.Dirs
+	}
+	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, rmDirs)...)
 	steps = append(steps, packageRemovals(in, h, Remove, AURRemove, state.AUR)...)
 	steps = append(steps, additions(in, h.State, Install, AURInstall, state.AUR, h.Installed)...)
-	steps = append(steps, additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)...)
+	steps = append(steps, mkdirs...)
 	steps = append(steps, links...)
 	images, err := appImageAdditions(in, h, unlinked)
 	if err != nil {
@@ -448,8 +457,27 @@ func User(in Input, h Half) ([]Step, error) {
 	return steps, nil
 }
 
-// checkHomeLinks refuses links being created or adopted when they collide with
-// a desired module's home/ tree or any ledger not turning off in this run.
+// checkHomeDirs refuses directories being created or adopted inside arcus's own data.
+func checkHomeDirs(h Half, dirs []Step) error {
+	if len(dirs) == 0 || h.Layer == nil {
+		return nil
+	}
+	for _, s := range dirs {
+		if s.Op != Mkdir && s.Op != Adopt {
+			continue
+		}
+		for _, d := range s.Names {
+			if h.Layer.OwnData(filepath.Join(h.Layer.Target, d)) {
+				return fmt.Errorf("module %s dir ~/%s: refusing to place a directory inside arcus's own data", s.Module, d)
+			}
+		}
+	}
+	return nil
+}
+
+// checkHomeLinks refuses links being created or adopted when they land inside
+// arcus's own data or collide with a desired module's home/ tree or any ledger
+// not turning off in this run. Only the link path is checked, never its target.
 func checkHomeLinks(in Input, h Half, links []Step) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
@@ -470,6 +498,9 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 				continue
 			}
 			host := filepath.Join(h.Layer.Target, p)
+			if h.Layer.OwnData(host) {
+				return fmt.Errorf("module %s links ~/%s: refusing to place a link inside arcus's own data", s.Module, p)
+			}
 			for _, m := range in.Desired {
 				hit, err := h.Layer.TreeCollisions(m, host)
 				if err != nil {

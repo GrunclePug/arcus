@@ -274,6 +274,10 @@ func (a *app) dirs() map[string]string {
 
 func (a *app) userHalf() *half {
 	st := layer.NewHome(a.paths.Home, a.paths.UserState, a.dirs())
+	st.ProtectedDirs = []string{a.paths.Config, a.paths.Cache}
+	if a.cfg != nil {
+		st.ProtectedDirs = append(st.ProtectedDirs, a.paths.ModuleDirs(a.cfg)...)
+	}
 	st.CopyDirs = []string{
 		filepath.Join(a.xdg("XDG_CONFIG_HOME", ".config"), "systemd/user"),
 		filepath.Join(a.xdg("XDG_DATA_HOME", ".local/share"), "systemd/user"),
@@ -290,6 +294,18 @@ func (a *app) userHalf() *half {
 
 func (a *app) systemHalf() *half {
 	st := layer.NewSystem(a.root, a.paths.SystemState, a.dirs())
+	st.ProtectedDirs = []string{a.paths.Machine}
+	if a.cfg != nil {
+		st.ProtectedDirs = append(st.ProtectedDirs, a.paths.ModuleDirs(a.cfg)...)
+	}
+	if a.exe != nil {
+		if exe, err := a.exe(); err == nil && exe != "" {
+			st.ProtectedFiles = append(st.ProtectedFiles, exe)
+			if real, err := filepath.EvalSymlinks(exe); err == nil && real != "" && real != exe {
+				st.ProtectedFiles = append(st.ProtectedFiles, real)
+			}
+		}
+	}
 	st.MachineDir = a.paths.Machine
 	if a.euid == 0 && a.sudoUID > 0 {
 		wantUID := a.sudoUID
