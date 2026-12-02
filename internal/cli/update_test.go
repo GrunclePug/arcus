@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 // releaseServer serves a latest release tag with an arcus binary and its
@@ -143,4 +145,103 @@ func TestDoctorVersion(t *testing.T) {
 	if strings.Contains(e.out.String(), "is out") {
 		t.Errorf("doctor offline:\n%s", e.out.String())
 	}
+}
+
+func TestUpdateHardening(t *testing.T) {
+	t.Run("rejects redirect to non-HTTPS URL", func(t *testing.T) {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "plain")
+		}))
+		defer plain.Close()
+
+		var tlsSrv *httptest.Server
+		tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+"/arcus", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		saved := updateClient
+		updateClient = newUpdateClient(tlsSrv.Client().Transport)
+		t.Cleanup(func() { updateClient = saved })
+
+		e := updateEnv(t, "0.1.0", nil)
+		e.releases = tlsSrv.URL + "/latest"
+		if err := e.run("update", "-y"); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Fatalf("update across HTTPS->HTTP redirect = %v, want non-HTTPS refusal", err)
+		}
+	})
+
+	t.Run("rejects non-HTTPS asset URL under HTTPS releases", func(t *testing.T) {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "new")
+		}))
+		defer plain.Close()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"tag_name":"v0.2.0","assets":[
+				{"name":"sha256sums.txt","browser_download_url":"%s/sums"},
+				{"name":"arcus","browser_download_url":"%s/arcus"}]}`, plain.URL, plain.URL)
+		}))
+		defer tlsSrv.Close()
+
+		saved := updateClient
+		updateClient = newUpdateClient(tlsSrv.Client().Transport)
+		t.Cleanup(func() { updateClient = saved })
+
+		e := updateEnv(t, "0.1.0", nil)
+		e.releases = tlsSrv.URL + "/latest"
+		if err := e.run("update", "-y"); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Fatalf("update with http asset URL = %v, want non-HTTPS refusal", err)
+		}
+	})
+
+	t.Run("rejects response exceeding size limit", func(t *testing.T) {
+		saved := maxUpdateBytes
+		maxUpdateBytes = 4
+		t.Cleanup(func() { maxUpdateBytes = saved })
+
+		e := updateEnv(t, "0.1.0", releaseServer(t, "v0.2.0", "12345", ""))
+		if err := e.run("update", "-y"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized update = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("installUpdate checks hash, symlink, size, and system lock", func(t *testing.T) {
+		e := updateEnv(t, "0.1.0", nil)
+		file := filepath.Join(t.TempDir(), "arcus")
+		must(t, os.WriteFile(file, []byte("newbin"), 0o600))
+		sum := sha256.Sum256([]byte("newbin"))
+		goodHash := hex.EncodeToString(sum[:])
+
+		// Invalid hash rejected.
+		if err := e.app("").sudo([]string{"-update", "-hash", "not-a-hash", file}); err == nil {
+			t.Fatal("expected invalid hash to be refused")
+		}
+
+		// Symlinked file rejected via O_NOFOLLOW.
+		link := filepath.Join(t.TempDir(), "link")
+		must(t, os.Symlink(file, link))
+		if err := e.app("").sudo([]string{"-update", "-hash", goodHash, link}); err == nil {
+			t.Fatal("expected symlinked update file to be refused")
+		}
+
+		// Oversized staged file rejected.
+		saved := maxUpdateBytes
+		maxUpdateBytes = 3
+		err := e.app("").sudo([]string{"-update", "-hash", goodHash, file})
+		maxUpdateBytes = saved
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized staged file = %v, want size limit error", err)
+		}
+
+		// Held exclusive system lock blocks installUpdate.
+		stateDir := filepath.Join(e.root, "var/lib/arcus")
+		must(t, os.MkdirAll(stateDir, 0o755))
+		lock, err := state.AcquireLock(filepath.Join(stateDir, ".lock"), true)
+		must(t, err)
+		defer lock.Release()
+		if err := e.app("").sudo([]string{"-update", "-hash", goodHash, file}); err == nil || !strings.Contains(err.Error(), "another arcus process") {
+			t.Fatalf("installUpdate under held lock = %v, want lock error", err)
+		}
+	})
 }

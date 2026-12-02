@@ -62,8 +62,7 @@ clean:
 # Only the manager is installed; arcus-install runs from the Arch ISO.
 install: bin/arcus
 	@mkdir -p ${DESTDIR}${PREFIX}/bin
-	cp -f bin/arcus ${DESTDIR}${PREFIX}/bin
-	@chmod 755 ${DESTDIR}${PREFIX}/bin/arcus
+	install -m 755 bin/arcus ${DESTDIR}${PREFIX}/bin/arcus
 
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/arcus

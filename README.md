@@ -20,7 +20,7 @@ The project is in early development: until 1.0, commands and file formats may st
 * **Clean on request**: `apply` never touches packages arcus didn't install; `arcus clean` removes the ones no module lists, after showing its plan.
 * **Updates**: from a clone with `make install`, or `arcus update` for the latest release, checksum-verified.
 * **Plan, then act**: every change is shown before it runs, including diffs of changed copied files.
-* **Least privilege**: arcus runs as you and asks sudo only for root steps; the root side refuses unless it recomputes exactly the steps you confirmed.
+* **Least privilege**: arcus runs as you and asks sudo only for root steps; the root side refuses unless it recomputes exactly the steps you confirmed. Modules (which copy files into `/etc` and `/usr/local` and supply packages) and `sudo` access to `arcus` are root-equivalent: only enable modules you trust, and treat the user who runs `arcus` as an administrator.
 * **State history**: every command that changes the machine is recorded in a private git repository, and `arcus rollback` puts the host file back as of any entry and applies it.
 * **Crash-safe**: a write-ahead ledger is fsynced before every file change, Ctrl-C rolls back cleanly, and `arcus doctor -fix` repairs what a power loss leaves behind.
 * **Plain files**: modules, profiles and the host file are TOML with comments; state is readable JSON.
@@ -41,7 +41,9 @@ The project is in early development: until 1.0, commands and file formats may st
 Each release on GitHub has both binaries, static and ready to run, plus `sha256sums.txt`. To install `arcus` on an existing system:
 
 ```sh
-curl -LO https://github.com/grunclepug/arcus/releases/latest/download/arcus
+curl -fsSLO https://github.com/grunclepug/arcus/releases/latest/download/arcus
+curl -fsSLO https://github.com/grunclepug/arcus/releases/latest/download/sha256sums.txt
+sha256sum -c --ignore-missing sha256sums.txt
 sudo install -m 755 arcus /usr/local/bin/arcus
 ```
 

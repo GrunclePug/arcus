@@ -264,3 +264,44 @@ func TestFetchPlacedThenSyncFails(t *testing.T) {
 		t.Errorf("content = %q", data)
 	}
 }
+
+func TestFetchHardening(t *testing.T) {
+	t.Run("rejects redirect to non-HTTPS URL", func(t *testing.T) {
+		plain := httptest.NewServer(body("v1"))
+		defer plain.Close()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+"/a", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		saved := Client
+		Client = newHTTPClient(tlsSrv.Client().Transport)
+		t.Cleanup(func() { Client = saved })
+
+		path := filepath.Join(t.TempDir(), "a.AppImage")
+		placed, err := Fetch(context.Background(), tlsSrv.URL+"/a", sum("v1"), path, "")
+		if placed || err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Fatalf("Fetch across HTTPS->HTTP redirect = %v, %v; want non-HTTPS refusal", placed, err)
+		}
+		if _, err := os.Stat(path + ".arcus-tmp"); !os.IsNotExist(err) {
+			t.Errorf("temp file left behind: %v", err)
+		}
+	})
+
+	t.Run("rejects download exceeding size limit", func(t *testing.T) {
+		savedMax := maxDownloadBytes
+		maxDownloadBytes = 4
+		t.Cleanup(func() { maxDownloadBytes = savedMax })
+
+		url := serve(t, body("12345"))
+		path := filepath.Join(t.TempDir(), "a.AppImage")
+		placed, err := Fetch(context.Background(), url, sum("12345"), path, "")
+		if placed || err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized Fetch = %v, %v; want size limit error", placed, err)
+		}
+		if _, err := os.Stat(path + ".arcus-tmp"); !os.IsNotExist(err) {
+			t.Errorf("temp file left behind: %v", err)
+		}
+	})
+}

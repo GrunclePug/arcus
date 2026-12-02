@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/grunclepug/arcus/internal/atomicfile"
 	"github.com/grunclepug/arcus/internal/module"
@@ -31,8 +33,41 @@ const (
 	Theirs                // recorded, but it changed since: it is the app's or the user's now
 )
 
-// Client downloads AppImages. Tests swap it for their server's client.
-var Client = http.DefaultClient
+var (
+	// Client downloads AppImages. Tests swap it for their server's client.
+	Client = newHTTPClient(nil)
+
+	maxDownloadBytes int64 = 4 << 30
+)
+
+func newHTTPClient(transport http.RoundTripper) *http.Client {
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ForceAttemptHTTP2:     true,
+		}
+	}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: checkHTTPSRedirect,
+	}
+}
+
+func checkHTTPSRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect to non-HTTPS URL %s", req.URL)
+	}
+	return nil
+}
 
 // Decide returns what brings the file at path in line with pin, given rec,
 // the sha256 arcus recorded for it ("" for none). It refuses, with an error,
@@ -191,8 +226,12 @@ func download(ctx context.Context, url string, w io.Writer) (string, error) {
 		return "", errors.New(resp.Status)
 	}
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(w, h), resp.Body); err != nil {
+	n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
 		return "", err
+	}
+	if n > maxDownloadBytes {
+		return "", fmt.Errorf("download exceeds %d bytes", maxDownloadBytes)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
