@@ -64,24 +64,17 @@ func cacheEntry(e Entry) bool {
 // ('c', with or without the ref flag). Lookup or read errors are returned so
 // unreadable files aren't misclassified.
 func isPyc(path string) (bool, error) {
-	info, err := os.Lstat(path)
+	f, info, err := openNoFollow(path)
 	if err != nil {
-		if isAbsent(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if isAbsent(err) {
+		if isAbsent(err) || errors.Is(err, syscall.ELOOP) {
 			return false, nil
 		}
 		return false, err
 	}
 	defer f.Close()
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
 	var h [17]byte
 	if _, err := io.ReadFull(f, h[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -196,12 +189,66 @@ func hashBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func openNoFollow(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// openNoFollowInTree opens rel below tree without following symlinks at tree,
+// any intermediate directory, or the leaf, and without blocking on FIFOs.
+func openNoFollowInTree(tree, rel string) (*os.File, os.FileInfo, error) {
+	clean := filepath.Clean(rel)
+	if clean == "" || clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil, nil, fmt.Errorf("invalid relative path %q in %s", rel, tree)
+	}
+	dirfd, err := syscall.Open(tree, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: tree, Err: err}
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := tree
+	for _, part := range parts[:len(parts)-1] {
+		cur = filepath.Join(cur, part)
+		next, oerr := syscall.Openat(dirfd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		syscall.Close(dirfd)
+		if oerr != nil {
+			return nil, nil, &os.PathError{Op: "open", Path: cur, Err: oerr}
+		}
+		dirfd = next
+	}
+	leaf := parts[len(parts)-1]
+	full := filepath.Join(cur, leaf)
+	fd, err := syscall.Openat(dirfd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	syscall.Close(dirfd)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: full, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), full)
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
 func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, info, err := openNoFollow(path)
 	if err != nil {
 		return "", fmt.Errorf("opening %q: %w", path, err)
 	}
 	defer f.Close()
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", path)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", fmt.Errorf("hashing %q: %w", path, err)
@@ -209,23 +256,22 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// readRegular reads a module file that is about to be copied as root. It
-// refuses symlinks, so a user-writable module can't make root copy a file
-// the user could not read.
-func readRegular(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// readRegular reads a regular file without following a leaf symlink or
+// blocking on a FIFO, returning its content and mode from the same FD.
+func readRegular(path string) ([]byte, os.FileMode, error) {
+	f, info, err := openNoFollow(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
+		return nil, info.Mode(), fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, info.Mode(), err
+	}
+	return data, info.Mode(), nil
 }
 
 // copyMode is the mode a system file is deployed with: 0755 if the module

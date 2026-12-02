@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/history"
@@ -60,6 +61,7 @@ type app struct {
 	root           string // root prefix, "/" outside tests
 	euid           int
 	uid            int  // the real uid: the owner the history must have
+	sudoUID        int  // positive SUDO_UID when parsed in exec-system; 0 when unset
 	history        bool // git is on PATH: the state history is on
 	getenv         func(string) string
 	hostname       func() (string, error)
@@ -287,10 +289,24 @@ func (a *app) userHalf() *half {
 }
 
 func (a *app) systemHalf() *half {
+	st := layer.NewSystem(a.root, a.paths.SystemState, a.dirs())
+	st.MachineDir = a.paths.Machine
+	if a.euid == 0 && a.sudoUID > 0 {
+		wantUID := a.sudoUID
+		st.SourceReadable = func(path string, info os.FileInfo) error {
+			if info.Mode().Perm()&0o004 != 0 {
+				return nil
+			}
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) == wantUID {
+				return nil
+			}
+			return fmt.Errorf("%s: not owned by invoking user (uid %d) or world-readable; fix ownership or permissions before deploying", path, wantUID)
+		}
+	}
 	return &half{
 		name:  "system",
 		dir:   a.paths.SystemState,
-		layer: layer.NewSystem(a.root, a.paths.SystemState, a.dirs()),
+		layer: st,
 		kinds: []string{a.packages.Name(), state.Local, state.SystemUnits, state.Groups},
 	}
 }

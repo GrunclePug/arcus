@@ -34,6 +34,7 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 	var symlinkHits []symlinkHit
 	var entryFindings []string
 	deployed := make(map[string]bool, len(l.Entries))
+	tree := s.tree(module)
 	for i, e := range l.Entries {
 		deployed[e.Src] = true
 		// Below a symlinked parent or obstructed backup dir the deployment
@@ -52,6 +53,22 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 			df, dn := s.auditDeployment(l, i, above)
 			entryFindings = append(entryFindings, df...)
 			notes = append(notes, dn...)
+		}
+		if e.Kind == KindCopy && tree != "" {
+			if rel, rerr := filepath.Rel(tree, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				data, srcMode, serr := s.readSource(tree, rel)
+				switch {
+				case isAbsent(serr):
+					entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s was deleted from the module", e.Host, e.Src))
+				case errors.Is(serr, syscall.ELOOP) || (serr != nil && srcMode != 0 && !srcMode.IsRegular()):
+					entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s is no longer a regular file", e.Host, e.Src))
+				case serr != nil:
+					entryFindings = append(entryFindings, fmt.Sprintf("%s: cannot inspect source %s: %v", e.Host, e.Src, serr))
+				case hashBytes(data) != e.SHA256:
+					entryFindings = append(entryFindings, fmt.Sprintf("%s: source %s changed since deployment", e.Host, e.Src))
+				}
+				continue
+			}
 		}
 		srcInfo, serr := os.Lstat(e.Src)
 		if isAbsent(serr) {
@@ -372,6 +389,7 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		return nil, fmt.Errorf("module %q has no %s ledger; run 'arcus doctor'", module, s.Subdir)
 	}
 
+	treeRoot := s.tree(module)
 	var changes []Change
 	recorded := make(map[string]bool, len(l.Entries))
 	for _, e := range l.Entries {
@@ -383,6 +401,26 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		}
 		relHost, rerr := filepath.Rel(s.Target, e.Host)
 		reservedHost := rerr == nil && hasBackupDirComponent(relHost)
+		if e.Kind == KindCopy && treeRoot != "" {
+			if rel, rerr := filepath.Rel(treeRoot, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				data, srcMode, serr := s.readSource(treeRoot, rel)
+				switch {
+				case isAbsent(serr):
+					changes = append(changes, Change{'-', e.Host, e.Src})
+				case srcMode.IsDir():
+					changes = append(changes, Change{'-', e.Host, e.Src})
+				case reservedHost:
+					return nil, fmt.Errorf("%s: path uses reserved directory %q; rename it", e.Src, BackupDir)
+				case errors.Is(serr, syscall.ELOOP):
+					return nil, fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", e.Src)
+				case serr != nil:
+					return nil, fmt.Errorf("inspecting source %s: %w", e.Src, serr)
+				case hashBytes(data) != e.SHA256 || copyMode(srcMode) != e.Mode:
+					changes = append(changes, Change{'~', e.Host, e.Src})
+				}
+				continue
+			}
+		}
 		info, err := os.Lstat(e.Src)
 		switch {
 		case isAbsent(err):

@@ -2,9 +2,11 @@ package layer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -250,4 +252,78 @@ func TestUnprivilegedSystemPreviewToleratesProtectedDirAndFreedAncestor(t *testi
 			t.Fatalf("Preview failed with freed regular-file ancestor: %v", err)
 		}
 	})
+}
+
+func TestOpenNoFollowInTreeRejectsIntermediateSymlinkAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(outside, "secret"), []byte("top-secret"), 0o600))
+	tree := filepath.Join(dir, "system")
+	must(t, os.MkdirAll(filepath.Join(tree, "etc"), 0o755))
+	must(t, os.Symlink(outside, filepath.Join(tree, "etc", "sub")))
+
+	if _, _, err := openNoFollowInTree(tree, "etc/sub/secret"); err == nil {
+		t.Fatal("openNoFollowInTree followed an intermediate symlink")
+	}
+
+	fifo := filepath.Join(tree, "etc", "pipe")
+	must(t, syscall.Mkfifo(fifo, 0o600))
+	if _, err := hashFile(fifo); err == nil {
+		t.Fatal("hashFile succeeded on a FIFO")
+	}
+	if ok, err := isPyc(fifo); ok || err != nil {
+		t.Fatalf("isPyc(fifo) = %v, %v; want false, nil", ok, err)
+	}
+	if _, _, err := (&Stacker{}).readSource(tree, "etc/pipe"); err == nil {
+		t.Fatal("readSource succeeded on a FIFO")
+	}
+}
+
+func TestSystemSourceReadableAndMachineExemption(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	sb.moduleFile("p", "app.conf", "secret")
+	src := filepath.Join(sb.s.Dirs["p"], "system", "etc", "app.conf")
+	must(t, os.Chmod(src, 0o600))
+
+	denied := func(path string, info os.FileInfo) error {
+		if info.Mode().Perm()&0o004 != 0 {
+			return nil
+		}
+		return errors.New("not owned by invoking user or world-readable")
+	}
+	sb.s.SourceReadable = denied
+	if err := sb.activate("p"); err == nil || !strings.Contains(err.Error(), "world-readable") {
+		t.Fatalf("Activate on unreadable non-owner file = %v", err)
+	}
+	must(t, os.Chmod(src, 0o644))
+	must(t, sb.activate("p"))
+
+	// A module inside MachineDir is exempt from SourceReadable even when 0600.
+	machineParent := filepath.Join(sb.root, "etc", "arcus", "modules")
+	machineMod := filepath.Join(machineParent, "machine")
+	must(t, os.MkdirAll(filepath.Join(machineMod, "system", "etc"), 0o755))
+	must(t, os.WriteFile(filepath.Join(machineMod, "system", "etc", "zram.conf"), []byte("zram"), 0o600))
+	sb.s.Dirs["machine"] = machineMod
+	sb.s.MachineDir = machineParent
+	must(t, sb.activate("machine"))
+}
+
+func TestSystemRejectsWorldWritableAncestorButAllowsGroupWritable(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	worldDir := filepath.Join(sb.host, "world")
+	must(t, os.MkdirAll(worldDir, 0o755))
+	must(t, os.Chmod(worldDir, 0o777))
+	sb.moduleFile("bad", "world/app.conf", "data")
+	if _, err := sb.s.Preview("bad", nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("Preview on world-writable ancestor = %v", err)
+	}
+	if err := sb.activate("bad"); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("Activate on world-writable ancestor = %v", err)
+	}
+
+	groupDir := filepath.Join(sb.host, "staff")
+	must(t, os.MkdirAll(groupDir, 0o755))
+	must(t, os.Chmod(groupDir, 0o775))
+	sb.moduleFile("ok", "staff/app.conf", "data")
+	must(t, sb.activate("ok"))
 }

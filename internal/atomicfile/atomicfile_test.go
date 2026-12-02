@@ -38,3 +38,18 @@ func TestWriteReplacesWithoutLeftovers(t *testing.T) {
 		t.Errorf("temp files left behind: %v", entries)
 	}
 }
+
+func TestWriteOwned(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owned")
+	if err := WriteOwned(path, []byte("hello"), 0o600, os.Geteuid(), os.Getegid()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600", info.Mode().Perm())
+	}
+}

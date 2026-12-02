@@ -12,6 +12,14 @@ import (
 // The temp file is fsynced before the rename and the parent directory is
 // fsynced after it, so the rename itself survives power loss.
 func Write(path string, data []byte, perm os.FileMode) error {
+	return WriteOwned(path, data, perm, -1, -1)
+}
+
+// WriteOwned is Write with explicit ownership applied to the open temporary
+// file descriptor before chmod and rename, avoiding any post-rename chown race
+// or inherited setgid group ownership. Pass -1 for uid or gid to leave that
+// field unchanged.
+func WriteOwned(path string, data []byte, perm os.FileMode, uid, gid int) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating %q: %w", dir, err)
@@ -29,6 +37,11 @@ func Write(path string, data []byte, perm os.FileMode) error {
 
 	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("writing %q: %w", tmpPath, err)
+	}
+	if uid >= 0 || gid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil {
+			return fmt.Errorf("chown %q: %w", tmpPath, err)
+		}
 	}
 	if err := tmp.Chmod(perm); err != nil {
 		return fmt.Errorf("chmod %q: %w", tmpPath, err)

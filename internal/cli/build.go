@@ -216,12 +216,14 @@ func copyTree(src, dst string) error {
 				return err
 			}
 			return os.Symlink(link, target)
-		default:
+		case info.Mode().IsRegular():
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
 			return os.WriteFile(target, data, info.Mode().Perm())
+		default:
+			return nil
 		}
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"log/slog"
 	"maps"
@@ -50,6 +51,13 @@ type Stacker struct {
 	StateDir string
 	// Dirs maps every known module name to its directory.
 	Dirs map[string]string
+	// MachineDir is the root-owned machine-local module directory (such as
+	// /etc/arcus/modules), exempt from SourceReadable when matched by resolved
+	// directory identity.
+	MachineDir string
+	// SourceReadable, when set, checks an opened source file in a non-machine
+	// module tree before reading it.
+	SourceReadable func(path string, info os.FileInfo) error
 
 	// Warn receives non-fatal diagnostics. Defaults to slog.
 	Warn func(format string, args ...any)
@@ -242,6 +250,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 		}
 	}()
 
+	tree, _, _ := s.statTree(module)
 	for _, e := range plan {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("activation of %q interrupted: %w", module, err)
@@ -250,6 +259,13 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 		// Re-check right before mutating: the host may have changed since planning.
 		if err := s.symlinkProblem(e.Host); err != nil {
 			return err
+		}
+		if s.Copy {
+			if msg, uerr := s.unsafeSystemAncestor(e.Host); msg != "" {
+				return errors.New(msg)
+			} else if uerr != nil {
+				return uerr
+			}
 		}
 		hostExists, err := statExists(e.Host)
 		if err != nil {
@@ -298,7 +314,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			}
 			s.crashPoint()
 		}
-		if err := deploy(e); err != nil {
+		if err := s.deployEntry(tree, e); err != nil {
 			return fmt.Errorf("deploying %q: %w", e.Host, err)
 		}
 		s.crashPoint()
@@ -308,25 +324,79 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 	return s.saveLedger(l)
 }
 
-func deploy(e Entry) error {
+func (s *Stacker) isMachineTree(tree string) bool {
+	if s.MachineDir == "" {
+		return false
+	}
+	mdirInfo, err := os.Stat(s.MachineDir)
+	if err != nil || !mdirInfo.IsDir() {
+		return false
+	}
+	parentInfo, err := os.Stat(filepath.Dir(filepath.Dir(filepath.Clean(tree))))
+	if err != nil || !os.SameFile(mdirInfo, parentInfo) {
+		return false
+	}
+	targetInfo, err := os.Stat(s.Target)
+	if err != nil {
+		return false
+	}
+	mst, ok1 := mdirInfo.Sys().(*syscall.Stat_t)
+	tst, ok2 := targetInfo.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && mst.Uid == tst.Uid
+}
+
+func (s *Stacker) readSource(tree, rel string) ([]byte, os.FileMode, error) {
+	f, info, err := openNoFollowInTree(tree, rel)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	if !info.Mode().IsRegular() {
+		return nil, info.Mode(), fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", filepath.Join(tree, rel))
+	}
+	if s.SourceReadable != nil && !s.isMachineTree(tree) {
+		if err := s.SourceReadable(filepath.Join(tree, rel), info); err != nil {
+			return nil, info.Mode(), err
+		}
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, info.Mode(), err
+	}
+	return data, info.Mode(), nil
+}
+
+func (s *Stacker) deployEntry(tree string, e Entry) error {
 	if e.Kind == KindLink {
 		return symlinkReplace(e.Src, e.Host)
 	}
-	data, err := readRegular(e.Src)
+	var data []byte
+	var srcMode os.FileMode
+	var err error
+	if tree != "" {
+		if rel, rerr := filepath.Rel(tree, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			data, srcMode, err = s.readSource(tree, rel)
+		} else {
+			data, srcMode, err = readRegular(e.Src)
+		}
+	} else {
+		data, srcMode, err = readRegular(e.Src)
+	}
 	if err != nil {
 		return err
 	}
-	if hashBytes(data) != e.SHA256 {
+	if hashBytes(data) != e.SHA256 || copyMode(srcMode) != e.Mode {
 		return fmt.Errorf("%s changed during activation", e.Src)
 	}
 	mode, err := parseMode(e.Mode)
 	if err != nil {
 		return err
 	}
-	if err := atomicfile.Write(e.Host, data, mode); err != nil {
-		return err
-	}
-	return os.Chown(e.Host, e.UID, e.GID)
+	return atomicfile.WriteOwned(e.Host, data, mode, e.UID, e.GID)
+}
+
+func deploy(e Entry) error {
+	return (&Stacker{}).deployEntry("", e)
 }
 
 // Preview returns what activating module on top of activeStack would do,
@@ -429,6 +499,44 @@ func (s *Stacker) nonDirAncestor(host string, isVacant func(string) bool, restor
 				return "", nil
 			}
 			return dir, nil
+		}
+	}
+	return "", nil
+}
+
+// unsafeSystemAncestor checks that every existing directory between Target and
+// host is owned by Target's owner and not world-writable. Group-writable
+// directories owned by Target's owner (such as Debian's root:staff /usr/local)
+// are permitted. Caller checks parentLink first.
+func (s *Stacker) unsafeSystemAncestor(host string) (string, error) {
+	targetInfo, err := os.Stat(s.Target)
+	if err != nil {
+		return "", fmt.Errorf("inspecting %s: %w", s.Target, err)
+	}
+	tst, ok := targetInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", nil
+	}
+	var dirs []string
+	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+		dirs = append([]string{dir}, dirs...)
+	}
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if isAbsent(err) {
+				return "", nil
+			}
+			return "", fmt.Errorf("inspecting %s: %w", dir, err)
+		}
+		if !info.IsDir() {
+			return "", nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != tst.Uid {
+			return fmt.Sprintf("%s: ancestor %s is owned by uid %d, expected %d; fix its ownership before deploying", host, dir, st.Uid, tst.Uid), nil
+		}
+		if info.Mode().Perm()&0o002 != 0 {
+			return fmt.Sprintf("%s: ancestor %s is world-writable (mode %04o); remove world-write permission before deploying", host, dir, info.Mode().Perm()), nil
 		}
 	}
 	return "", nil
@@ -1041,21 +1149,27 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 			}
 		}
 
+		if s.Copy && parentDir == "" {
+			if msg, uerr := s.unsafeSystemAncestor(host); msg != "" {
+				problems = append(problems, msg)
+				return nil
+			} else if uerr != nil && !(unprivSystemPreview && errors.Is(uerr, iofs.ErrPermission)) {
+				lookupErrs = append(lookupErrs, uerr.Error())
+				return nil
+			}
+		}
+
 		e := Entry{Host: host, Src: src, Kind: KindLink}
 		if s.copyHost(host) {
 			if !d.Type().IsRegular() {
 				problems = append(problems, fmt.Sprintf("%s: not a regular file (files at this path are copied, never linked)", src))
 				return nil
 			}
-			data, err := readRegular(src)
+			data, srcMode, err := s.readSource(tree, rel)
 			if err != nil {
 				return err
 			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			e.Kind, e.SHA256, e.Mode = KindCopy, hashBytes(data), copyMode(info.Mode())
+			e.Kind, e.SHA256, e.Mode = KindCopy, hashBytes(data), copyMode(srcMode)
 			e.UID, e.GID = os.Geteuid(), os.Getegid()
 		}
 

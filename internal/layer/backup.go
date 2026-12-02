@@ -159,6 +159,13 @@ func (s *Stacker) ensureBackupDir(host string) error {
 	if !parentInfo.IsDir() {
 		return fmt.Errorf("%s is not a directory", parent)
 	}
+	if s.Copy {
+		if msg, uerr := s.unsafeSystemAncestor(host); msg != "" {
+			return errors.New(msg)
+		} else if uerr != nil {
+			return uerr
+		}
+	}
 	wantMode := (parentInfo.Mode().Perm() & 0o755) | 0o700
 	parentGID := -1
 	if s.Copy && os.Geteuid() == 0 {

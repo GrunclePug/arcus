@@ -4,9 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/grunclepug/arcus/internal/config"
@@ -54,6 +56,16 @@ func (a *app) execSystem(args []string) error {
 		return fmt.Errorf("exec-system: invalid SUDO_USER %q", sudoUser)
 	}
 	a.user = sudoUser
+	a.sudoUID = 0
+	if raw := a.getenv("SUDO_UID"); raw != "" {
+		uid, err := strconv.Atoi(raw)
+		if err != nil || uid <= 0 {
+			return fmt.Errorf("exec-system: invalid SUDO_UID %q", raw)
+		}
+		a.sudoUID = uid
+	} else if os.Geteuid() == 0 {
+		return errors.New("exec-system: missing SUDO_UID")
+	}
 	if *update {
 		return a.installUpdate(*hash, fs.Args())
 	}
