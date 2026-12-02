@@ -10,6 +10,9 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/grunclepug/arcus/internal/atomicfile"
 )
@@ -85,16 +88,89 @@ func Load(path string) (*State, error) {
 	return &s, nil
 }
 
-// validate rejects state that would make stack arithmetic ambiguous.
+// validate rejects state that would make stack arithmetic ambiguous or carry
+// malformed resource names into system commands.
 func (s *State) validate() error {
 	seen := make(map[string]bool, len(s.Modules))
 	for _, name := range s.Modules {
+		if !validIdent(name) {
+			return fmt.Errorf("invalid module name %q (inspect and fix the state file)", name)
+		}
 		if seen[name] {
 			return fmt.Errorf("module %q appears twice in the stack", name)
 		}
 		seen[name] = true
 	}
+	for kind, byMod := range s.Owned {
+		for mod, names := range byMod {
+			if !validIdent(mod) {
+				return fmt.Errorf("owned.%s: invalid module name %q (inspect and fix the state file)", kind, mod)
+			}
+			for _, n := range names {
+				if err := validateOwnedName(kind, n); err != nil {
+					return fmt.Errorf("owned.%s[%q]: %w (inspect and fix the state file)", kind, mod, err)
+				}
+			}
+		}
+	}
+	for pkg, hash := range s.Built {
+		if !validIdent(pkg) {
+			return fmt.Errorf("built: invalid package name %q (inspect and fix the state file)", pkg)
+		}
+		if !isHex64(hash) {
+			return fmt.Errorf("built[%q]: invalid recipe hash %q (inspect and fix the state file)", pkg, hash)
+		}
+	}
 	return nil
+}
+
+func validPrintable(s string) bool {
+	if s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validIdent(s string) bool {
+	return validPrintable(s) && !strings.HasPrefix(s, "-") && !strings.Contains(s, "/") && s != "." && s != ".."
+}
+
+func validateOwnedName(kind, name string) error {
+	if !validPrintable(name) {
+		return fmt.Errorf("invalid name %q", name)
+	}
+	switch kind {
+	case HomeDirs, HomeAppImages:
+		return nil
+	case HomeLinks:
+		if strings.Count(name, " -> ") != 1 {
+			return fmt.Errorf("invalid link record %q", name)
+		}
+		return nil
+	default:
+		if strings.HasPrefix(name, "-") || strings.Contains(name, "/") {
+			return fmt.Errorf("invalid name %q", name)
+		}
+		return nil
+	}
+}
+
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // Save writes the state atomically.

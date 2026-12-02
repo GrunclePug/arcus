@@ -71,12 +71,12 @@ func TestCommandsAgainstFakes(t *testing.T) {
 
 	log := strings.Join(sys.Log(), "\n")
 	for _, call := range []string{
-		"pacman -S --needed --noconfirm foot wmenu",
+		"pacman -S --needed --noconfirm -- foot wmenu",
 		"yay --removemake -S --needed --noconfirm wlr-randr-git",
-		"pacman -Rns --noconfirm wmenu",
-		"systemctl enable --now bluetooth.service",
-		"systemctl --user --root=/ enable mako.service",
-		"gpasswd -a u video",
+		"pacman -Rns --noconfirm -- wmenu",
+		"systemctl enable --now -- bluetooth.service",
+		"systemctl --user --root=/ enable -- mako.service",
+		"gpasswd -a u -- video",
 	} {
 		if !strings.Contains(log, call) {
 			t.Errorf("missing call %q in log:\n%s", call, log)
@@ -102,9 +102,9 @@ func TestUserUnitsWithoutAManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"systemctl --user --root=/ enable syncthing.service",
-		"systemctl --user stop syncthing.service",
-		"systemctl --user --root=/ disable syncthing.service",
+		"systemctl --user --root=/ enable -- syncthing.service",
+		"systemctl --user stop -- syncthing.service",
+		"systemctl --user --root=/ disable -- syncthing.service",
 	}
 	if got := sys.Log(); !slices.Equal(got, want) {
 		t.Errorf("calls = %v, want %v", got, want)
@@ -115,7 +115,7 @@ func TestFailureIsReported(t *testing.T) {
 	sys := fake.New(t)
 	sys.Fail("pacman")
 	r := &Runner{Stdout: io.Discard, Stderr: io.Discard}
-	if err := r.PacmanInstall([]string{"foot"}); err == nil || !strings.Contains(err.Error(), "pacman -S --needed foot") {
+	if err := r.PacmanInstall([]string{"foot"}); err == nil || !strings.Contains(err.Error(), "pacman -S --needed -- foot") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -1346,5 +1346,48 @@ func TestDanglingUnitLinks(t *testing.T) {
 		if _, err := DanglingUnitLinks(badRoot, badDirs); err == nil {
 			t.Error("unreadable dirs[0] must return an error")
 		}
+	}
+}
+
+func TestRunnerRejectsLeadingHyphenAndAlsoValidation(t *testing.T) {
+	r := &Runner{Stdout: io.Discard, Stderr: io.Discard}
+	if err := r.PacmanInstall([]string{"--config=/tmp/evil"}); err == nil {
+		t.Error("PacmanInstall accepted leading hyphen")
+	}
+	if err := r.AURInstall("aurlock", []string{"-S"}); err == nil {
+		t.Error("AURInstall accepted leading hyphen")
+	}
+	if err := r.Enable(false, []string{"--root=/tmp"}, false); err == nil {
+		t.Error("Enable accepted leading hyphen")
+	}
+	if err := r.JoinGroup("u", "-R"); err == nil {
+		t.Error("JoinGroup accepted leading hyphen")
+	}
+	if _, err := Groups("-r"); err == nil {
+		t.Error("Groups accepted leading hyphen")
+	}
+
+	root := t.TempDir()
+	unitDir := filepath.Join(root, "usr/lib/systemd/system")
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Traversal and leading-hyphen entries in Also=/Alias= must be dropped.
+	content := "[Install]\nAlso=../../etc/passwd --evil.service good.socket\nAlias=../escape.service -bad.service ok.service\n"
+	if err := os.WriteFile(filepath.Join(unitDir, "bad.service"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sec, err := readInstall(filepath.Join(unitDir, "bad.service"), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sec.also, []string{"good.socket"}) {
+		t.Errorf("also = %v, want [good.socket]", sec.also)
+	}
+	if !slices.Equal(sec.alias, []string{"ok.service"}) {
+		t.Errorf("alias = %v, want [ok.service]", sec.alias)
+	}
+	if _, st, err := lookupUnit(root, []string{unitDir}, "../../etc/passwd"); err != nil || st != unitNotFound {
+		t.Errorf("lookupUnit traversal = %v, %v; want unitNotFound", st, err)
 	}
 }

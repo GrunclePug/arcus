@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Runner runs commands with the terminal attached, so password, provider
@@ -50,35 +52,57 @@ func (r *Runner) runIn(dir string, env []string, name string, args ...string) er
 	return nil
 }
 
-func (r *Runner) pkgArgs(op string, names []string) []string {
+func rejectOptionNames(kind string, names []string) error {
+	for _, n := range names {
+		if n == "" || strings.HasPrefix(n, "-") || strings.ContainsRune(n, 0) {
+			return fmt.Errorf("invalid %s name %q", kind, n)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) pkgArgs(op string, extra, names []string, endOpts bool) []string {
 	args := []string{op}
 	if op == "-S" {
 		args = append(args, "--needed")
 	}
+	args = append(args, extra...)
 	if r.NoConfirm {
 		args = append(args, "--noconfirm")
+	}
+	if endOpts {
+		args = append(args, "--")
 	}
 	return append(args, names...)
 }
 
 // PacmanInstall installs packages from the repositories.
 func (r *Runner) PacmanInstall(pkgs []string) error {
-	return r.run("pacman", r.pkgArgs("-S", pkgs)...)
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run("pacman", r.pkgArgs("-S", nil, pkgs, true)...)
 }
 
 // PacmanRemove removes packages and the dependencies nothing else needs.
 func (r *Runner) PacmanRemove(pkgs []string) error {
-	return r.run("pacman", r.pkgArgs("-Rns", pkgs)...)
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run("pacman", r.pkgArgs("-Rns", nil, pkgs, true)...)
 }
 
 // PacmanMark sets the install reason of packages: explicitly installed, or
 // installed as a dependency.
 func (r *Runner) PacmanMark(explicit bool, pkgs []string) error {
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
 	reason := "--asdeps"
 	if explicit {
 		reason = "--asexplicit"
 	}
-	return r.run("pacman", append([]string{"-D", reason}, pkgs...)...)
+	return r.run("pacman", append([]string{"-D", reason, "--"}, pkgs...)...)
 }
 
 // PacmanInstallFiles installs package files built by makepkg. Unlike -S it
@@ -86,7 +110,12 @@ func (r *Runner) PacmanMark(explicit bool, pkgs []string) error {
 // They are explicitly installed even if they replace a package that was
 // installed as a dependency.
 func (r *Runner) PacmanInstallFiles(files []string) error {
-	return r.run("pacman", r.pkgArgs("-U", append([]string{"--asexplicit"}, files...))...)
+	for _, f := range files {
+		if f == "" || strings.ContainsRune(f, 0) {
+			return fmt.Errorf("invalid package file %q", f)
+		}
+	}
+	return r.run("pacman", r.pkgArgs("-U", []string{"--asexplicit"}, files, true)...)
 }
 
 // PacmanRemoveConflicting removes installed packages that packages about
@@ -94,7 +123,10 @@ func (r *Runner) PacmanInstallFiles(files []string) error {
 // a conflicting package is usually satisfied by its replacement, which is
 // installed next, in the same root stage.
 func (r *Runner) PacmanRemoveConflicting(pkgs []string) error {
-	return r.run("pacman", r.pkgArgs("-Rdd", pkgs)...)
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run("pacman", r.pkgArgs("-Rdd", nil, pkgs, true)...)
 }
 
 // Makepkg builds the PKGBUILD in dir, as the user, writing the package to
@@ -111,17 +143,26 @@ func (r *Runner) Makepkg(dir, pkgdest, srcdest string) error {
 // AURInstall installs packages with the AUR helper, as the user, and
 // removes the packages it installed only to build them.
 func (r *Runner) AURInstall(helper string, pkgs []string) error {
-	return r.run(helper, append([]string{"--removemake"}, r.pkgArgs("-S", pkgs)...)...)
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run(helper, append([]string{"--removemake"}, r.pkgArgs("-S", nil, pkgs, false)...)...)
 }
 
 // AURRemove removes packages with the AUR helper, as the user.
 func (r *Runner) AURRemove(helper string, pkgs []string) error {
-	return r.run(helper, r.pkgArgs("-Rns", pkgs)...)
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run(helper, r.pkgArgs("-Rns", nil, pkgs, false)...)
 }
 
 // AURMarkDeps marks packages as installed as a dependency, through the AUR
 // helper, which asks sudo for pacman itself.
 func (r *Runner) AURMarkDeps(helper string, pkgs []string) error {
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
 	return r.run(helper, append([]string{"-D", "--asdeps"}, pkgs...)...)
 }
 
@@ -146,47 +187,65 @@ func userManager() bool {
 // when the user's manager is reachable; otherwise they start at the next
 // login.
 func (r *Runner) Enable(user bool, units []string, now bool) error {
+	if err := rejectOptionNames("unit", units); err != nil {
+		return err
+	}
 	if !user {
 		args := []string{"enable"}
 		if now {
 			args = append(args, "--now")
 		}
-		return r.run("systemctl", append(args, units...)...)
+		return r.run("systemctl", append(append(args, "--"), units...)...)
 	}
-	if err := r.run("systemctl", append(slices.Concat(userScope, []string{"enable"}), units...)...); err != nil {
+	if err := r.run("systemctl", append(slices.Concat(userScope, []string{"enable", "--"}), units...)...); err != nil {
 		return err
 	}
 	if now && userManager() {
-		return r.run("systemctl", append([]string{"--user", "start"}, units...)...)
+		return r.run("systemctl", append([]string{"--user", "start", "--"}, units...)...)
 	}
 	return nil
 }
 
 // Disable disables units; with now it also stops them.
 func (r *Runner) Disable(user bool, units []string, now bool) error {
+	if err := rejectOptionNames("unit", units); err != nil {
+		return err
+	}
 	if !user {
 		args := []string{"disable"}
 		if now {
 			args = append(args, "--now")
 		}
-		return r.run("systemctl", append(args, units...)...)
+		return r.run("systemctl", append(append(args, "--"), units...)...)
 	}
 	if now && userManager() {
-		if err := r.run("systemctl", append([]string{"--user", "stop"}, units...)...); err != nil {
+		if err := r.run("systemctl", append([]string{"--user", "stop", "--"}, units...)...); err != nil {
 			return err
 		}
 	}
-	return r.run("systemctl", append(slices.Concat(userScope, []string{"disable"}), units...)...)
+	return r.run("systemctl", append(slices.Concat(userScope, []string{"disable", "--"}), units...)...)
 }
 
 // JoinGroup adds user to a supplementary group.
 func (r *Runner) JoinGroup(user, group string) error {
-	return r.run("gpasswd", "-a", user, group)
+	if err := rejectOptionNames("user", []string{user}); err != nil {
+		return err
+	}
+	if err := rejectOptionNames("group", []string{group}); err != nil {
+		return err
+	}
+	return r.run("gpasswd", "-a", user, "--", group)
 }
 
 // LeaveGroup removes user from a supplementary group.
 func (r *Runner) LeaveGroup(user, group string) error {
-	return r.run("gpasswd", "-d", user, group)
+	if err := rejectOptionNames("user", []string{user}); err != nil {
+		return err
+	}
+	if err := rejectOptionNames("group", []string{group}); err != nil {
+		return err
+	}
+	return r.run("gpasswd", "-d", user, "--", group)
 }
 
 // output runs a read-only command and returns what it prints. pacman and
@@ -282,8 +341,17 @@ type Package struct {
 // with -Qi (all of them when no names are given), ones in the repositories
 // with -Si, and package files with -Qip.
 func Info(op string, names ...string) (map[string]Package, error) {
+	args := []string{op}
+	if len(names) > 0 {
+		if op != "-Qip" {
+			if err := rejectOptionNames("package", names); err != nil {
+				return nil, err
+			}
+		}
+		args = append(append(args, "--"), names...)
+	}
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("pacman", append([]string{op}, names...)...)
+	cmd := exec.Command("pacman", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // the field names, untranslated
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -1039,8 +1107,20 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 // directories (such as a `systemctl link` unit).
 // `systemctl disable` removes such top-level symlinks and `systemctl enable`
 // cannot recreate them.
+func validUnitName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "-") || strings.Contains(name, "/") || !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func IsLinkedUnit(root string, dirs []string, unit string) (bool, error) {
-	if len(dirs) == 0 {
+	if len(dirs) == 0 || !validUnitName(unit) {
 		return false, nil
 	}
 	root = cleanRoot(root)
@@ -1132,6 +1212,9 @@ func unitFile(root string, dirs []string, unit string) (string, unitStatus, erro
 }
 
 func lookupUnit(root string, dirs []string, name string) (string, unitStatus, error) {
+	if !validUnitName(name) {
+		return "", unitNotFound, nil
+	}
 	for _, dir := range dirs {
 		rdir, dfi, ddev, derr := resolveInRoot(root, dir)
 		if ddev || isBrokenLink(derr) {
@@ -1144,6 +1227,9 @@ func lookupUnit(root string, dirs []string, name string) (string, unitStatus, er
 			continue
 		}
 		p := filepath.Join(rdir, name)
+		if filepath.Dir(p) != rdir {
+			return "", unitNotFound, nil
+		}
 		fi, err := os.Lstat(p)
 		if errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
@@ -1386,10 +1472,27 @@ func logicalLines(data string) []string {
 // DefaultInstance= updates the instance used for %i expansion on subsequent
 // Also= lines, matching systemd's line-by-line parser; otherwise initialInst
 // is fixed throughout.
+const maxUnitBytes = 1 << 20
+
 func readInstall(path, initialInst string, isTemplate bool) (installSection, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return installSection{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return installSection{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return installSection{}, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxUnitBytes+1))
+	if err != nil {
+		return installSection{}, err
+	}
+	if len(data) > maxUnitBytes {
+		return installSection{}, fmt.Errorf("%s exceeds %d bytes", path, maxUnitBytes)
 	}
 	var s installSection
 	curInst := initialInst
@@ -1409,7 +1512,7 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 		switch strings.TrimSpace(key) {
 		case "Also":
 			for _, raw := range strings.Fields(value) {
-				if expanded, ok := expandAlso(raw, curInst); ok {
+				if expanded, ok := expandAlso(raw, curInst); ok && validUnitName(expanded) {
 					s.also = append(s.also, expanded)
 				}
 			}
@@ -1421,7 +1524,11 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 			if len(fields) == 0 {
 				s.alias = nil
 			} else {
-				s.alias = append(s.alias, fields...)
+				for _, f := range fields {
+					if validUnitName(f) {
+						s.alias = append(s.alias, f)
+					}
+				}
 			}
 		case "WantedBy":
 			parseFields(value, &s.wantedBy)
@@ -1483,8 +1590,13 @@ func expandAlso(raw, inst string) (string, bool) {
 }
 
 func validInstance(v string) string {
-	if v == "" || strings.ContainsAny(v, "/ \t\r\n") {
+	if v == "" || v == "." || v == ".." || strings.Contains(v, "/") || !utf8.ValidString(v) {
 		return ""
+	}
+	for _, r := range v {
+		if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+			return ""
+		}
 	}
 	return v
 }
@@ -1538,7 +1650,10 @@ func splitAliasWords(s string) ([]string, bool) {
 // Groups returns the groups user belongs to. Group names from a directory
 // service can hold spaces, so they are read NUL-separated.
 func Groups(user string) (map[string]bool, error) {
-	out, err := output("id", "-nGz", user)
+	if err := rejectOptionNames("user", []string{user}); err != nil {
+		return nil, err
+	}
+	out, err := output("id", "-nGz", "--", user)
 	if err != nil {
 		return nil, err
 	}
@@ -1553,7 +1668,10 @@ func Groups(user string) (map[string]bool, error) {
 
 // PrimaryGroup returns user's primary group.
 func PrimaryGroup(user string) (string, error) {
-	out, err := output("id", "-gn", user)
+	if err := rejectOptionNames("user", []string{user}); err != nil {
+		return "", err
+	}
+	out, err := output("id", "-gn", "--", user)
 	if err != nil {
 		return "", err
 	}

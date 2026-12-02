@@ -2761,7 +2761,7 @@ exit $rc
 		// Remove vanished outside arcus and plant an unrelated orphan Built hash.
 		e.sys.SetPackages()
 		st := e.state(true)
-		st.Built["orphan"] = "deadbeef"
+		st.Built["orphan"] = strings.Repeat("a", 64)
 		must(t, st.Save(filepath.Join(e.root, "var/lib/arcus/state.json")))
 
 		err := e.run("doctor")

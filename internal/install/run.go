@@ -581,7 +581,7 @@ func (x *installer) aurHelper(set module.Set, configDir string) error {
 	if len(files) != 1 {
 		return fmt.Errorf("building %s gave %d packages", pkg, len(files))
 	}
-	return x.chroot("pacman", "-U", "--noconfirm", strings.TrimPrefix(files[0], target))
+	return x.chroot("pacman", "-U", "--noconfirm", "--", strings.TrimPrefix(files[0], target))
 }
 
 func (x *installer) bootloader() error {

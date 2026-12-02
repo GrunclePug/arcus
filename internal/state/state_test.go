@@ -342,3 +342,46 @@ func TestBuiltRecords(t *testing.T) {
 		t.Fatalf("Built = %v, want nil when empty", s.Built)
 	}
 }
+
+func TestStateLoadValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+
+	// Valid state including legacy bare template, spaces in links, and 64-hex Built hash.
+	ok := &State{
+		Modules: []string{"base"},
+		Owned: map[string]map[string][]string{
+			SystemUnits: {"base": {"wg-quick@.service"}},
+			HomeLinks:   {"base": {"Documents/REAPER Media -> Sync/REAPER Media"}},
+			HomeDirs:    {"base": {"-dash-dir"}},
+		},
+		Built: map[string]string{"dwm": strings.Repeat("a", 64)},
+	}
+	if err := ok.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatalf("Load(valid state) = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"leading dash unit", `{"version":1,"owned":{"system-units":{"m":["--root=/tmp"]}}}`},
+		{"leading dash package", `{"version":1,"owned":{"pacman":{"m":["-r"]}}}`},
+		{"control char in dir", `{"version":1,"owned":{"home-dirs":{"m":["foo\u001bbar"]}}}`},
+		{"ambiguous link", `{"version":1,"owned":{"home-links":{"m":["a -> b -> c"]}}}`},
+		{"bad built hash", `{"version":1,"built":{"foo":"deadbeef"}}`},
+		{"bad module name", `{"version":1,"modules":["../evil"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.raw), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("%s: expected Load error", tc.name)
+			}
+		})
+	}
+}

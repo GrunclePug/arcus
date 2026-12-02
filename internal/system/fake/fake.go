@@ -454,12 +454,14 @@ done
 // the user's own name, the group Arch gives a new user.
 const idScript = `#!/bin/sh
 dir=%DIR%
-if [ "$1" = -gn ]; then
-  if [ -s "$dir/primary" ]; then cat "$dir/primary"; else echo "$2"; fi
+flag=$1; shift
+[ "$1" = -- ] && shift
+if [ "$flag" = -gn ]; then
+  if [ -s "$dir/primary" ]; then cat "$dir/primary"; else echo "$1"; fi
   exit 0
 fi
 touch "$dir/groups"
-if [ "$1" = -nGz ]; then tr '\n' '\0' < "$dir/groups"; exit 0; fi
+if [ "$flag" = -nGz ]; then tr '\n' '\0' < "$dir/groups"; exit 0; fi
 tr '\n' ' ' < "$dir/groups"; echo
 `
 
@@ -467,9 +469,11 @@ const gpasswdScript = `#!/bin/sh
 dir=%DIR%
 echo "gpasswd $*" >> "$dir/log"
 touch "$dir/groups"
-case $1 in
-  -a) grep -qx "$3" "$dir/groups" || echo "$3" >> "$dir/groups" ;;
-  -d) grep -vx "$3" "$dir/groups" > "$dir/groups.tmp"; mv "$dir/groups.tmp" "$dir/groups" ;;
+op=$1; shift; shift
+[ "$1" = -- ] && shift
+case $op in
+  -a) grep -qx "$1" "$dir/groups" || echo "$1" >> "$dir/groups" ;;
+  -d) grep -vx "$1" "$dir/groups" > "$dir/groups.tmp"; mv "$dir/groups.tmp" "$dir/groups" ;;
 esac
 `
 
