@@ -4442,3 +4442,85 @@ func TestOwnDataExpandedAndDirsLinksHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestSystemLayerDigestAndPlanOutputAndOwnBuildStaging(t *testing.T) {
+	t.Run("new system layer lists added files and rejects post-confirmation tamper", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("m", "", map[string]string{"system/etc/app.conf": "v1\n"})
+		must(t, e.run("plan", "m"))
+		wantHost := filepath.Join(e.root, "etc/app.conf")
+		if !strings.Contains(e.out.String(), "+ "+wantHost) {
+			t.Fatalf("plan missing new system file line:\n%s", e.out.String())
+		}
+
+		// Tampering with system/etc/app.conf after confirmation (before root runs)
+		// must fail the root hash check.
+		a := e.app("y\n")
+		origSudo := a.sudo
+		a.sudo = func(args []string) error {
+			must(t, os.WriteFile(filepath.Join(e.home, ".config/arcus/modules/m/system/etc/app.conf"), []byte("tampered\n"), 0o644))
+			return origSudo(args)
+		}
+		if err := a.run([]string{"on", "m"}); err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
+			t.Fatalf("on m with tampered system file = %v, want hash mismatch", err)
+		}
+		if _, err := os.Lstat(wantHost); err == nil {
+			t.Fatal("tampered system file was deployed")
+		}
+	})
+
+	t.Run("ActivateVerified refuses mismatched digest before mutating disk", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("m", "", map[string]string{"system/etc/app.conf": "v1\n"})
+		a := e.app("")
+		must(t, a.load(&opts{}))
+		sh := a.systemHalf()
+		if err := sh.layer.ActivateVerified(t.Context(), "m", nil, "0000000000000000000000000000000000000000000000000000000000000000"); err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
+			t.Fatalf("ActivateVerified(bad digest) = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(e.root, "etc/app.conf")); err == nil {
+			t.Fatal("ActivateVerified mutated disk despite digest mismatch")
+		}
+	})
+
+	t.Run("stage 6 stages own-build archive under system state and refuses symlinks", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("m", "[packages]\nlocal = [\"foo\"]\n", map[string]string{
+			"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+		})
+		must(t, e.run("on", "-y", "m"))
+		// Fake pacman log must record -U installing from the staged path under var/lib/arcus, not .cache/arcus.
+		logData, err := os.ReadFile(filepath.Join(e.sys.Dir, "log"))
+		must(t, err)
+		var installLine string
+		for line := range strings.Lines(string(logData)) {
+			if strings.Contains(line, "pacman -U ") {
+				installLine = line
+			}
+		}
+		if !strings.Contains(installLine, filepath.Join(e.root, "var/lib/arcus/.stage-")) {
+			t.Fatalf("pacman -U did not install from root staging dir: %q", installLine)
+		}
+		// Staging dir must be cleaned up after stage 6.
+		if matches, _ := filepath.Glob(filepath.Join(e.root, "var/lib/arcus/.stage-*")); len(matches) != 0 {
+			t.Fatalf("leftover staging dirs: %v", matches)
+		}
+
+		// Replacing cached archive with a symlink must be refused by stage 6.
+		must(t, e.run("off", "-y", "m"))
+		recipe, err := module.RecipeHash(filepath.Join(e.home, ".config/arcus/modules/m/pkg/foo"))
+		must(t, err)
+		pkgDir := filepath.Join(e.home, ".cache/arcus/pkg/foo", recipe[:16])
+		matches, _ := filepath.Glob(filepath.Join(pkgDir, "*.pkg.tar.*"))
+		if len(matches) != 1 {
+			t.Fatalf("cached archives = %v", matches)
+		}
+		outside := filepath.Join(t.TempDir(), "evil.pkg.tar.zst")
+		must(t, os.WriteFile(outside, []byte("evil"), 0o644))
+		must(t, os.Remove(matches[0]))
+		must(t, os.Symlink(outside, matches[0]))
+		if err := e.run("on", "-y", "m"); err == nil || !strings.Contains(err.Error(), "staging foo") {
+			t.Fatalf("on m with symlinked cached archive = %v, want staging refusal", err)
+		}
+	})
+}

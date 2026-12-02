@@ -116,6 +116,10 @@ type Step struct {
 	// Package removals: released packages that stay installed, marked as
 	// dependencies, because packages outside the removal need them.
 	Kept []string `json:"kept,omitempty"`
+	// Digests binds each activated or restacked system module to the SHA-256
+	// digest of its planned (host, mode, sha256) entries so root verifies the
+	// exact files shown at confirmation time.
+	Digests map[string]string `json:"digests,omitempty"`
 }
 
 // Kind returns the ownership kind a resource step works on, or "" for layers.
@@ -683,8 +687,10 @@ func Hash(steps []Step) string {
 		var changes []string
 		for _, c := range s.Changes {
 			if rest, ok := strings.CutPrefix(c, "! "); ok {
-				if s.Op == Restack {
+				if s.Op == Restack || s.Op == LayerOn {
 					if host, ok := strings.CutSuffix(rest, keptAsBackup); ok {
+						changes = append(changes, "+ "+host)
+					} else if host, _, ok := strings.Cut(rest, " (kept as "); ok {
 						changes = append(changes, "+ "+host)
 					}
 				}
@@ -1776,6 +1782,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	for _, name := range kept[from:] {
 		restacked[name] = true
 	}
+	var restackDigests map[string]string
 	for j := from; j < len(target); j++ {
 		name := target[j]
 		free := maps.Clone(freed)
@@ -1792,27 +1799,43 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		if err != nil {
 			return p, err
 		}
+		var digest string
+		if setup == SystemSetup {
+			digest = layer.EntriesDigest(entries)
+			if from < len(kept) {
+				if restackDigests == nil {
+					restackDigests = map[string]string{}
+				}
+				restackDigests[name] = digest
+			}
+		}
 		if slices.Contains(kept, name) {
 			continue
 		}
-		var replaced []string
+		var layerChanges []string
 		for _, e := range entries {
 			if e.Backup != "" {
-				kept, err := filepath.Rel(filepath.Dir(e.Host), e.Backup)
+				keptName, err := filepath.Rel(filepath.Dir(e.Host), e.Backup)
 				if err != nil {
-					kept = filepath.Base(e.Backup)
+					keptName = filepath.Base(e.Backup)
 				}
-				replaced = append(replaced, fmt.Sprintf("! %s (kept as %s)", e.Host, kept))
+				layerChanges = append(layerChanges, fmt.Sprintf("! %s (kept as %s)", e.Host, keptName))
+			} else if setup == SystemSetup {
+				layerChanges = append(layerChanges, "+ "+e.Host)
 			}
 		}
 		if from < len(kept) {
-			changes = append(changes, replaced...)
+			changes = append(changes, layerChanges...)
 		} else {
-			p.on = append(p.on, Step{Stage: setup, Op: LayerOn, Module: name, Changes: replaced})
+			var digests map[string]string
+			if digest != "" {
+				digests = map[string]string{name: digest}
+			}
+			p.on = append(p.on, Step{Stage: setup, Op: LayerOn, Module: name, Changes: layerChanges, Digests: digests})
 		}
 	}
 	if from < len(kept) {
-		p.on = []Step{{Stage: setup, Op: Restack, Module: kept[from], Names: target[from:], Changes: changes}}
+		p.on = []Step{{Stage: setup, Op: Restack, Module: kept[from], Names: target[from:], Changes: changes, Digests: restackDigests}}
 	}
 	return p, nil
 }

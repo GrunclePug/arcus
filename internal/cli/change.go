@@ -809,7 +809,7 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 	pkg := s.Names[0]
 	rebuilt := a.euid != 0 && slices.Contains(a.rebuild, pkg)
-	if file, err := a.packageFile(pkg, s.Recipe); err == nil && !rebuilt {
+	if file, err := a.localPackageFile(pkg, s.Recipe); err == nil && !rebuilt {
 		info, err := system.Info("-Qip", file)
 		if err != nil {
 			return system.Package{}, false, err
@@ -1099,8 +1099,8 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 		st.Modules = slices.DeleteFunc(st.Modules, func(p string) bool { return p == name })
 		return save()
 	}
-	on := func(name string) error {
-		if err := h.layer.Activate(a.ctx, name, st.Modules); err != nil {
+	on := func(name, digest string) error {
+		if err := h.layer.ActivateVerified(a.ctx, name, st.Modules, digest); err != nil {
 			return err
 		}
 		st.Modules = append(st.Modules, name)
@@ -1124,7 +1124,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return err
 			}
 		case plan.LayerOn:
-			if err := on(s.Module); err != nil {
+			if err := on(s.Module, s.Digests[s.Module]); err != nil {
 				return err
 			}
 		case plan.Restack:
@@ -1143,7 +1143,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 					}
 				}
 				for _, name := range s.Names {
-					if err := on(name); err != nil {
+					if err := on(name, s.Digests[name]); err != nil {
 						return err
 					}
 				}

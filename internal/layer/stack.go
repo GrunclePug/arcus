@@ -6,6 +6,8 @@ package layer
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -231,10 +233,34 @@ func (s *Stacker) allowed(host string) bool {
 // ErrForeign is returned when a host path no longer holds what arcus deployed.
 var ErrForeign = errors.New("foreign modification")
 
+// EntriesDigest returns a deterministic SHA-256 digest of the copied entries'
+// host paths, modes and content hashes. It depends only on the module's source
+// files, never on whether a host path already exists.
+func EntriesDigest(entries []Entry) string {
+	var lines []string
+	for _, e := range entries {
+		if e.Kind == KindCopy {
+			lines = append(lines, fmt.Sprintf("%s\x00%s\x00%s\n", e.Host, e.Mode, e.SHA256))
+		}
+	}
+	slices.Sort(lines)
+	h := sha256.New()
+	for _, line := range lines {
+		_, _ = io.WriteString(h, line)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // Activate layers module on top of activeStack (which must not contain it).
 // On any error, including ctx cancellation, every mutation made by this call
 // is rolled back and the ledger is removed.
-func (s *Stacker) Activate(ctx context.Context, module string, activeStack []string) (err error) {
+func (s *Stacker) Activate(ctx context.Context, module string, activeStack []string) error {
+	return s.ActivateVerified(ctx, module, activeStack, "")
+}
+
+// ActivateVerified is Activate, additionally refusing before any disk mutation
+// when wantDigest is non-empty and the planned entries do not match it.
+func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeStack []string, wantDigest string) (err error) {
 	if l, err := s.LoadLedger(module); err != nil {
 		return err
 	} else if l != nil {
@@ -253,6 +279,9 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 	plan, err := s.planActivation(module, below, activeStack, true, nil, nil, nil)
 	if err != nil {
 		return err
+	}
+	if wantDigest != "" && EntriesDigest(plan) != wantDigest {
+		return fmt.Errorf("system files of %q changed since the plan was shown; run the command again", module)
 	}
 
 	// Phase 2: apply, journaling each step before performing it.

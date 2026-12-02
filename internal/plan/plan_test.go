@@ -225,10 +225,16 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(a) != Hash(b) {
 		t.Error("hash must be deterministic")
 	}
-	b[0].Changes = append(b[0].Changes, "! /etc/x.conf (kept as .arcus/x.conf/orig)")
+	a[0].Changes = []string{"+ /etc/x.conf"}
+	b[0].Changes = []string{"! /etc/x.conf (kept as .arcus/x.conf/orig)"}
 	if Hash(a) != Hash(b) {
-		t.Error("a file that an earlier stage created must not change the hash")
+		t.Error("a file that an earlier stage created must hash identically to a new file")
 	}
+	b[0].Digests = map[string]string{"b": "deadbeef"}
+	if Hash(a) == Hash(b) {
+		t.Error("hash must change when layer digest changes")
+	}
+	b[0].Digests = nil
 	b[0].Changes = append(b[0].Changes, "~ /etc/x.conf")
 	if Hash(a) == Hash(b) {
 		t.Error("hash must change with what is deployed")
@@ -263,9 +269,10 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(rAdd) == Hash(rOther) {
 		t.Error("changing the added path in a restack must change the hash")
 	}
-	rNewLayer := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "! /etc/other.conf (kept as .arcus/other.conf/orig)"}}}
-	if Hash(rAdd) != Hash(rNewLayer) {
-		t.Error("new-layer replacement lines in a restack must still be ignored by Hash")
+	rNewAdd := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec", "extra"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "+ /etc/other.conf"}}}
+	rNewBak := []Step{{Stage: SystemSetup, Op: Restack, Module: "sec", Names: []string{"sec", "extra"}, Changes: []string{"+ /etc/sudoers.d/10-wheel", "! /etc/other.conf (kept as .arcus/other.conf/orig)"}}}
+	if Hash(rNewAdd) != Hash(rNewBak) {
+		t.Error("new-layer replacement lines in a restack must canonicalize to added lines in Hash")
 	}
 }
 

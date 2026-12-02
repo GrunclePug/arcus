@@ -3,11 +3,13 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/module"
@@ -107,6 +109,9 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 		return nil
 	}
 
+	if err := os.MkdirAll(a.paths.Cache, 0o700); err != nil {
+		return err
+	}
 	// makepkg writes into its directory, so it works on a copy: the recipe
 	// in the dotfiles repository stays clean.
 	work := filepath.Join(a.paths.Cache, "build", pkg)
@@ -118,7 +123,7 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 	}
 	pkgdest, srcdest := a.pkgDir(pkg, recipe), filepath.Join(a.paths.Cache, "src")
 	for _, d := range []string{pkgdest, srcdest} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 	}
@@ -127,6 +132,91 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 	}
 	_, err = a.packageFile(pkg, recipe)
 	return err
+}
+
+// localPackageFile returns the package archive path to inspect or install.
+// When root staged the batch into a private directory, only the staged copy
+// is returned so pacman -Qip and pacman -U never touch the user-writable cache.
+func (a *app) localPackageFile(pkg, recipe string) (string, error) {
+	if a.stagedPkgs != nil {
+		if staged, ok := a.stagedPkgs[pkg]; ok {
+			return staged, nil
+		}
+		return "", fmt.Errorf("no staged package %s for %s", pkg, a.pkgDir(pkg, recipe))
+	}
+	return a.packageFile(pkg, recipe)
+}
+
+// stageLocalBatch copies each present own-build archive (and optional .sig)
+// for batch from the user cache into a root-owned 0700 directory under
+// SystemState before root inspects or installs them. Missing archives are left
+// unstaged so plan.Hash / CheckBatch report recipe drift normally.
+func (a *app) stageLocalBatch(in plan.Input, batch []string) (string, error) {
+	stageDir, err := os.MkdirTemp(a.paths.SystemState, ".stage-*")
+	if err != nil {
+		return "", fmt.Errorf("creating own-build staging dir: %w", err)
+	}
+	a.stagedPkgs = map[string]string{}
+	pkgMod := map[string]string{}
+	for mod, pkgs := range in.Declares(state.Local) {
+		for _, pkg := range pkgs {
+			pkgMod[pkg] = mod
+		}
+	}
+	for _, pkg := range batch {
+		mod := pkgMod[pkg]
+		if mod == "" || a.modules[mod] == nil {
+			continue
+		}
+		recipe, err := module.RecipeHash(a.modules[mod].RecipeDir(pkg))
+		if err != nil {
+			continue
+		}
+		file, err := a.packageFile(pkg, recipe)
+		if err != nil {
+			continue
+		}
+		dst := filepath.Join(stageDir, filepath.Base(file))
+		if err := a.stageRegularFile(file, dst); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return "", fmt.Errorf("staging %s: %w", pkg, err)
+		}
+		if sig := file + ".sig"; func() bool { _, err := os.Lstat(sig); return err == nil }() {
+			if err := a.stageRegularFile(sig, dst+".sig"); err != nil {
+				_ = os.RemoveAll(stageDir)
+				return "", fmt.Errorf("staging %s signature: %w", pkg, err)
+			}
+		}
+		a.stagedPkgs[pkg] = dst
+	}
+	return stageDir, nil
+}
+
+func (a *app) stageRegularFile(src, dst string) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	if a.sudoUID > 0 && info.Mode().Perm()&0o004 == 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != a.sudoUID {
+			return fmt.Errorf("%s is not owned by invoking user (uid %d) or world-readable", src, a.sudoUID)
+		}
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	return errors.Join(copyErr, closeErr)
 }
 
 // installLocal installs the packages of own builds in one transaction and
@@ -138,7 +228,7 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 func (a *app) installLocal(st *state.State, steps []plan.Step, r *system.Runner, save func() error) error {
 	var files []string
 	for _, s := range steps {
-		file, err := a.packageFile(s.Names[0], s.Recipe)
+		file, err := a.localPackageFile(s.Names[0], s.Recipe)
 		if err != nil {
 			return err
 		}
@@ -207,7 +297,7 @@ func copyTree(src, dst string) error {
 			if rel == "src" || rel == "pkg" {
 				return filepath.SkipDir
 			}
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, 0o700)
 		case strings.Contains(d.Name(), ".pkg.tar."):
 			return nil
 		case info.Mode()&os.ModeSymlink != 0:

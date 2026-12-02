@@ -77,8 +77,9 @@ type app struct {
 	cfg      *config.Config
 	modules  module.Set
 	profiles profile.Set
-	packages system.Packages
-	rebuild  []string // own builds to build again even if unchanged
+	packages   system.Packages
+	rebuild    []string          // own builds to build again even if unchanged
+	stagedPkgs map[string]string // root stage 6: pkg name -> root-owned staged archive path
 
 	subject      string      // the history entry's subject: the command line
 	userLock     *state.Lock // the exclusive user lock, which git children inherit

@@ -152,6 +152,11 @@ func (a *app) execSystem(args []string) error {
 	var batch []string
 	if s == plan.LocalPackages {
 		batch = strings.Split(*local, ",")
+		stageDir, err := a.stageLocalBatch(in, batch)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(stageDir)
 	}
 	// Root never projects unexecuted AUR removals: SystemTeardown only inspects
 	// Adopted (packages being taken over or moving to/from local, all disjoint
