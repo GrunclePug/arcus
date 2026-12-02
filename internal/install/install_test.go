@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/layer"
@@ -554,4 +555,147 @@ func TestDetect(t *testing.T) {
 	if r := Check(context.Background(), p, m); len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], "vm-qemu") {
 		t.Errorf("warnings = %v", r.Warnings)
 	}
+}
+
+func TestInstallHardening(t *testing.T) {
+	t.Run("redactURL and redactPlan", func(t *testing.T) {
+		for _, tc := range []struct {
+			in, want string
+		}{
+			{"https://user:secret@github.com/u/dot.git", "https://redacted@github.com/u/dot.git"},
+			{"https://ghp_token123@github.com/u/dot.git", "https://redacted@github.com/u/dot.git"},
+			{"https://github.com/u/dot.git", "https://github.com/u/dot.git"},
+			{"git@github.com:u/dot.git", "git@github.com:u/dot.git"},
+			{"file:///tmp/dot", "file:///tmp/dot"},
+		} {
+			if got := redactURL(tc.in); got != tc.want {
+				t.Errorf("redactURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+
+		p := &Plan{}
+		p.User.Name = "alice"
+		p.User.PasswordHash = "$6$salt$hash"
+		p.Dotfiles.URL = "https://alice:tok@example.com/dot.git"
+		var buf bytes.Buffer
+		if err := redactPlan(p).Encode(&buf); err != nil {
+			t.Fatal(err)
+		}
+		got := buf.String()
+		if strings.Contains(got, "$6$salt$hash") || strings.Contains(got, "alice:tok") {
+			t.Fatalf("redacted plan leaked secrets:\n%s", got)
+		}
+		if !strings.Contains(got, "[redacted]") || !strings.Contains(got, "https://redacted@example.com/dot.git") {
+			t.Fatalf("redacted plan missing placeholders:\n%s", got)
+		}
+		if p.User.PasswordHash != "$6$salt$hash" || p.Dotfiles.URL != "https://alice:tok@example.com/dot.git" {
+			t.Fatal("redactPlan mutated original plan")
+		}
+	})
+
+	t.Run("openInstallLog sets 0600 and rejects symlinks", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "install.log")
+		if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := openInstallLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("log mode = %o, want 0600", perm)
+		}
+
+		link := filepath.Join(t.TempDir(), "link.log")
+		if err := os.Symlink(path, link); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := openInstallLog(link); err == nil {
+			f.Close()
+			t.Fatal("openInstallLog followed symlink")
+		}
+	})
+
+	t.Run("tempSudoersRule and pkgArchiveName", func(t *testing.T) {
+		now := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+		want := "tester ALL=(ALL:ALL) NOTAFTER=20261202060000Z NOPASSWD: ALL\n"
+		if got := tempSudoersRule("tester", now); got != want {
+			t.Fatalf("tempSudoersRule = %q, want %q", got, want)
+		}
+		if got := pkgArchiveName("/var/tmp/yay-bin-12.4.2-1-x86_64.pkg.tar.zst"); got != "yay-bin" {
+			t.Errorf("pkgArchiveName(yay-bin) = %q", got)
+		}
+		if got := pkgArchiveName("/var/tmp/yay-bin-debug-12.4.2-1-x86_64.pkg.tar.zst"); got != "yay-bin-debug" {
+			t.Errorf("pkgArchiveName(debug) = %q", got)
+		}
+	})
+
+	t.Run("dotfiles commit pin and symlink confinement", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not installed")
+		}
+		repo := filepath.Join(t.TempDir(), "dot")
+		modDir := filepath.Join(repo, "config/arcus/modules/base")
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "module.toml"), []byte("description = \"base\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun := func(args ...string) string {
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+				"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		gitRun("init")
+		gitRun("add", ".")
+		gitRun("commit", "-m", "init")
+		wantCommit := gitRun("rev-parse", "HEAD")
+
+		p, err := Load(writePlan(t, strings.Replace(validPlan,
+			"[host]\nmodules = [\"base\", \"btrfs-snapshots\"]",
+			"[host]\nmodules = [\"base\"]\n\n[dotfiles]\nurl = \"file://"+repo+"\"", 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := Check(context.Background(), p, live(t, freeDisk))
+		if len(r.Problems) > 0 {
+			t.Fatalf("Check problems: %v", r.Problems)
+		}
+		if r.DotfilesCommit != wantCommit {
+			t.Fatalf("DotfilesCommit = %q, want %q", r.DotfilesCommit, wantCommit)
+		}
+
+		// Symlink escaping the dotfiles repo is refused.
+		outside := filepath.Join(t.TempDir(), "outside.toml")
+		if err := os.WriteFile(outside, []byte("description = \"outside\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		evilDir := filepath.Join(repo, "config/arcus/modules/evil")
+		if err := os.MkdirAll(evilDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(evilDir, "module.toml")); err != nil {
+			t.Fatal(err)
+		}
+		gitRun("add", ".")
+		gitRun("commit", "-m", "escape symlink")
+		if _, _, err := Modules(context.Background(), p, machine.Facts{}); err == nil || !strings.Contains(err.Error(), "outside dotfiles repository") {
+			t.Fatalf("Modules with escaping symlink = %v, want confinement error", err)
+		}
+	})
 }

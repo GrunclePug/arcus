@@ -37,7 +37,7 @@ const usage = `usage: arcus-install [command] [arguments]
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "arcus-install:", err)
@@ -127,7 +127,7 @@ func options(yes bool) install.Options {
 	exe, _ := os.Executable()
 	return install.Options{
 		Yes: yes, Stdin: os.Stdin, Stdout: os.Stdout,
-		Log: "/tmp/arcus-install.log", Arcus: filepath.Join(filepath.Dir(exe), "arcus"),
+		Arcus: filepath.Join(filepath.Dir(exe), "arcus"),
 	}
 }
 

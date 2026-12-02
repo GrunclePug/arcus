@@ -38,11 +38,12 @@ type Disk struct {
 
 // Result is what Check found. The plan can run only without problems.
 type Result struct {
-	UEFI     bool
-	Disk     Disk
-	Desired  []string // the modules the first apply turns on, in stack order
-	Problems []error
-	Warnings []string
+	UEFI           bool
+	Disk           Disk
+	Desired        []string // the modules the first apply turns on, in stack order
+	DotfilesCommit string   // HEAD commit of the dotfiles repository when checked
+	Problems       []error
+	Warnings       []string
 }
 
 // MinDisk is the smallest disk the installer accepts.
@@ -88,12 +89,13 @@ func Check(ctx context.Context, p *Plan, m Machine) Result {
 		r.Warnings = append(r.Warnings, "git is not installed here, so the dotfiles selection is not checked; run installs git first and checks it")
 		return r
 	}
-	desired, err := selection(ctx, p, MachineFacts(p, r.UEFI, m.Root))
+	desired, commit, err := selection(ctx, p, MachineFacts(p, r.UEFI, m.Root))
 	if err != nil {
 		r.Problems = append(r.Problems, err)
 		return r
 	}
 	r.Desired = desired
+	r.DotfilesCommit = commit
 	if p.Dotfiles.URL == "" {
 		consistent(p, desired, fail)
 		for _, m := range Detect(m.Root).Modules() {
@@ -105,63 +107,161 @@ func Check(ctx context.Context, p *Plan, m Machine) Result {
 	return r
 }
 
+// gitSafeFlags disable repository-controlled hooks, fsmonitor, and ext
+// transport when cloning or inspecting untrusted repositories.
+var gitSafeFlags = []string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"}
+
 // selection resolves the plan's host selection against the modules the new
 // system will have: the starter config, or the dotfiles repository's,
 // and the machine module.
-func selection(ctx context.Context, p *Plan, f machine.Facts) ([]string, error) {
-	modules, profiles, err := Modules(ctx, p, f)
+func selection(ctx context.Context, p *Plan, f machine.Facts) ([]string, string, error) {
+	modules, profiles, commit, err := loadModules(ctx, p, f)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	hostProfiles, hostModules, err := Host(p, profiles)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	selected, _, err := profiles.Expand(hostProfiles, hostModules)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return modules.Resolve(selected)
+	desired, err := modules.Resolve(selected)
+	return desired, commit, err
 }
 
 // Modules loads what a plan can select: the starter config, or the dotfiles
 // repository's modules and profiles (cloned into a temporary directory), and
 // the machine module for f. It also validates config.toml when present.
 func Modules(ctx context.Context, p *Plan, f machine.Facts) (module.Set, profile.Set, error) {
+	modules, profiles, _, err := loadModules(ctx, p, f)
+	return modules, profiles, err
+}
+
+func loadModules(ctx context.Context, p *Plan, f machine.Facts) (module.Set, profile.Set, string, error) {
 	tmp, err := os.MkdirTemp("", "arcus-modules-")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	defer os.RemoveAll(tmp)
 	local := filepath.Join(tmp, "machine")
 	if err := f.Write(filepath.Join(local, machine.Name)); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 
-	var dir string
+	var dir, commit string
 	if p.Dotfiles.URL == "" {
 		dir = filepath.Join(tmp, "config")
 		if err := WriteConfig(dir); err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 	} else {
 		repo := filepath.Join(tmp, "dotfiles")
-		cmd := exec.CommandContext(ctx, "git", "clone", "--quiet", "--depth", "1", "--", p.Dotfiles.URL, repo)
+		cloneArgs := append(slices.Clone(gitSafeFlags), "clone", "--quiet", "--depth", "1", "--", p.Dotfiles.URL, repo)
+		cmd := exec.CommandContext(ctx, "git", cloneArgs...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, nil, fmt.Errorf("cloning %s: %w: %s", p.Dotfiles.URL, err, strings.TrimSpace(string(out)))
+			safe := redactURL(p.Dotfiles.URL)
+			msg := strings.ReplaceAll(strings.TrimSpace(string(out)), p.Dotfiles.URL, safe)
+			return nil, nil, "", fmt.Errorf("cloning %s: %w: %s", safe, err, msg)
+		}
+		revArgs := append(slices.Clone(gitSafeFlags), "-C", repo, "rev-parse", "HEAD")
+		revOut, err := exec.CommandContext(ctx, "git", revArgs...).Output()
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("reading dotfiles commit: %w", err)
+		}
+		commit = strings.TrimSpace(string(revOut))
+		if !isCommitSHA(commit) {
+			return nil, nil, "", fmt.Errorf("unexpected dotfiles commit %q", commit)
 		}
 		dir = filepath.Join(repo, p.Dotfiles.Arcus)
+		if err := checkConfinedDotfiles(repo, dir); err != nil {
+			return nil, nil, "", err
+		}
 	}
 	if _, err := config.Load(filepath.Join(dir, "config.toml"), "/home/"+cmp.Or(p.User.Name, "user")); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	modules, err := module.Scan(filepath.Join(dir, "modules"), local)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	profiles, err := profile.Scan(filepath.Join(dir, "profiles"))
-	return modules, profiles, err
+	return modules, profiles, commit, err
+}
+
+func isCommitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func withinDir(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+// checkConfinedDotfiles verifies that configDir and the manifest files read
+// from it resolve inside repo, so symlinks in a cloned repository cannot read
+// files outside it (such as on the live ISO).
+func checkConfinedDotfiles(repo, configDir string) error {
+	repoReal, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return fmt.Errorf("resolving dotfiles repository %s: %w", repo, err)
+	}
+	checkPath := func(p string) error {
+		if _, err := os.Lstat(p); errors.Is(err, iofs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return fmt.Errorf("%s: cannot resolve inside dotfiles repository: %w", p, err)
+		}
+		if !withinDir(real, repoReal) {
+			return fmt.Errorf("%s resolves outside dotfiles repository %s", p, repo)
+		}
+		return nil
+	}
+	if err := checkPath(configDir); err != nil {
+		return err
+	}
+	if err := checkPath(filepath.Join(configDir, "config.toml")); err != nil {
+		return err
+	}
+	for _, sub := range []string{"profiles", "modules"} {
+		subDir := filepath.Join(configDir, sub)
+		if err := checkPath(subDir); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(subDir)
+		if errors.Is(err, iofs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			p := filepath.Join(subDir, e.Name())
+			if err := checkPath(p); err != nil {
+				return err
+			}
+			if sub == "modules" && e.IsDir() {
+				if err := checkPath(filepath.Join(p, "module.toml")); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // consistent reports starter modules that contradict the plan.

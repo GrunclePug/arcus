@@ -193,7 +193,11 @@ func (f *form) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	case "enter":
 		values := make([]string, len(f.fields))
 		for i, fl := range f.fields {
-			values[i] = strings.TrimSpace(fl.input.Value())
+			v := fl.input.Value()
+			if fl.input.EchoMode == textinput.EchoNormal {
+				v = strings.TrimSpace(v)
+			}
+			values[i] = v
 		}
 		if f.focus < len(f.fields)-1 && (f.enough == nil || !f.enough(values)) {
 			return false, f.move(f.focus + 1)

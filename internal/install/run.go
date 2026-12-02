@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/host"
@@ -40,19 +44,97 @@ const target = "/mnt"
 
 // installer carries one run.
 type installer struct {
-	ctx      context.Context
-	p        *Plan
-	o        Options
-	uefi     bool
-	facts    machine.Facts
-	desired  []string
-	out      io.Writer // the terminal and the log
-	in       *bufio.Reader
-	devices  map[string]string // partition use -> device
-	root     string            // the root filesystem's device, /dev/mapper/root when encrypted
-	password string            // the user's, when the plan has no hash
-	luks     string
-	arcusBin []byte // read before anything is mounted on /mnt
+	ctx            context.Context
+	p              *Plan
+	o              Options
+	uefi           bool
+	facts          machine.Facts
+	desired        []string
+	dotfilesCommit string
+	log            *os.File
+	out            io.Writer // the terminal and the log
+	in             *bufio.Reader
+	devices        map[string]string // partition use -> device
+	root           string            // the root filesystem's device, /dev/mapper/root when encrypted
+	password       string            // the user's, when the plan has no hash
+	luks           string
+	arcusBin       []byte // read before anything is mounted on /mnt
+}
+
+func openInstallLog(path string) (*os.File, error) {
+	if path == "" {
+		return os.CreateTemp("/root", "arcus-install-*.log")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// redactURL removes userinfo from https:// URLs while leaving git@ and file:///
+// URLs intact.
+func redactURL(raw string) string {
+	if !strings.HasPrefix(raw, "https://") {
+		return raw
+	}
+	if u, err := neturl.Parse(raw); err == nil {
+		if u.User == nil {
+			return raw
+		}
+		cp := *u
+		cp.User = neturl.User("redacted")
+		return cp.String()
+	}
+	rest := strings.TrimPrefix(raw, "https://")
+	auth := rest
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		auth = rest[:slash]
+	}
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		return "https://redacted@" + rest[at+1:]
+	}
+	return raw
+}
+
+func redactPlan(p *Plan) *Plan {
+	cp := *p
+	if cp.User.PasswordHash != "" {
+		cp.User.PasswordHash = "[redacted]"
+	}
+	cp.Dotfiles.URL = redactURL(cp.Dotfiles.URL)
+	return &cp
+}
+
+func redactArgs(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = redactURL(a)
+	}
+	return out
+}
+
+const tempSudoersLifetime = 4 * time.Hour
+
+func tempSudoersRule(user string, now time.Time) string {
+	expires := now.UTC().Add(tempSudoersLifetime).Format("20060102150405Z")
+	return fmt.Sprintf("%s ALL=(ALL:ALL) NOTAFTER=%s NOPASSWD: ALL\n", user, expires)
+}
+
+func pkgArchiveName(file string) string {
+	base, _, ok := strings.Cut(filepath.Base(file), ".pkg.tar.")
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(base, "-")
+	if len(parts) < 4 {
+		return ""
+	}
+	return strings.Join(parts[:len(parts)-3], "-")
 }
 
 // Run installs the plan. It checks the plan first and changes nothing if
@@ -80,17 +162,18 @@ func Run(ctx context.Context, p *Plan, m Machine, o Options) error {
 	if err != nil {
 		return fmt.Errorf("the arcus binary next to arcus-install: %w", err)
 	}
-	log, err := os.Create(o.Log)
+	log, err := openInstallLog(o.Log)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
+	o.Log = log.Name()
 
 	x := &installer{ctx: ctx, p: p, o: o, uefi: r.UEFI, facts: MachineFacts(p, r.UEFI, m.Root), desired: r.Desired,
-		out: io.MultiWriter(o.Stdout, log), in: bufio.NewReader(o.Stdin), devices: map[string]string{}, arcusBin: arcusBin}
-	// The plan holds no secrets; the log starts with it.
+		dotfilesCommit: r.DotfilesCommit, log: log, out: io.MultiWriter(o.Stdout, log),
+		in: bufio.NewReader(o.Stdin), devices: map[string]string{}, arcusBin: arcusBin}
 	fmt.Fprintln(log, "== plan")
-	if err := p.Encode(log); err != nil {
+	if err := redactPlan(p).Encode(log); err != nil {
 		return err
 	}
 	for _, w := range r.Warnings {
@@ -198,7 +281,7 @@ func (x *installer) secret(prompt string) (string, error) {
 // run runs a command with its output in the terminal and the log. stdin,
 // when given, is passed to it but not logged.
 func (x *installer) run(stdin string, name string, args ...string) error {
-	fmt.Fprintf(x.out, "+ %s %s\n", name, strings.Join(args, " "))
+	fmt.Fprintf(x.out, "+ %s %s\n", name, strings.Join(redactArgs(args), " "))
 	cmd := exec.CommandContext(x.ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = x.out, x.out
 	if stdin != "" {
@@ -469,7 +552,7 @@ func (x *installer) arcus() error {
 // or a clone of the dotfiles repository) and runs the first apply as the
 // user, through the same sudo path as on any other day. A temporary sudo
 // rule lets it run unattended.
-func (x *installer) modules() error {
+func (x *installer) modules() (err error) {
 	u := x.p.User.Name
 	home := "/home/" + u
 	if err := x.facts.Write(filepath.Join(target, machine.Dir, machine.Name)); err != nil {
@@ -484,8 +567,17 @@ func (x *installer) modules() error {
 		}
 	} else {
 		repo := filepath.Join(home, strings.TrimPrefix(x.p.Dotfiles.Path, "~/"))
-		if err := x.asUser("git", "clone", "--", x.p.Dotfiles.URL, repo); err != nil {
+		cloneArgs := append([]string{"git"}, gitSafeFlags...)
+		cloneArgs = append(cloneArgs, "clone", "--", x.p.Dotfiles.URL, repo)
+		if err := x.asUser(cloneArgs...); err != nil {
 			return err
+		}
+		if x.dotfilesCommit != "" {
+			resetArgs := append([]string{"git"}, gitSafeFlags...)
+			resetArgs = append(resetArgs, "-C", repo, "reset", "--hard", x.dotfilesCommit)
+			if err := x.asUser(resetArgs...); err != nil {
+				return fmt.Errorf("pinning dotfiles to checked commit %s: %w", x.dotfilesCommit, err)
+			}
 		}
 		if err := x.asUser("mkdir", "-p", home+"/.config"); err != nil {
 			return err
@@ -494,6 +586,9 @@ func (x *installer) modules() error {
 			return err
 		}
 		config = filepath.Join(repo, x.p.Dotfiles.Arcus)
+		if err := checkConfinedDotfiles(filepath.Join(target, repo), filepath.Join(target, config)); err != nil {
+			return err
+		}
 	}
 	if err := x.hostFile(filepath.Join(target, config), filepath.Join(target, home, ".local/state/arcus/host.toml")); err != nil {
 		return err
@@ -505,16 +600,30 @@ func (x *installer) modules() error {
 	if err != nil {
 		return err
 	}
-
-	// sudo applies the last matching rule, and sudoers.d is read in order.
-	rule := filepath.Join(target, "etc/sudoers.d/99-arcus-install")
-	if err := write(rule, u+" ALL=(ALL:ALL) NOPASSWD: ALL\n", 0o440); err != nil {
-		return err
-	}
-	defer os.Remove(rule)
 	if err := x.aurHelper(set, filepath.Join(target, config)); err != nil {
 		return err
 	}
+
+	// sudo applies the last matching rule, and sudoers.d is read in order.
+	// Stage and validate with visudo before publishing into sudoers.d.
+	tmpRuleInChroot := "/var/tmp/arcus-sudoers-install"
+	tmpRule := filepath.Join(target, tmpRuleInChroot)
+	if err := write(tmpRule, tempSudoersRule(u, time.Now()), 0o440); err != nil {
+		return err
+	}
+	defer os.Remove(tmpRule)
+	if err := x.chroot("visudo", "-cf", tmpRuleInChroot); err != nil {
+		return fmt.Errorf("validating temporary sudoers rule: %w", err)
+	}
+	rule := filepath.Join(target, "etc/sudoers.d/99-arcus-install")
+	if err := os.Rename(tmpRule, rule); err != nil {
+		return err
+	}
+	defer func() {
+		if rmErr := os.Remove(rule); rmErr != nil && !errors.Is(rmErr, iofs.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("removing temporary sudoers rule %s: %w", rule, rmErr))
+		}
+	}()
 	// A mirror that fails a download aborts the whole pacman transaction;
 	// apply picks up where it stopped, so a failed first apply gets two
 	// more tries.
@@ -570,16 +679,27 @@ func (x *installer) aurHelper(set module.Set, configDir string) error {
 	// Not /tmp: arch-chroot mounts a fresh one for every command.
 	build := "/var/tmp/arcus-" + pkg
 	defer os.RemoveAll(filepath.Join(target, build))
-	if err := x.asUser("git", "clone", "--depth", "1", "https://aur.archlinux.org/"+pkg+".git", build); err != nil {
+	cloneArgs := append([]string{"git"}, gitSafeFlags...)
+	cloneArgs = append(cloneArgs, "clone", "--depth", "1", "--", "https://aur.archlinux.org/"+pkg+".git", build)
+	if err := x.asUser(cloneArgs...); err != nil {
 		return err
 	}
-	if err := x.asUser("sh", "-c", "cd "+build+" && makepkg --noconfirm"); err != nil {
+	if err := x.asUser("env", "--chdir="+build, "makepkg", "--noconfirm"); err != nil {
 		return err
 	}
-	files, _ := filepath.Glob(filepath.Join(target, build, pkg+"-*.pkg.tar.*"))
-	files = slices.DeleteFunc(files, func(f string) bool { return strings.Contains(f, "-debug-") })
+	files, _ := filepath.Glob(filepath.Join(target, build, "*.pkg.tar.*"))
+	files = slices.DeleteFunc(files, func(f string) bool {
+		return strings.HasSuffix(f, ".sig") || pkgArchiveName(f) != pkg
+	})
 	if len(files) != 1 {
 		return fmt.Errorf("building %s gave %d packages", pkg, len(files))
+	}
+	info, err := os.Lstat(files[0])
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", files[0])
 	}
 	return x.chroot("pacman", "-U", "--noconfirm", "--", strings.TrimPrefix(files[0], target))
 }
@@ -623,11 +743,20 @@ func (x *installer) bootloader() error {
 }
 
 func (x *installer) finish() error {
-	log, err := os.ReadFile(x.o.Log)
+	rule := filepath.Join(target, "etc/sudoers.d/99-arcus-install")
+	if _, err := os.Lstat(rule); err == nil {
+		return fmt.Errorf("temporary sudoers rule %s is still present", rule)
+	} else if !errors.Is(err, iofs.ErrNotExist) {
+		return fmt.Errorf("checking %s: %w", rule, err)
+	}
+	if _, err := x.log.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	logData, err := io.ReadAll(x.log)
 	if err != nil {
 		return err
 	}
-	if err := write(filepath.Join(target, "var/log/arcus-install.log"), string(log), 0o600); err != nil {
+	if err := write(filepath.Join(target, "var/log/arcus-install.log"), string(logData), 0o600); err != nil {
 		return err
 	}
 	if swap := x.devices["swap"]; swap != "" {

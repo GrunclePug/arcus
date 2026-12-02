@@ -227,3 +227,20 @@ func TestDotfiles(t *testing.T) {
 		t.Errorf("a failed clone must be shown:\n%s", screen(m))
 	}
 }
+
+func TestSecretFieldsPreserveWhitespace(t *testing.T) {
+	m := newModel(env(t), Defaults())
+	key(m, "enter", "enter", "enter", "down", "enter") // encryption: yes
+	key(m, "  luks  ", "tab", "  luks  ", "enter")
+	if m.result.Passphrase != "  luks  " {
+		t.Fatalf("passphrase = %q, want leading/trailing spaces preserved", m.result.Passphrase)
+	}
+	key(m, "enter", "enter", "enter", "enter", "enter", "enter", "enter")
+	key(m, "  me  ", "tab", "  pw  ", "tab", "  pw  ", "enter")
+	if m.plan.User.Name != "me" {
+		t.Errorf("username = %q, want trimmed %q", m.plan.User.Name, "me")
+	}
+	if m.result.Password != "  pw  " {
+		t.Errorf("password = %q, want leading/trailing spaces preserved", m.result.Password)
+	}
+}

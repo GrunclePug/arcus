@@ -685,6 +685,12 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 				}
 			}
 		}
+		rule := filepath.Join(a.root, "etc/sudoers.d/99-arcus-install")
+		if _, err := os.Lstat(rule); err == nil {
+			r.problem("leftover installer sudoers rule %s grants passwordless root; remove it with: sudo rm -f %s", rule, rule)
+		} else if !errors.Is(err, iofs.ErrNotExist) && !(a.euid != 0 && errors.Is(err, iofs.ErrPermission)) {
+			r.problem("checking %s: %v", rule, err)
+		}
 	}
 
 	in := plan.Input{Repository: a.packages.Name()}

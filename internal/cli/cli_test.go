@@ -4616,4 +4616,20 @@ func TestExecSystemHardening(t *testing.T) {
 			t.Fatalf("writable-binary note must not fail doctor:\n%s", e.out.String())
 		}
 	})
+
+	t.Run("doctor flags leftover installer sudoers rule", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("a", "", nil)
+		must(t, e.run("on", "-y", "a"))
+		rule := filepath.Join(e.root, "etc/sudoers.d/99-arcus-install")
+		must(t, os.MkdirAll(filepath.Dir(rule), 0o755))
+		must(t, os.WriteFile(rule, []byte("u ALL=(ALL:ALL) NOPASSWD: ALL\n"), 0o440))
+		e.out.Reset()
+		if err := e.run("doctor"); err == nil {
+			t.Fatalf("expected doctor to report leftover sudoers rule:\n%s", e.out.String())
+		}
+		if !strings.Contains(e.out.String(), "99-arcus-install") {
+			t.Fatalf("doctor output missing 99-arcus-install:\n%s", e.out.String())
+		}
+	})
 }
