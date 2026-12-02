@@ -23,3 +23,23 @@ func TestLineDiff(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeTerminal(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"plain text\twith tab", "plain text\twith tab"},
+		{"Österreich Ārchus", "Österreich Ārchus"},
+		{"\x1b[2J\x1b[Hfake\r\n", `\x1b[2J\x1b[Hfake\x0d\x0a`},
+		{"a\x7fb\u0085c\u202ed", `a\x7fb\x85c\u202ed`},
+		{"bad\xffutf8", `bad\xffutf8`},
+	}
+	for _, tt := range tests {
+		if got := sanitizeTerminal(tt.in); got != tt.want {
+			t.Errorf("sanitizeTerminal(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if got := sanitizeLines("line1\x1b[31m\nline2\r"); got != "line1\\x1b[31m\nline2\\x0d" {
+		t.Errorf("sanitizeLines = %q", got)
+	}
+}

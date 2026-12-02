@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/grunclepug/arcus/internal/atomicfile"
 )
@@ -29,10 +31,27 @@ const (
 // whenever they run from the tree (a test, a hook importing a sibling);
 // deployed, it would churn on every run and its stale links break removals
 // once the source moves.
+func hasUnsafePathName(name string) bool {
+	if !utf8.ValidString(name) {
+		return true
+	}
+	for _, r := range name {
+		if !unicode.IsPrint(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func walkTree(tree string, fn iofs.WalkDirFunc) error {
 	return filepath.WalkDir(tree, func(path string, d iofs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && d.Name() == "__pycache__" {
-			return filepath.SkipDir
+		if err == nil && path != tree {
+			if hasUnsafePathName(d.Name()) {
+				return fmt.Errorf("%q: path contains non-printable or invalid UTF-8 characters; rename it", path)
+			}
+			if d.IsDir() && d.Name() == "__pycache__" {
+				return filepath.SkipDir
+			}
 		}
 		return fn(path, d, err)
 	})

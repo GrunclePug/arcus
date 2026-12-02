@@ -439,3 +439,39 @@ func TestAptPackageNames(t *testing.T) {
 		t.Fatalf("apt names = %v, refused = %v", ok, bad)
 	}
 }
+
+func TestRejectsUnsafePathCharsAndLinkArrow(t *testing.T) {
+	load := func(t *testing.T, body string) error {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "mod")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(dir)
+		return err
+	}
+
+	// Valid UTF-8 printable names (like Ö and Ā) must stay allowed.
+	if err := load(t, "dirs = [\"Musik/Österreich\", \"Ārchus\"]\n"); err != nil {
+		t.Fatalf("valid UTF-8 dir rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"dir ESC", "dirs = [\"foo\\u001bbar\"]\n"},
+		{"dir bidi", "dirs = [\"foo\\u202ebar\"]\n"},
+		{"link arrow in key", "links = { \"a -> b\" = \"c\" }\n"},
+		{"link arrow in target", "links = { \"a\" = \"b -> c\" }\n"},
+		{"link CR", "links = { \"a\\rb\" = \"c\" }\n"},
+		{"appimage ESC", "[appimages.app]\nurl = \"https://example.org/app.AppImage\"\nsha256 = \"" + strings.Repeat("a", 64) + "\"\npath = \"Apps/\\u001bapp.AppImage\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := load(t, tc.body); err == nil {
+				t.Fatalf("%s: expected error", tc.name)
+			}
+		})
+	}
+}

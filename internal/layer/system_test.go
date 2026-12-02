@@ -327,3 +327,20 @@ func TestSystemRejectsWorldWritableAncestorButAllowsGroupWritable(t *testing.T) 
 	sb.moduleFile("ok", "staff/app.conf", "data")
 	must(t, sb.activate("ok"))
 }
+
+func TestWalkTreeRejectsControlAndBidiFilenames(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	// Printable UTF-8 (Ö, Ā) is fine.
+	sb.moduleFile("utf8ok", "Österreich/Ā.conf", "ok")
+	must(t, sb.activate("utf8ok"))
+
+	// Control character in filename or directory component is refused.
+	sb.moduleFile("esc", "app\x1b[2J.conf", "bad")
+	if _, err := sb.s.Preview("esc", nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "non-printable") {
+		t.Fatalf("Preview on ESC filename = %v", err)
+	}
+	sb.moduleFile("bidi", "dir\u202e/file.conf", "bad")
+	if _, err := sb.s.Preview("bidi", nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "non-printable") {
+		t.Fatalf("Preview on bidi dirname = %v", err)
+	}
+}

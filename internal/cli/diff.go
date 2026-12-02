@@ -2,9 +2,16 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
 )
+
+// maxDiffBytes bounds each file read for terminal diff output.
+const maxDiffBytes = 4 << 20
 
 // printDiff shows how a deployed copied file differs from its changed source,
 // when the changed entry is the one live at that path.
@@ -22,17 +29,94 @@ func (a *app) printDiff(h *half, hostPath string) {
 			if e.Host != hostPath {
 				continue
 			}
-			old, err1 := os.ReadFile(hostPath)
-			cur, err2 := os.ReadFile(e.Src)
+			old, oldLarge, err1 := readDiffFile(hostPath)
+			cur, curLarge, err2 := readDiffFile(e.Src)
 			if err1 != nil || err2 != nil {
 				return
 			}
+			if oldLarge || curLarge {
+				fmt.Fprintln(a.stdout, "          (too large to show a diff)")
+				return
+			}
 			for _, line := range lineDiff(string(old), string(cur)) {
-				fmt.Fprintf(a.stdout, "          %s\n", line)
+				fmt.Fprintf(a.stdout, "          %s\n", sanitizeTerminal(line))
 			}
 			return
 		}
 	}
+}
+
+func readDiffFile(path string) (data []byte, tooLarge bool, err error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false, err
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxDiffBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > maxDiffBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
+// sanitizeTerminal escapes non-printable runes (C0, DEL, C1, bidi controls,
+// zero-width characters) and invalid UTF-8 bytes so untrusted filenames or
+// file contents cannot inject terminal control sequences before confirmation.
+// Tabs are preserved; newlines are escaped so single-line entries cannot forge
+// extra output lines.
+func sanitizeTerminal(s string) string {
+	clean := utf8.ValidString(s)
+	if clean {
+		for _, r := range s {
+			if r != '\t' && !unicode.IsPrint(r) {
+				clean = false
+				break
+			}
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+			i++
+			continue
+		}
+		if r == '\t' || unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else if r < 0x100 {
+			fmt.Fprintf(&b, "\\x%02x", r)
+		} else if r <= 0xffff {
+			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			fmt.Fprintf(&b, "\\U%08x", r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// sanitizeLines applies sanitizeTerminal to each line of a multi-line string.
+func sanitizeLines(s string) string {
+	if !strings.Contains(s, "\n") {
+		return sanitizeTerminal(s)
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = sanitizeTerminal(line)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // maxDiffCells bounds the LCS table; config files are far below it.

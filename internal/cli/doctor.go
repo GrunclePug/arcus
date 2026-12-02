@@ -36,11 +36,11 @@ type report struct {
 
 func (r *report) problem(format string, args ...any) {
 	r.issues++
-	fmt.Fprintf(r.w, "  ✗ "+format+"\n", args...)
+	fmt.Fprintf(r.w, "  ✗ %s\n", sanitizeLines(fmt.Sprintf(format, args...)))
 }
 
 func (r *report) note(format string, args ...any) {
-	fmt.Fprintf(r.w, "  · "+format+"\n", args...)
+	fmt.Fprintf(r.w, "  · %s\n", sanitizeLines(fmt.Sprintf(format, args...)))
 }
 
 // fixable is a problem -fix has a repair for.

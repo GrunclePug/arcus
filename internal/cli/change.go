@@ -245,7 +245,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	}
 	a.printPlan(steps)
 	for _, n := range notes {
-		fmt.Fprintf(a.stdout, "  = %s\n", n)
+		fmt.Fprintf(a.stdout, "  = %s\n", sanitizeTerminal(n))
 	}
 	if o.dry {
 		return nil
@@ -918,7 +918,7 @@ func (a *app) printPlan(steps []plan.Step) {
 		if s.Stage.Root() {
 			who = "root"
 		}
-		fmt.Fprintf(a.stdout, "%s  %s\n", who, describe(s))
+		fmt.Fprintf(a.stdout, "%s  %s\n", who, sanitizeTerminal(describe(s)))
 		var diffHalf *half
 		if s.Op == plan.Restack {
 			if s.Stage.Root() {
@@ -928,7 +928,7 @@ func (a *app) printPlan(steps []plan.Step) {
 			}
 		}
 		for _, c := range s.Changes {
-			fmt.Fprintf(a.stdout, "        %s\n", c)
+			fmt.Fprintf(a.stdout, "        %s\n", sanitizeTerminal(c))
 			if diffHalf != nil && strings.HasPrefix(c, "~ ") {
 				a.printDiff(diffHalf, c[2:])
 			}

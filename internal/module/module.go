@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 )
@@ -212,6 +214,9 @@ func (m *Module) validate() error {
 		if !homeRelative(d) {
 			return fmt.Errorf("dirs: %q must be a relative path inside $HOME", d)
 		}
+		if HasUnsafeChars(d) {
+			return fmt.Errorf("dirs: %q contains non-printable or invalid UTF-8 characters", d)
+		}
 		if hasBackupDir(d) {
 			return fmt.Errorf("dirs: %q uses reserved path component %q; rename it", d, backupDir)
 		}
@@ -223,6 +228,12 @@ func (m *Module) validate() error {
 		for _, s := range []string{p, target} {
 			if !homeRelative(s) {
 				return fmt.Errorf("links: %q must be a relative path inside $HOME", s)
+			}
+			if HasUnsafeChars(s) {
+				return fmt.Errorf("links: %q contains non-printable or invalid UTF-8 characters", s)
+			}
+			if strings.Contains(s, linkArrow) {
+				return fmt.Errorf("links: %q cannot contain %q", s, linkArrow)
 			}
 			if hasBackupDir(s) {
 				return fmt.Errorf("links: %q uses reserved path component %q; rename it", s, backupDir)
@@ -295,6 +306,9 @@ func (m *Module) validateAppImages() error {
 		}
 		if !homeRelative(ai.Path) {
 			return fmt.Errorf("appimages.%s: path %q must be a relative path inside $HOME", name, ai.Path)
+		}
+		if HasUnsafeChars(ai.Path) {
+			return fmt.Errorf("appimages.%s: path %q contains non-printable or invalid UTF-8 characters", name, ai.Path)
 		}
 		if hasBackupDir(ai.Path) {
 			return fmt.Errorf("appimages.%s: path %q uses reserved path component %q; rename it", name, ai.Path, backupDir)
@@ -474,6 +488,20 @@ func CompareCategories(a, b string) int {
 		return 2
 	}
 	return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a, b))
+}
+
+// HasUnsafeChars reports whether s is invalid UTF-8 or contains any
+// non-printable rune (C0, DEL, C1, bidi controls, or zero-width characters).
+func HasUnsafeChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func homeRelative(p string) bool {

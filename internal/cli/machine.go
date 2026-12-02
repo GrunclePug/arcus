@@ -46,7 +46,7 @@ func (a *app) cmdMachine(args []string) (err error) {
 	}
 	fmt.Fprintf(a.stdout, "root  write the machine module in %s:\n", dir)
 	for _, c := range changes {
-		fmt.Fprintf(a.stdout, "        %s\n", c)
+		fmt.Fprintf(a.stdout, "        %s\n", sanitizeTerminal(c))
 	}
 	if o.dry {
 		return nil
