@@ -72,11 +72,11 @@ type app struct {
 	version  string // the running version, "dev" unless built by make
 	releases string // the latest-release URL; empty skips doctor's check
 
-	user     string // the main user's login name
-	paths    config.Paths
-	cfg      *config.Config
-	modules  module.Set
-	profiles profile.Set
+	user       string // the main user's login name
+	paths      config.Paths
+	cfg        *config.Config
+	modules    module.Set
+	profiles   profile.Set
 	packages   system.Packages
 	rebuild    []string          // own builds to build again even if unchanged
 	stagedPkgs map[string]string // root stage 6: pkg name -> root-owned staged archive path

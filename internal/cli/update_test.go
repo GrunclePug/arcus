@@ -154,8 +154,7 @@ func TestUpdateHardening(t *testing.T) {
 		}))
 		defer plain.Close()
 
-		var tlsSrv *httptest.Server
-		tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, plain.URL+"/arcus", http.StatusFound)
 		}))
 		defer tlsSrv.Close()
