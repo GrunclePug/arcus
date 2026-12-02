@@ -120,14 +120,6 @@ func (a *app) execSystem(args []string) error {
 			return errors.New("exec-system -mv: want <old> <new> <old dir> <new dir>")
 		}
 		oldName, newName, oldDir, newDir := fs.Arg(0), fs.Arg(1), fs.Arg(2), fs.Arg(3)
-		for _, name := range []string{oldName, newName} {
-			if err := module.ValidateName(name); err != nil {
-				return err
-			}
-			if name == machine.Name {
-				return fmt.Errorf("exec-system -mv: %q is the machine module and cannot be renamed", name)
-			}
-		}
 		m := a.modules[oldName]
 		if m == nil {
 			return fmt.Errorf("exec-system -mv: unknown module %q", oldName)
@@ -138,9 +130,8 @@ func (a *app) execSystem(args []string) error {
 		if a.modules[newName] != nil || a.profiles[newName] != nil {
 			return fmt.Errorf("exec-system -mv: %q already exists", newName)
 		}
-		wantNewDir := filepath.Join(filepath.Dir(m.Dir), newName)
-		if oldDir != m.Dir || newDir != wantNewDir {
-			return fmt.Errorf("exec-system -mv: paths (%q -> %q) do not match module %q (%q -> %q)", oldDir, newDir, oldName, m.Dir, wantNewDir)
+		if oldDir != m.Dir {
+			return fmt.Errorf("exec-system -mv: old directory %q does not match module %q (%q)", oldDir, oldName, m.Dir)
 		}
 		return a.renameHalf(h, oldName, newName, oldDir, newDir)
 	}

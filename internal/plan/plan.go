@@ -315,8 +315,7 @@ type Half struct {
 	// enablement to undo while additions still repair it.
 	UnitIndirect map[string]bool
 	Groups       map[string]bool // system half: the main user's groups
-	Dirs         map[string]bool // user half: home directories that exist (following symlinks, for additions)
-	RealDirs     map[string]bool // user half: real home directories (Lstat, for removals); falls back to Dirs when nil
+	Dirs         map[string]bool // user half: home directories that exist
 	Links        map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
 	// want to know about: an AppImage that changed since arcus installed it.
@@ -442,11 +441,7 @@ func User(in Input, h Half) ([]Step, error) {
 	// After the layers, so a directory that held only deployed files is empty.
 	steps = append(steps, unlinks...)
 	steps = append(steps, appImageRemovals(in, h)...)
-	rmDirs := h.RealDirs
-	if rmDirs == nil {
-		rmDirs = h.Dirs
-	}
-	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, rmDirs)...)
+	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)...)
 	steps = append(steps, packageRemovals(in, h, Remove, AURRemove, state.AUR)...)
 	steps = append(steps, additions(in, h.State, Install, AURInstall, state.AUR, h.Installed)...)
 	steps = append(steps, mkdirs...)
@@ -502,7 +497,7 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 				continue
 			}
 			host := filepath.Join(h.Layer.Target, p)
-			if h.Layer.OwnData(host) {
+			if h.Layer.OwnDataOrAncestor(host) {
 				return fmt.Errorf("module %s links ~/%s: refusing to place a link inside arcus's own data", s.Module, p)
 			}
 			for _, m := range in.Desired {
@@ -604,7 +599,7 @@ func appImageAdditions(in Input, h Half, unlinked []string) ([]Step, error) {
 		for _, p := range declares[name] {
 			d, _ := in.Modules[name].AppImageAt(p)
 			path := filepath.Join(h.Layer.Target, p)
-			if h.Layer.OwnData(path) {
+			if h.Layer.OwnDataOrAncestor(path) {
 				return nil, fmt.Errorf("module %s puts an AppImage at ~/%s, inside arcus's own data", name, p)
 			}
 			if dir := h.Layer.SymlinkedParent(path); dir != "" {

@@ -148,7 +148,7 @@ func validateOwnedName(kind, name string) error {
 	case HomeDirs, HomeAppImages:
 		return nil
 	case HomeLinks:
-		if strings.Count(name, " -> ") != 1 {
+		if from, to, ok := strings.Cut(name, " -> "); !ok || from == "" || to == "" {
 			return fmt.Errorf("invalid link record %q", name)
 		}
 		return nil

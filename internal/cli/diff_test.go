@@ -43,3 +43,9 @@ func TestSanitizeTerminal(t *testing.T) {
 		t.Errorf("sanitizeLines = %q", got)
 	}
 }
+
+func TestReadDiffFileRejectsNonRegular(t *testing.T) {
+	if _, _, err := readDiffFile(t.TempDir()); err == nil {
+		t.Fatal("readDiffFile on directory returned nil error")
+	}
+}

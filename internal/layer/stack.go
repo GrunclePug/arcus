@@ -59,12 +59,8 @@ type Stacker struct {
 	// ProtectedFiles are files (such as the running binary) that no module
 	// may deploy over or replace via an ancestor.
 	ProtectedFiles []string
-	// MachineDir is the root-owned machine-local module directory (such as
-	// /etc/arcus/modules), exempt from SourceReadable when matched by resolved
-	// directory identity.
-	MachineDir string
-	// SourceReadable, when set, checks an opened source file in a non-machine
-	// module tree before reading it.
+	// SourceReadable, when set, checks an opened source file in a module
+	// tree before reading it.
 	SourceReadable func(path string, info os.FileInfo) error
 
 	// Warn receives non-fatal diagnostics. Defaults to slog.
@@ -168,7 +164,13 @@ func (s *Stacker) copyHost(host string) bool {
 // and the one with symlinks resolved, since ~/.config/arcus is usually a
 // link into a checkout that $HOME also reaches directly.
 func (s *Stacker) OwnData(host string) bool {
-	return s.ownDataWithCleared(host, "")
+	return s.ownDataWithCleared(host, "", false)
+}
+
+// OwnDataOrAncestor reports whether host lies inside arcus's own data or is
+// an ancestor of one of its protected directories.
+func (s *Stacker) OwnDataOrAncestor(host string) bool {
+	return s.ownDataWithCleared(host, "", true)
 }
 
 func resolveHost(host, clearedDir string, fn func(string) string) string {
@@ -180,7 +182,7 @@ func resolveHost(host, clearedDir string, fn func(string) string) string {
 	return filepath.Join(fn(filepath.Dir(host)), filepath.Base(host))
 }
 
-func (s *Stacker) ownDataWithCleared(host, clearedDir string) bool {
+func (s *Stacker) ownDataWithCleared(host, clearedDir string, ancestors bool) bool {
 	// The parent only: a deployed file is itself a link into a module.
 	real := resolveHost(host, clearedDir, resolved)
 	dirs := slices.Concat([]string{s.StateDir}, s.ProtectedDirs, slices.Collect(maps.Values(s.Dirs)))
@@ -188,7 +190,11 @@ func (s *Stacker) ownDataWithCleared(host, clearedDir string) bool {
 		if dir == "" {
 			continue
 		}
-		if isWithin(host, dir) || isWithin(real, resolved(dir)) {
+		rd := resolved(dir)
+		if isWithin(host, dir) || isWithin(real, rd) {
+			return true
+		}
+		if ancestors && (isWithin(dir, host) || isWithin(rd, real)) {
 			return true
 		}
 	}
@@ -298,7 +304,13 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 		}
 	}()
 
-	tree, _, _ := s.statTree(module)
+	tree, ok, err := s.statTree(module)
+	if err != nil {
+		return err
+	}
+	if !ok && len(plan) > 0 {
+		return fmt.Errorf("module %q tree disappeared during activation", module)
+	}
 	for _, e := range plan {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("activation of %q interrupted: %w", module, err)
@@ -372,27 +384,6 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 	return s.saveLedger(l)
 }
 
-func (s *Stacker) isMachineTree(tree string) bool {
-	if s.MachineDir == "" {
-		return false
-	}
-	mdirInfo, err := os.Stat(s.MachineDir)
-	if err != nil || !mdirInfo.IsDir() {
-		return false
-	}
-	parentInfo, err := os.Stat(filepath.Dir(filepath.Dir(filepath.Clean(tree))))
-	if err != nil || !os.SameFile(mdirInfo, parentInfo) {
-		return false
-	}
-	targetInfo, err := os.Stat(s.Target)
-	if err != nil {
-		return false
-	}
-	mst, ok1 := mdirInfo.Sys().(*syscall.Stat_t)
-	tst, ok2 := targetInfo.Sys().(*syscall.Stat_t)
-	return ok1 && ok2 && mst.Uid == tst.Uid
-}
-
 func (s *Stacker) readSource(tree, rel string) ([]byte, os.FileMode, error) {
 	f, info, err := openNoFollowInTree(tree, rel)
 	if err != nil {
@@ -402,7 +393,7 @@ func (s *Stacker) readSource(tree, rel string) ([]byte, os.FileMode, error) {
 	if !info.Mode().IsRegular() {
 		return nil, info.Mode(), fmt.Errorf("%s: not a regular file (files at this path are copied, never linked)", filepath.Join(tree, rel))
 	}
-	if s.SourceReadable != nil && !s.isMachineTree(tree) {
+	if s.SourceReadable != nil {
 		if err := s.SourceReadable(filepath.Join(tree, rel), info); err != nil {
 			return nil, info.Mode(), err
 		}
@@ -418,18 +409,11 @@ func (s *Stacker) deployEntry(tree string, e Entry) error {
 	if e.Kind == KindLink {
 		return symlinkReplace(e.Src, e.Host)
 	}
-	var data []byte
-	var srcMode os.FileMode
-	var err error
-	if tree != "" {
-		if rel, rerr := filepath.Rel(tree, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			data, srcMode, err = s.readSource(tree, rel)
-		} else {
-			data, srcMode, err = readRegular(e.Src)
-		}
-	} else {
-		data, srcMode, err = readRegular(e.Src)
+	rel, ok := inTree(tree, e.Src)
+	if !ok {
+		return fmt.Errorf("%s is outside module tree %q", e.Src, tree)
 	}
+	data, srcMode, err := s.readSource(tree, rel)
 	if err != nil {
 		return err
 	}
@@ -441,10 +425,6 @@ func (s *Stacker) deployEntry(tree string, e Entry) error {
 		return err
 	}
 	return atomicfile.WriteOwned(e.Host, data, mode, e.UID, e.GID)
-}
-
-func deploy(e Entry) error {
-	return (&Stacker{}).deployEntry("", e)
 }
 
 // Preview returns what activating module on top of activeStack would do,
@@ -1161,7 +1141,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 				return nil
 			}
 		}
-		if s.ownDataWithCleared(host, clearedDir) {
+		if s.ownDataWithCleared(host, clearedDir, true) {
 			problems = append(problems, fmt.Sprintf("%s: refusing to layer over arcus's own data", host))
 			return nil
 		}

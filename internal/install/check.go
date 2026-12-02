@@ -254,9 +254,11 @@ func checkConfinedDotfiles(repo, configDir string) error {
 			if err := checkPath(p); err != nil {
 				return err
 			}
-			if sub == "modules" && e.IsDir() {
-				if err := checkPath(filepath.Join(p, "module.toml")); err != nil {
-					return err
+			if sub == "modules" {
+				if info, err := os.Stat(p); err == nil && info.IsDir() {
+					if err := checkPath(filepath.Join(p, "module.toml")); err != nil {
+						return err
+					}
 				}
 			}
 		}

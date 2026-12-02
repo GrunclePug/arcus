@@ -14,10 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/grunclepug/arcus/internal/atomicfile"
+	"github.com/grunclepug/arcus/internal/module"
 )
 
 // access(2) mode bits; the syscall package does not export them on Linux.
@@ -31,22 +30,10 @@ const (
 // whenever they run from the tree (a test, a hook importing a sibling);
 // deployed, it would churn on every run and its stale links break removals
 // once the source moves.
-func hasUnsafePathName(name string) bool {
-	if !utf8.ValidString(name) {
-		return true
-	}
-	for _, r := range name {
-		if !unicode.IsPrint(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func walkTree(tree string, fn iofs.WalkDirFunc) error {
 	return filepath.WalkDir(tree, func(path string, d iofs.DirEntry, err error) error {
 		if err == nil && path != tree {
-			if hasUnsafePathName(d.Name()) {
+			if module.HasUnsafeChars(d.Name()) {
 				return fmt.Errorf("%q: path contains non-printable or invalid UTF-8 characters; rename it", path)
 			}
 			if d.IsDir() && d.Name() == "__pycache__" {
@@ -55,6 +42,19 @@ func walkTree(tree string, fn iofs.WalkDirFunc) error {
 		}
 		return fn(path, d, err)
 	})
+}
+
+// inTree reports whether src lies strictly inside tree and returns its
+// relative path.
+func inTree(tree, src string) (string, bool) {
+	if tree == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(tree, src)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
 }
 
 // inCache reports whether e lies inside a Python bytecode cache: a directory
@@ -273,24 +273,6 @@ func hashFile(path string) (string, error) {
 		return "", fmt.Errorf("hashing %q: %w", path, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// readRegular reads a regular file without following a leaf symlink or
-// blocking on a FIFO, returning its content and mode from the same FD.
-func readRegular(path string) ([]byte, os.FileMode, error) {
-	f, info, err := openNoFollow(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
-	if !info.Mode().IsRegular() {
-		return nil, info.Mode(), fmt.Errorf("%s is not a regular file", path)
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, info.Mode(), err
-	}
-	return data, info.Mode(), nil
 }
 
 // copyMode is the mode a system file is deployed with: 0755 if the module

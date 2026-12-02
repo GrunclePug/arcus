@@ -697,5 +697,25 @@ func TestInstallHardening(t *testing.T) {
 		if _, _, err := Modules(context.Background(), p, machine.Facts{}); err == nil || !strings.Contains(err.Error(), "outside dotfiles repository") {
 			t.Fatalf("Modules with escaping symlink = %v, want confinement error", err)
 		}
+
+		// Symlinked module directory inside the repo whose module.toml escapes is also refused.
+		if err := os.RemoveAll(evilDir); err != nil {
+			t.Fatal(err)
+		}
+		realEvil := filepath.Join(repo, "shared-evil")
+		if err := os.MkdirAll(realEvil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(realEvil, "module.toml")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../../shared-evil", evilDir); err != nil {
+			t.Fatal(err)
+		}
+		gitRun("add", "-A")
+		gitRun("commit", "-m", "symlinked module dir escape")
+		if _, _, err := Modules(context.Background(), p, machine.Facts{}); err == nil || !strings.Contains(err.Error(), "outside dotfiles repository") {
+			t.Fatalf("Modules with escaping manifest behind symlinked module dir = %v, want confinement error", err)
+		}
 	})
 }

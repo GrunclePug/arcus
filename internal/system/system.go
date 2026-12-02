@@ -1102,11 +1102,6 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 	return inst.installableFor(unit), nil
 }
 
-// IsLinkedUnit reports whether unit has a top-level external symlink in
-// dirs[0] whose first-hop parent lies outside systemd's unit search
-// directories (such as a `systemctl link` unit).
-// `systemctl disable` removes such top-level symlinks and `systemctl enable`
-// cannot recreate them.
 func validUnitName(name string) bool {
 	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "-") || strings.Contains(name, "/") || !utf8.ValidString(name) {
 		return false
@@ -1119,6 +1114,11 @@ func validUnitName(name string) bool {
 	return true
 }
 
+// IsLinkedUnit reports whether unit has a top-level external symlink in
+// dirs[0] whose first-hop parent lies outside systemd's unit search
+// directories (such as a `systemctl link` unit).
+// `systemctl disable` removes such top-level symlinks and `systemctl enable`
+// cannot recreate them.
 func IsLinkedUnit(root string, dirs []string, unit string) (bool, error) {
 	if len(dirs) == 0 || !validUnitName(unit) {
 		return false, nil
@@ -1227,9 +1227,6 @@ func lookupUnit(root string, dirs []string, name string) (string, unitStatus, er
 			continue
 		}
 		p := filepath.Join(rdir, name)
-		if filepath.Dir(p) != rdir {
-			return "", unitNotFound, nil
-		}
 		fi, err := os.Lstat(p)
 		if errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
@@ -1468,12 +1465,12 @@ func logicalLines(data string) []string {
 	return lines
 }
 
+const maxUnitBytes = 1 << 20
+
 // readInstall reads the [Install] section of path. When isTemplate is true,
 // DefaultInstance= updates the instance used for %i expansion on subsequent
 // Also= lines, matching systemd's line-by-line parser; otherwise initialInst
 // is fixed throughout.
-const maxUnitBytes = 1 << 20
-
 func readInstall(path, initialInst string, isTemplate bool) (installSection, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {

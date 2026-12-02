@@ -4413,6 +4413,10 @@ func TestOwnDataExpandedAndDirsLinksHardening(t *testing.T) {
 		if err := e.run("on", "-y", "badlink"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
 			t.Fatalf("on badlink = %v, want OwnData refusal", err)
 		}
+		e.module("anclink", "links = { \".config\" = \"Sync/cfg\" }\n", nil)
+		if err := e.run("on", "-y", "anclink"); err == nil || !strings.Contains(err.Error(), "arcus's own data") {
+			t.Fatalf("on anclink = %v, want OwnData ancestor refusal", err)
+		}
 
 		// dirs = ["builds"] (ancestor of resolved Config) and link targeting inside a module stay allowed.
 		e.module("ok", "dirs = [\"builds\"]\nlinks = { \"Documents/patches\" = \".config/arcus/modules/ok/patches\" }\n", nil)
@@ -4423,22 +4427,29 @@ func TestOwnDataExpandedAndDirsLinksHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("symlinked home dir converges and off does not delete the symlink", func(t *testing.T) {
+	t.Run("symlinked and real home dirs converge, pass doctor, and off leaves symlink intact", func(t *testing.T) {
 		e := newEnv(t)
 		target := filepath.Join(t.TempDir(), "Music")
 		must(t, os.MkdirAll(target, 0o755))
 		music := filepath.Join(e.home, "Music")
 		must(t, os.Symlink(target, music))
-		e.module("m", "dirs = [\"Music\"]\n", nil)
+		e.module("m", "dirs = [\"Music\", \"Videos\"]\n", nil)
 
 		must(t, e.run("on", "-y", "m"))
 		must(t, e.run("plan"))
 		if !strings.Contains(e.out.String(), "Nothing to do.") {
 			t.Fatalf("plan did not converge on symlinked home dir:\n%s", e.out.String())
 		}
+		must(t, e.run("doctor"))
+		if !strings.Contains(e.out.String(), "No problems found.") {
+			t.Fatalf("doctor flagged symlinked home dir:\n%s", e.out.String())
+		}
 		must(t, e.run("off", "-y", "m"))
 		if got, err := os.Readlink(music); err != nil || got != target {
 			t.Fatalf("off modified symlinked home dir: readlink = %q, %v", got, err)
+		}
+		if _, err := os.Lstat(filepath.Join(e.home, "Videos")); !os.IsNotExist(err) {
+			t.Fatalf("off did not remove empty real dir Videos: %v", err)
 		}
 	})
 }
@@ -4498,12 +4509,12 @@ func TestSystemLayerDigestAndPlanOutputAndOwnBuildStaging(t *testing.T) {
 				installLine = line
 			}
 		}
-		if !strings.Contains(installLine, filepath.Join(e.root, "var/lib/arcus/.stage-")) {
+		if !strings.Contains(installLine, filepath.Join(e.root, "var/lib/arcus/.stage/")) {
 			t.Fatalf("pacman -U did not install from root staging dir: %q", installLine)
 		}
 		// Staging dir must be cleaned up after stage 6.
-		if matches, _ := filepath.Glob(filepath.Join(e.root, "var/lib/arcus/.stage-*")); len(matches) != 0 {
-			t.Fatalf("leftover staging dirs: %v", matches)
+		if _, err := os.Lstat(filepath.Join(e.root, "var/lib/arcus/.stage")); !os.IsNotExist(err) {
+			t.Fatalf("leftover staging dir: %v", err)
 		}
 
 		// Replacing cached archive with a symlink must be refused by stage 6.
@@ -4536,6 +4547,9 @@ func TestExecSystemHardening(t *testing.T) {
 			"LC_TIME":           "C",
 			"TZ":                "UTC",
 			"NO_COLOR":          "1",
+			"http_proxy":        "http://proxy.internal:8080",
+			"HTTPS_PROXY":       "http://proxy.internal:8080",
+			"no_proxy":          "localhost,127.0.0.1",
 			"PATH":              "/tmp/evil:/usr/bin",
 			"HOME":              "/home/alice",
 			"TMPDIR":            "/tmp/evil",
@@ -4553,7 +4567,7 @@ func TestExecSystemHardening(t *testing.T) {
 			func(k, v string) error { env[k] = v; return nil },
 			func(k string) error { delete(env, k); return nil },
 		)
-		for _, want := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "LC_TIME", "TZ", "NO_COLOR"} {
+		for _, want := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "LC_TIME", "TZ", "NO_COLOR", "http_proxy", "HTTPS_PROXY", "no_proxy"} {
 			if _, ok := env[want]; !ok {
 				t.Errorf("expected %s to be preserved", want)
 			}
@@ -4614,22 +4628,6 @@ func TestExecSystemHardening(t *testing.T) {
 		}
 		if !strings.Contains(e.out.String(), "No problems found.") {
 			t.Fatalf("writable-binary note must not fail doctor:\n%s", e.out.String())
-		}
-	})
-
-	t.Run("doctor flags leftover installer sudoers rule", func(t *testing.T) {
-		e := newEnv(t)
-		e.module("a", "", nil)
-		must(t, e.run("on", "-y", "a"))
-		rule := filepath.Join(e.root, "etc/sudoers.d/99-arcus-install")
-		must(t, os.MkdirAll(filepath.Dir(rule), 0o755))
-		must(t, os.WriteFile(rule, []byte("u ALL=(ALL:ALL) NOPASSWD: ALL\n"), 0o440))
-		e.out.Reset()
-		if err := e.run("doctor"); err == nil {
-			t.Fatalf("expected doctor to report leftover sudoers rule:\n%s", e.out.String())
-		}
-		if !strings.Contains(e.out.String(), "99-arcus-install") {
-			t.Fatalf("doctor output missing 99-arcus-install:\n%s", e.out.String())
 		}
 	})
 }

@@ -605,17 +605,33 @@ func (x *installer) modules() (err error) {
 	}
 
 	// sudo applies the last matching rule, and sudoers.d is read in order.
-	// Stage and validate with visudo before publishing into sudoers.d.
-	tmpRuleInChroot := "/var/tmp/arcus-sudoers-install"
-	tmpRule := filepath.Join(target, tmpRuleInChroot)
-	if err := write(tmpRule, tempSudoersRule(u, time.Now()), 0o440); err != nil {
+	// Stage privately inside root-only sudoers.d (names containing '.' are
+	// ignored by @includedir) and validate with visudo before publishing.
+	sudoersDir := filepath.Join(target, "etc/sudoers.d")
+	if err := os.MkdirAll(sudoersDir, 0o750); err != nil {
 		return err
 	}
+	tmpFile, err := os.CreateTemp(sudoersDir, ".99-arcus-install-*")
+	if err != nil {
+		return err
+	}
+	tmpRule := tmpFile.Name()
 	defer os.Remove(tmpRule)
-	if err := x.chroot("visudo", "-cf", tmpRuleInChroot); err != nil {
+	if _, err := tmpFile.WriteString(tempSudoersRule(u, time.Now())); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0o440); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := x.chroot("visudo", "-cf", "/etc/sudoers.d/"+filepath.Base(tmpRule)); err != nil {
 		return fmt.Errorf("validating temporary sudoers rule: %w", err)
 	}
-	rule := filepath.Join(target, "etc/sudoers.d/99-arcus-install")
+	rule := filepath.Join(sudoersDir, "99-arcus-install")
 	if err := os.Rename(tmpRule, rule); err != nil {
 		return err
 	}
@@ -743,12 +759,6 @@ func (x *installer) bootloader() error {
 }
 
 func (x *installer) finish() error {
-	rule := filepath.Join(target, "etc/sudoers.d/99-arcus-install")
-	if _, err := os.Lstat(rule); err == nil {
-		return fmt.Errorf("temporary sudoers rule %s is still present", rule)
-	} else if !errors.Is(err, iofs.ErrNotExist) {
-		return fmt.Errorf("checking %s: %w", rule, err)
-	}
 	if _, err := x.log.Seek(0, io.SeekStart); err != nil {
 		return err
 	}

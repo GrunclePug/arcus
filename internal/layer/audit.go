@@ -54,8 +54,8 @@ func (s *Stacker) Audit(module string, activeStack []string) (findings, notes []
 			entryFindings = append(entryFindings, df...)
 			notes = append(notes, dn...)
 		}
-		if e.Kind == KindCopy && tree != "" {
-			if rel, rerr := filepath.Rel(tree, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if e.Kind == KindCopy {
+			if rel, ok := inTree(tree, e.Src); ok {
 				data, srcMode, serr := s.readSource(tree, rel)
 				switch {
 				case isAbsent(serr):
@@ -404,8 +404,8 @@ func (s *Stacker) Stale(module string) ([]Change, error) {
 		}
 		relHost, rerr := filepath.Rel(s.Target, e.Host)
 		reservedHost := rerr == nil && hasBackupDirComponent(relHost)
-		if e.Kind == KindCopy && treeRoot != "" {
-			if rel, rerr := filepath.Rel(treeRoot, e.Src); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if e.Kind == KindCopy {
+			if rel, ok := inTree(treeRoot, e.Src); ok {
 				data, srcMode, serr := s.readSource(treeRoot, rel)
 				switch {
 				case isAbsent(serr):

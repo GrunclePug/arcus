@@ -134,12 +134,18 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 	return err
 }
 
+type stagedPkg struct {
+	pkg    string
+	recipe string
+}
+
 // localPackageFile returns the package archive path to inspect or install.
 // When root staged the batch into a private directory, only the staged copy
-// is returned so pacman -Qip and pacman -U never touch the user-writable cache.
+// matching both pkg and recipe is returned so pacman -Qip and pacman -U never
+// touch the user-writable cache.
 func (a *app) localPackageFile(pkg, recipe string) (string, error) {
 	if a.stagedPkgs != nil {
-		if staged, ok := a.stagedPkgs[pkg]; ok {
+		if staged, ok := a.stagedPkgs[stagedPkg{pkg, recipe}]; ok {
 			return staged, nil
 		}
 		return "", fmt.Errorf("no staged package %s for %s", pkg, a.pkgDir(pkg, recipe))
@@ -152,15 +158,21 @@ func (a *app) localPackageFile(pkg, recipe string) (string, error) {
 // SystemState before root inspects or installs them. Missing archives are left
 // unstaged so plan.Hash / CheckBatch report recipe drift normally.
 func (a *app) stageLocalBatch(in plan.Input, batch []string) (string, error) {
-	stageDir, err := os.MkdirTemp(a.paths.SystemState, ".stage-*")
-	if err != nil {
+	stageDir := filepath.Join(a.paths.SystemState, ".stage")
+	if err := os.RemoveAll(stageDir); err != nil {
+		return "", fmt.Errorf("clearing own-build staging dir: %w", err)
+	}
+	if err := os.Mkdir(stageDir, 0o700); err != nil {
 		return "", fmt.Errorf("creating own-build staging dir: %w", err)
 	}
-	a.stagedPkgs = map[string]string{}
+	a.stagedPkgs = map[stagedPkg]string{}
+	declares := in.Declares(state.Local)
 	pkgMod := map[string]string{}
-	for mod, pkgs := range in.Declares(state.Local) {
-		for _, pkg := range pkgs {
-			pkgMod[pkg] = mod
+	for _, mod := range in.Desired {
+		for _, pkg := range declares[mod] {
+			if _, seen := pkgMod[pkg]; !seen {
+				pkgMod[pkg] = mod
+			}
 		}
 	}
 	for _, pkg := range batch {
@@ -181,13 +193,11 @@ func (a *app) stageLocalBatch(in plan.Input, batch []string) (string, error) {
 			_ = os.RemoveAll(stageDir)
 			return "", fmt.Errorf("staging %s: %w", pkg, err)
 		}
-		if sig := file + ".sig"; func() bool { _, err := os.Lstat(sig); return err == nil }() {
-			if err := a.stageRegularFile(sig, dst+".sig"); err != nil {
-				_ = os.RemoveAll(stageDir)
-				return "", fmt.Errorf("staging %s signature: %w", pkg, err)
-			}
+		if err := a.stageRegularFile(file+".sig", dst+".sig"); err != nil && !errors.Is(err, iofs.ErrNotExist) {
+			_ = os.RemoveAll(stageDir)
+			return "", fmt.Errorf("staging %s signature: %w", pkg, err)
 		}
-		a.stagedPkgs[pkg] = dst
+		a.stagedPkgs[stagedPkg{pkg, recipe}] = dst
 	}
 	return stageDir, nil
 }

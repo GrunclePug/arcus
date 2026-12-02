@@ -393,7 +393,7 @@ func TestStateLoadValidation(t *testing.T) {
 		Modules: []string{"base"},
 		Owned: map[string]map[string][]string{
 			SystemUnits: {"base": {"wg-quick@.service"}},
-			HomeLinks:   {"base": {"Documents/REAPER Media -> Sync/REAPER Media"}},
+			HomeLinks:   {"base": {"Documents/REAPER Media -> Sync/REAPER Media", "old -> Projects/A -> B"}},
 			HomeDirs:    {"base": {"-dash-dir"}},
 		},
 		Built: map[string]string{"dwm": strings.Repeat("a", 64)},
@@ -412,7 +412,8 @@ func TestStateLoadValidation(t *testing.T) {
 		{"leading dash unit", `{"version":1,"owned":{"system-units":{"m":["--root=/tmp"]}}}`},
 		{"leading dash package", `{"version":1,"owned":{"pacman":{"m":["-r"]}}}`},
 		{"control char in dir", `{"version":1,"owned":{"home-dirs":{"m":["foo\u001bbar"]}}}`},
-		{"ambiguous link", `{"version":1,"owned":{"home-links":{"m":["a -> b -> c"]}}}`},
+		{"malformed link", `{"version":1,"owned":{"home-links":{"m":["no-arrow"]}}}`},
+		{"empty link target", `{"version":1,"owned":{"home-links":{"m":["a -> "]}}}`},
 		{"bad built hash", `{"version":1,"built":{"foo":"deadbeef"}}`},
 		{"bad module name", `{"version":1,"modules":["../evil"]}`},
 	} {

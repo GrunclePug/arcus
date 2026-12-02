@@ -78,8 +78,8 @@ type app struct {
 	modules    module.Set
 	profiles   profile.Set
 	packages   system.Packages
-	rebuild    []string          // own builds to build again even if unchanged
-	stagedPkgs map[string]string // root stage 6: pkg name -> root-owned staged archive path
+	rebuild    []string             // own builds to build again even if unchanged
+	stagedPkgs map[stagedPkg]string // root stage 6: {pkg, recipe} -> root-owned staged archive path
 
 	subject      string      // the history entry's subject: the command line
 	userLock     *state.Lock // the exclusive user lock, which git children inherit
@@ -92,7 +92,9 @@ const rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 func keepRootEnv(name string) bool {
 	switch name {
-	case "SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "TZ", "NO_COLOR":
+	case "SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "TZ", "NO_COLOR",
+		"http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy",
+		"HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY":
 		return true
 	}
 	return strings.HasPrefix(name, "LC_")
@@ -280,13 +282,7 @@ func (h *half) statePath() string { return filepath.Join(h.dir, "state.json") }
 func (h *half) loadState() (*state.State, error) { return state.Load(h.statePath()) }
 
 // lock takes the half's lock. An exclusive lock creates the state directory.
-// The system half's lock is root-only (0600), so unprivileged reads skip it:
-// state and ledgers are atomically replaced, and root re-plans under the
-// exclusive lock before mutating anything.
 func (h *half) lock(exclusive bool) (*state.Lock, error) {
-	if h.name == "system" && !exclusive {
-		return &state.Lock{}, nil
-	}
 	if exclusive {
 		if err := os.MkdirAll(h.dir, 0o755); err != nil {
 			return nil, fmt.Errorf("creating %s: %w", h.dir, err)
@@ -337,7 +333,6 @@ func (a *app) systemHalf() *half {
 			}
 		}
 	}
-	st.MachineDir = a.paths.Machine
 	if a.euid == 0 && a.sudoUID > 0 {
 		wantUID := a.sudoUID
 		st.SourceReadable = func(path string, info os.FileInfo) error {

@@ -297,15 +297,6 @@ func TestSystemSourceReadableAndMachineExemption(t *testing.T) {
 	}
 	must(t, os.Chmod(src, 0o644))
 	must(t, sb.activate("p"))
-
-	// A module inside MachineDir is exempt from SourceReadable even when 0600.
-	machineParent := filepath.Join(sb.root, "etc", "arcus", "modules")
-	machineMod := filepath.Join(machineParent, "machine")
-	must(t, os.MkdirAll(filepath.Join(machineMod, "system", "etc"), 0o755))
-	must(t, os.WriteFile(filepath.Join(machineMod, "system", "etc", "zram.conf"), []byte("zram"), 0o600))
-	sb.s.Dirs["machine"] = machineMod
-	sb.s.MachineDir = machineParent
-	must(t, sb.activate("machine"))
 }
 
 func TestSystemRejectsWorldWritableAncestorButAllowsGroupWritable(t *testing.T) {

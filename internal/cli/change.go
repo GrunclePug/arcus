@@ -350,7 +350,7 @@ func (a *app) present(kind string) (map[string]bool, error) {
 	case state.Groups:
 		return system.Groups(a.user)
 	case state.HomeDirs:
-		return a.homeDirs(true)
+		return a.homeDirs()
 	case state.HomeLinks:
 		return a.homeLinks()
 	case state.HomeAppImages:
@@ -362,10 +362,8 @@ func (a *app) present(kind string) (map[string]bool, error) {
 }
 
 // homeDirs reports which of the home directories that a module lists or
-// the user half records exist. follow uses Stat (so symlinked directories
-// count as present for additions); !follow uses Lstat (real directories only,
-// for removals).
-func (a *app) homeDirs(follow bool) (map[string]bool, error) {
+// the user half records exist.
+func (a *app) homeDirs() (map[string]bool, error) {
 	st, err := a.userHalf().loadState()
 	if err != nil {
 		return nil, err
@@ -378,12 +376,8 @@ func (a *app) homeDirs(follow bool) (map[string]bool, error) {
 		names = append(names, owned...)
 	}
 	present := map[string]bool{}
-	stat := os.Lstat
-	if follow {
-		stat = os.Stat
-	}
 	for _, n := range names {
-		if info, err := stat(filepath.Join(a.paths.Home, n)); err == nil && info.IsDir() {
+		if info, err := os.Stat(filepath.Join(a.paths.Home, n)); err == nil && info.IsDir() {
 			present[n] = true
 		}
 	}
@@ -429,9 +423,6 @@ func (a *app) presentForRemoval(kind string) (map[string]bool, error) {
 		}
 		maps.Copy(direct, indirectAny)
 		return direct, nil
-	}
-	if kind == state.HomeDirs {
-		return a.homeDirs(false)
 	}
 	return a.present(kind)
 }
@@ -511,11 +502,6 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 			return plan.Half{}, err
 		}
 		*q.into = m
-	}
-	if h.name == "user" && needs(in, st, state.HomeDirs) {
-		if s.RealDirs, err = a.homeDirs(false); err != nil {
-			return plan.Half{}, err
-		}
 	}
 	unitKind, user := state.UserUnits, true
 	if h.name == "system" {
@@ -1446,7 +1432,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		for _, n := range want {
 			p, target, _ := module.SplitLink(n)
 			host := filepath.Join(a.paths.Home, p)
-			if uh.layer.OwnData(host) {
+			if uh.layer.OwnDataOrAncestor(host) {
 				continue
 			}
 			if got, rerr := os.Readlink(host); rerr == nil && got == filepath.Join(a.paths.Home, target) {
@@ -1486,7 +1472,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 				!errors.Is(rmErr, syscall.EEXIST) &&
 				!errors.Is(rmErr, syscall.ENOENT) &&
 				!errors.Is(rmErr, syscall.ENOTDIR) {
-				err = rmErr
+				err = &os.PathError{Op: "rmdir", Path: host, Err: rmErr}
 				break
 			}
 		}
@@ -1580,7 +1566,7 @@ func (a *app) link(name string) error {
 	}
 	host := filepath.Join(a.paths.Home, p)
 	uh := a.userHalf()
-	if uh.layer.OwnData(host) {
+	if uh.layer.OwnDataOrAncestor(host) {
 		return fmt.Errorf("~/%s: refusing to place a link inside arcus's own data", p)
 	}
 	mods, err := uh.layer.LedgerCollisions(host, nil)

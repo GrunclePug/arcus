@@ -791,7 +791,7 @@ func (sb *sandbox) deployOldCache(name string, backup bool) (host, src string) {
 		e.Backup = host + ".orig"
 		must(t, os.Rename(host, e.Backup))
 	}
-	must(t, deploy(e))
+	must(t, sb.s.deployEntry(sb.s.tree("p"), e))
 	l.Entries = append(l.Entries, e)
 	must(t, sb.s.saveLedger(l))
 	return host, src

@@ -53,8 +53,11 @@ func readDiffFile(path string) (data []byte, tooLarge bool, err error) {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
 		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s: not a regular file", path)
 	}
 	data, err = io.ReadAll(io.LimitReader(f, maxDiffBytes+1))
 	if err != nil {
