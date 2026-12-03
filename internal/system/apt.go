@@ -544,9 +544,13 @@ func (Apt) Remove(r *Runner, names []string) error {
 func aptChange(r *Runner, op, names []string) error {
 	args := []string{"-o", aptExact, "-o", aptNoAutoKernel}
 	var env []string
-	if r.NoConfirm {
+	if r.NoConfirm || r.NonInteractive {
 		args = append(args, "-y")
-		env = []string{"DEBIAN_FRONTEND=noninteractive"}
+		env = append(env, "DEBIAN_FRONTEND=noninteractive")
+	}
+	if r.NonInteractive {
+		args = append(args, "-o", "Dpkg::Options::=--force-confold")
+		env = append(env, "UCF_FORCE_CONFFOLD=1")
 	}
 	args = append(args, op...)
 	args = append(append(args, "--"), aptNames(names)...)

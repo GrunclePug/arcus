@@ -5,11 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/machine"
@@ -40,6 +42,8 @@ func (a *app) execSystem(args []string) error {
 	local := fs.String("local", "", "comma-separated own builds of the install batch (own build install stage)")
 	rebuild := fs.String("rebuild", "", "comma-separated own builds to rebuild")
 	force := fs.Bool("f", false, "move edited files aside")
+	nonInteractive := fs.Bool("non-interactive", false, "unattended root execution")
+	probe := fs.Bool("probe", false, "verify passwordless root stage access without changing anything")
 	doctor := fs.Bool("doctor", false, "repair the system half")
 	mv := fs.Bool("mv", false, "rename: <old> <new> <old dir> <new dir>")
 	clean := fs.Bool("clean", false, "run arcus clean")
@@ -47,6 +51,21 @@ func (a *app) execSystem(args []string) error {
 	update := fs.Bool("update", false, "replace this binary: <file>")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	stageSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "stage" {
+			stageSet = true
+		}
+	})
+	if stageSet {
+		if *update || *doctor || *mv || *clean || *writeMachine {
+			return errors.New("exec-system: -stage cannot be combined with maintenance modes")
+		}
+		if !plan.Stage(*stage).Root() {
+			return fmt.Errorf("exec-system: %d is not a root stage", *stage)
+		}
 	}
 
 	sudoUser := a.getenv("SUDO_USER")
@@ -66,6 +85,19 @@ func (a *app) execSystem(args []string) error {
 		a.sudoUID = uid
 	} else if os.Geteuid() == 0 {
 		return errors.New("exec-system: missing SUDO_UID")
+	}
+	if *probe {
+		if !stageSet || !plan.Stage(*stage).Root() {
+			return errors.New("exec-system -probe requires a root -stage")
+		}
+		if fs.NArg() != 0 {
+			return errors.New("exec-system -probe takes no positional arguments")
+		}
+		return nil
+	}
+	if *nonInteractive {
+		signal.Ignore(syscall.SIGPIPE)
+		a.nonInteractive = true
 	}
 	if *update {
 		return a.installUpdate(*hash, fs.Args())
@@ -143,7 +175,16 @@ func (a *app) execSystem(args []string) error {
 	if !slices.Equal(in.Desired, fs.Args()) {
 		return errors.New("exec-system: the desired modules must be passed resolved")
 	}
-	r := &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: true}
+	r := &system.Runner{
+		Stdin:          a.stdin,
+		Stdout:         a.stdout,
+		Stderr:         a.stderr,
+		NoConfirm:      true,
+		NonInteractive: *nonInteractive,
+	}
+	if *nonInteractive {
+		r.Stdin = nil
+	}
 	if *clean {
 		steps, err := a.clean(in)
 		if err != nil {

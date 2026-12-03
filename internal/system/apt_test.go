@@ -1,12 +1,14 @@
 package system
 
 import (
+	"bytes"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPackagesForRelease(t *testing.T) {
@@ -126,24 +128,34 @@ func TestDetectPackagesFallback(t *testing.T) {
 
 func TestAptChangeFrontend(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/bin/sh\nprintf '%s\\n' \"$DEBIAN_FRONTEND\" \"$*\"\n"
+	script := "#!/bin/sh\nprintf '%s|%s\\n%s\\n' \"$DEBIAN_FRONTEND\" \"$UCF_FORCE_CONFFOLD\" \"$*\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "apt-get"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("DEBIAN_FRONTEND", "readline")
+	t.Setenv("UCF_FORCE_CONFFOLD", "")
 	for _, tc := range []struct {
-		yes      bool
-		frontend string
-	}{{false, "readline"}, {true, "noninteractive"}} {
+		yes            bool
+		nonInteractive bool
+		frontend       string
+		ucf            string
+		wantConfold    bool
+	}{
+		{false, false, "readline", "", false},
+		{true, false, "noninteractive", "", false},
+		{true, true, "noninteractive", "1", true},
+	} {
 		var out strings.Builder
-		r := &Runner{Stdout: &out, NoConfirm: tc.yes}
+		r := &Runner{Stdout: &out, NoConfirm: tc.yes, NonInteractive: tc.nonInteractive}
 		if err := (Apt{}).Install(r, []string{"pkg"}); err != nil {
 			t.Fatal(err)
 		}
-		frontend, args, _ := strings.Cut(out.String(), "\n")
-		if frontend != tc.frontend || strings.Contains(args, " -y ") != tc.yes {
-			t.Errorf("NoConfirm=%v: frontend=%q args=%q", tc.yes, frontend, args)
+		header, args, _ := strings.Cut(out.String(), "\n")
+		frontend, ucf, _ := strings.Cut(header, "|")
+		hasConfold := strings.Contains(args, "Dpkg::Options::=--force-confold")
+		if frontend != tc.frontend || ucf != tc.ucf || strings.Contains(args, " -y ") != tc.yes || hasConfold != tc.wantConfold {
+			t.Errorf("NoConfirm=%v NonInteractive=%v: frontend=%q ucf=%q args=%q", tc.yes, tc.nonInteractive, frontend, ucf, args)
 		}
 	}
 }
@@ -459,5 +471,28 @@ func TestAptBrokenDependencies(t *testing.T) {
 				t.Errorf("aptBrokenDependencies = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunInNonInteractiveTreatsWaitDelayAsSuccess(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	r := &Runner{
+		Stdout:         &stdout,
+		Stderr:         &stderr,
+		NonInteractive: true,
+		waitDelay:      100 * time.Millisecond,
+	}
+	// Child prints output, spawns a background grandchild that inherits stdout/stderr,
+	// and immediately exits 0. Go closes the pipes after WaitDelay and returns
+	// exec.ErrWaitDelay, which runIn must treat as success rather than failing the stage.
+	if err := r.runIn("", nil, "/bin/sh", "-c", "printf 'done\\n'; sleep 2 & exit 0"); err != nil {
+		t.Fatalf("expected exit-0 with lingering grandchild pipe to succeed via WaitDelay, got: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "done") {
+		t.Fatalf("expected stdout to capture child output, got %q", stdout.String())
+	}
+	// Non-zero exit must still fail even when a grandchild lingers.
+	if err := r.runIn("", nil, "/bin/sh", "-c", "sleep 2 & exit 1"); err == nil {
+		t.Fatal("expected non-zero exit to fail")
 	}
 }

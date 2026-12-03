@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
@@ -27,6 +29,7 @@ import (
 const usage = `usage: arcus <command> [flags] [arguments]
 
   ls                       list profiles and modules: status, stack rank, files
+  status [-json]           show machine summary: dot, modules, plan, doctor, history
   plan [name...]           show what apply (or on <name...>) would do
   on <name>                turn a module or profile on; record it in the host file
   off [-f] <name>          turn a module or profile off; remove it from the host file
@@ -44,10 +47,13 @@ const usage = `usage: arcus <command> [flags] [arguments]
   -version                 print the version
 
 Flags (before the arguments):
-  -y              don't ask for confirmation
-  -n              only show the plan
-  -f              off: also turn off modules that require it; off, apply: move
-                  files edited since deployment aside to <dir>/.arcus/<file>/foreign
+  -y                  don't ask for confirmation
+  -n                  only show the plan
+  -f                  off: also turn off modules that require it; off, apply: move
+                      files edited since deployment aside to <dir>/.arcus/<file>/foreign
+  -json               machine-readable JSON output (status; apply/on/off/rollback with -n)
+  -plan-hash <sha256> refuse apply/on/off/rollback unless the live plan matches this digest
+  -non-interactive    unattended apply/on/off/rollback (implies -y, requires -plan-hash)
 
 arcus runs as your user and asks sudo for the root steps.
 `
@@ -67,6 +73,8 @@ type app struct {
 	hostname       func() (string, error)
 	// sudo runs "arcus exec-system <args>" as root.
 	sudo func(args []string) error
+	// sudoProbe verifies passwordless sudo for a root stage without modifying state.
+	sudoProbe func(stage plan.Stage) error
 	// exe returns the path of the running binary, which update replaces.
 	exe      func() (string, error)
 	version  string // the running version, "dev" unless built by make
@@ -81,11 +89,17 @@ type app struct {
 	rebuild    []string             // own builds to build again even if unchanged
 	stagedPkgs map[stagedPkg]string // root stage 6: {pkg, recipe} -> root-owned staged archive path
 
-	subject      string      // the history entry's subject: the command line
-	userLock     *state.Lock // the exclusive user lock, which git children inherit
-	rec          recorder
-	confirmHost  bool // rollback: a host file change alone is confirmed too
-	recreateHost bool // rollback: the host file is missing and is saved anyway
+	subject        string      // the history entry's subject: the command line
+	userLock       *state.Lock // the exclusive user lock, which git children inherit
+	rec            recorder
+	confirmHost    bool     // rollback: a host file change alone is confirmed too
+	recreateHost   bool     // rollback: the host file is missing and is saved anyway
+	nonInteractive bool     // -non-interactive: sudo -n, closed stdin, EPIPE-draining output
+	noLocalExec    bool     // skip makepkg --printsrcinfo during read/preview/non-interactive plans
+	actionName     string   // apply | on | off | rollback (bound into PlanDigest)
+	actionTarget   string   // target module/profile or rollback ref for JSON output
+	rollbackRev    string   // full 40-char commit hash for rollback (bound into PlanDigest)
+	hostChanges    []string // structured host.toml change lines for JSON preview
 }
 
 const rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -130,6 +144,7 @@ func Run(ctx context.Context, version string, args []string) error {
 		releases: Releases,
 	}
 	a.sudo = a.execSudo
+	a.sudoProbe = a.execSudoProbe
 	return a.run(args)
 }
 
@@ -156,6 +171,8 @@ func (a *app) run(args []string) error {
 	switch cmd {
 	case "ls":
 		return a.cmdLs(args)
+	case "status":
+		return a.cmdStatus(args)
 	case "plan":
 		return a.cmdPlan(args)
 	case "on":
@@ -194,7 +211,9 @@ func (a *app) run(args []string) error {
 
 // opts are the flags shared by the commands.
 type opts struct {
-	yes, dry, force, fix bool
+	yes, dry, force, fix           bool
+	jsonOut, nonInteractive, probe bool
+	planHash                       string
 }
 
 // flags returns a flag set with -y and -n for changing commands and -f when
@@ -212,13 +231,31 @@ func (a *app) flags(name string, o *opts, changing, force bool) *flag.FlagSet {
 	return fs
 }
 
-// load resolves the paths and loads config.toml and every module.
-func (a *app) load(o *opts) error {
+// addRemoteFlags registers -json, -plan-hash and -non-interactive on
+// apply, on, off and rollback.
+func addRemoteFlags(fs *flag.FlagSet, o *opts) {
+	fs.BoolVar(&o.jsonOut, "json", false, "emit machine-readable JSON (requires -n)")
+	fs.StringVar(&o.planHash, "plan-hash", "", "require the live plan digest to match this SHA-256")
+	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "run unattended (implies -y, requires -plan-hash)")
+}
+
+// resolvePaths derives arcus's user and system paths from HOME without reading
+// config or module manifests yet, so the user lock can be taken before scanning.
+func (a *app) resolvePaths() (config.Paths, error) {
 	home := a.getenv("HOME")
 	if !filepath.IsAbs(home) {
-		return errors.New("HOME must be set to an absolute path")
+		return config.Paths{}, errors.New("HOME must be set to an absolute path")
 	}
-	return a.loadPaths(config.UserPaths(home, a.root, a.getenv))
+	return config.UserPaths(home, a.root, a.getenv), nil
+}
+
+// load resolves the paths and loads config.toml and every module.
+func (a *app) load(o *opts) error {
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	return a.loadPaths(paths)
 }
 
 func (a *app) loadPaths(paths config.Paths) error {
@@ -354,19 +391,69 @@ func (a *app) systemHalf() *half {
 }
 
 // execSudo runs this binary's exec-system through sudo with the terminal
-// attached. sudo passes a terminal Ctrl-C on to it.
+// attached. sudo passes a terminal Ctrl-C on to it. In -non-interactive mode
+// it passes -n, detaches stdin, and wraps stdout/stderr in EPIPE-draining
+// writers so a dropped SSH session cannot kill an in-flight package manager.
 func (a *app) execSudo(args []string) error {
-	exe, err := os.Executable()
+	exe, err := a.binaryPath()
 	if err != nil {
-		return fmt.Errorf("locating the arcus binary: %w", err)
+		return err
 	}
-	sudoBin := "sudo"
-	if _, err := os.Stat("/usr/bin/sudo"); err == nil {
-		sudoBin = "/usr/bin/sudo"
+	sudoBin := "/usr/bin/sudo"
+	if _, err := os.Stat(sudoBin); err != nil {
+		sudoBin = "sudo"
 	}
-	cmd := exec.Command(sudoBin, append([]string{"--", exe, "exec-system"}, args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin, a.stdout, a.stderr
-	return cmd.Run()
+	var sudoArgs []string
+	if a.nonInteractive {
+		sudoArgs = append(sudoArgs, "-n")
+	}
+	sudoArgs = append(sudoArgs, "--", exe, "exec-system")
+	sudoArgs = append(sudoArgs, args...)
+	cmd := exec.Command(sudoBin, sudoArgs...)
+	if a.nonInteractive {
+		cmd.Stdin = nil
+		cmd.Stdout = system.NewDrainWriter(a.stdout)
+		cmd.Stderr = system.NewDrainWriter(a.stderr)
+		cmd.WaitDelay = 5 * time.Second
+	} else {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin, a.stdout, a.stderr
+	}
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		return err
+	}
+	return nil
+}
+
+// execSudoProbe verifies passwordless sudo for root stage execution without
+// acquiring locks or touching disk.
+func (a *app) execSudoProbe(stage plan.Stage) error {
+	exe, err := a.binaryPath()
+	if err != nil {
+		return err
+	}
+	sudoBin := "/usr/bin/sudo"
+	if _, err := os.Stat(sudoBin); err != nil {
+		sudoBin = "sudo"
+	}
+	cmd := exec.Command(sudoBin, "-n", "--", exe, "exec-system", "-stage", fmt.Sprintf("%d", int(stage)), "-probe")
+	cmd.Stdin = nil
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("passwordless sudo probe failed for %s stage: %w", stage.Name(), err)
+	}
+	return nil
+}
+
+func (a *app) binaryPath() (string, error) {
+	if a.exe == nil {
+		return os.Executable()
+	}
+	exe, err := a.exe()
+	if err != nil {
+		return "", fmt.Errorf("locating the arcus binary: %w", err)
+	}
+	return exe, nil
 }
 
 // confirm asks a yes/no question. It reads one byte at a time so nothing

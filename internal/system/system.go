@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -32,6 +33,35 @@ type Runner struct {
 	Stdout, Stderr io.Writer
 	// NoConfirm passes --noconfirm to pacman and the AUR helper (arcus -y).
 	NoConfirm bool
+	// NonInteractive enables unattended subprocess behavior: closed stdin,
+	// EPIPE-tolerant output draining, and non-interactive dpkg/ucf conffile defaults.
+	NonInteractive bool
+	// waitDelay overrides the default WaitDelay in NonInteractive mode (for tests).
+	waitDelay time.Duration
+}
+
+// DrainWriter wraps an io.Writer so exec.Command creates an intermediate pipe
+// that Go keeps draining even if the underlying writer fails with EPIPE (for
+// example when an SSH channel closes mid-transaction).
+type DrainWriter struct {
+	w      io.Writer
+	broken bool
+}
+
+// NewDrainWriter returns a non-*os.File io.Writer that forwards to w until the
+// first write error and silently discards subsequent writes.
+func NewDrainWriter(w io.Writer) *DrainWriter {
+	return &DrainWriter{w: w}
+}
+
+func (d *DrainWriter) Write(p []byte) (int, error) {
+	if d.broken || d.w == nil {
+		return len(p), nil
+	}
+	if _, err := d.w.Write(p); err != nil {
+		d.broken = true
+	}
+	return len(p), nil
 }
 
 func (r *Runner) run(name string, args ...string) error {
@@ -45,8 +75,18 @@ func (r *Runner) runIn(dir string, env []string, name string, args ...string) er
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = r.Stdin, r.Stdout, r.Stderr
-	if err := cmd.Run(); err != nil {
+	if r.NonInteractive {
+		cmd.Stdin = nil
+		cmd.Stdout = NewDrainWriter(r.Stdout)
+		cmd.Stderr = NewDrainWriter(r.Stderr)
+		cmd.WaitDelay = r.waitDelay
+		if cmd.WaitDelay == 0 {
+			cmd.WaitDelay = 5 * time.Second
+		}
+	} else {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = r.Stdin, r.Stdout, r.Stderr
+	}
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
 	}
 	return nil

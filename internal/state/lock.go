@@ -8,6 +8,9 @@ import (
 	"syscall"
 )
 
+// ErrBusy is returned when another arcus process already holds the lock.
+var ErrBusy = errors.New("another arcus process is running")
+
 // Lock is an advisory flock(2) held on a half's lock file for the lifetime of
 // a command. It serializes every read-modify-write of that half's state and
 // ledgers across concurrent arcus processes. The kernel drops the lock if the
@@ -51,7 +54,7 @@ func AcquireLock(path string, exclusive bool) (*Lock, error) {
 	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another arcus process is running (lock %s is held)", path)
+			return nil, fmt.Errorf("%w (lock %s is held)", ErrBusy, path)
 		}
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}

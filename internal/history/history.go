@@ -253,6 +253,7 @@ type Entry struct {
 	Time    time.Time
 	Subject string
 	Dot     string // the Dot trailer: "<hash>" or "<hash> dirty", or empty
+	Arcus   string // the Arcus trailer: version that wrote the entry, or empty
 }
 
 // Log returns the latest n entries, newest first.
@@ -273,7 +274,7 @@ func (r *Repo) Entry(commit string) (Entry, error) {
 }
 
 func (r *Repo) log(args ...string) ([]Entry, error) {
-	format := "--format=%H%x1f%ct%x1f%s%x1f%(trailers:key=Dot,valueonly,separator=%x20)%x1e"
+	format := "--format=%H%x1f%ct%x1f%s%x1f%(trailers:key=Dot,valueonly,separator=%x20)%x1f%(trailers:key=Arcus,valueonly,separator=%x20)%x1e"
 	out, err := r.git(nil, nil, append([]string{"log", format}, append(args, "--")...)...)
 	if err != nil {
 		return nil, err
@@ -281,14 +282,20 @@ func (r *Repo) log(args ...string) ([]Entry, error) {
 	var entries []Entry
 	for rec := range strings.SplitSeq(string(out), "\x1e") {
 		f := strings.Split(strings.TrimLeft(rec, "\n"), "\x1f")
-		if len(f) != 4 {
+		if len(f) != 5 {
 			continue
 		}
 		sec, err := strconv.ParseInt(f[1], 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("reading the history: %w", err)
 		}
-		entries = append(entries, Entry{Hash: f[0], Time: time.Unix(sec, 0), Subject: f[2], Dot: strings.TrimSpace(f[3])})
+		entries = append(entries, Entry{
+			Hash:    f[0],
+			Time:    time.Unix(sec, 0),
+			Subject: f[2],
+			Dot:     strings.TrimSpace(f[3]),
+			Arcus:   strings.TrimSpace(f[4]),
+		})
 	}
 	return entries, nil
 }
@@ -383,4 +390,54 @@ func (g Git) Dot(dir string) (hash string, dirty, ok bool) {
 		return "", false, false
 	}
 	return hash, len(status) > 0, true
+}
+
+// DotStatus describes the git repository containing the arcus config directory.
+type DotStatus struct {
+	Tracked  bool   `json:"tracked"`
+	RepoRoot string `json:"repo_root,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+	Dirty    bool   `json:"dirty"`
+}
+
+// DotInfo inspects the git repository containing dir without modifying the
+// index or running hooks. Dirty reflects the whole repository working tree so
+// callers checking merge/apply cleanliness see uncommitted changes anywhere in
+// the dotfiles checkout.
+func (g Git) DotInfo(dir string) DotStatus {
+	run := func(args ...string) ([]byte, error) {
+		return g.run(dir, nil, nil, append([]string{"--no-optional-locks"}, args...)...)
+	}
+	out, err := run("rev-parse", "-q", "--verify", "HEAD")
+	if err != nil {
+		return DotStatus{}
+	}
+	commit := strings.TrimSpace(string(out))
+	listed, err := run("ls-files", "-z", "--", ".")
+	if err == nil && len(listed) == 0 {
+		listed, err = run("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", ".")
+	}
+	if err != nil || len(listed) == 0 {
+		return DotStatus{}
+	}
+	rootOut, err := run("rev-parse", "--show-toplevel")
+	if err != nil {
+		return DotStatus{}
+	}
+	statusOut, err := run("status", "--porcelain", "-unormal")
+	if err != nil {
+		return DotStatus{}
+	}
+	branch := ""
+	if brOut, err := run("symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+		branch = strings.TrimSpace(string(brOut))
+	}
+	return DotStatus{
+		Tracked:  true,
+		RepoRoot: strings.TrimSpace(string(rootOut)),
+		Branch:   branch,
+		Commit:   commit,
+		Dirty:    len(statusOut) > 0,
+	}
 }

@@ -253,6 +253,10 @@ func (a *app) doctorHost(o *opts, r *report) {
 		r.problem("planning: %v", err)
 		return
 	}
+	a.doctorHostWithPlan(in, steps, r)
+}
+
+func (a *app) doctorHostWithPlan(in plan.Input, steps []plan.Step, r *report) {
 	if len(steps) > 0 {
 		r.problem("the system doesn't match the host file: 'arcus plan' shows %d step(s); run 'arcus apply'", len(steps))
 	}

@@ -6,6 +6,7 @@ import (
 	iofs "io/fs"
 	"maps"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/grunclepug/arcus/internal/appimage"
+	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
@@ -25,19 +27,21 @@ import (
 func (a *app) cmdOn(args []string) error {
 	var o opts
 	fs := a.flags("on", &o, true, false)
+	addRemoteFlags(fs, &o)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus on [-y] [-n] <module|profile>")
+		return errors.New("usage: arcus on [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <module|profile>")
 	}
 	name := fs.Arg(0)
+	a.actionName, a.actionTarget = "on", name
 	return a.change(&o, true, func(f *host.File) error {
-		if err := a.swap(f, name); err != nil {
+		if err := a.swap(f, name, o.jsonOut); err != nil {
 			return err
 		}
 		added, err := a.pick(f, name)
-		if err == nil && !added {
+		if err == nil && !added && !o.jsonOut {
 			fmt.Fprintf(a.stdout, "%s is already in the host file; applying it.\n", name)
 		}
 		return err
@@ -48,7 +52,7 @@ func (a *app) cmdOn(args []string) error {
 // name, such as another theme, so turning name on replaces them; the plan
 // shows it and asks as usual. A conflicting module that a profile brings
 // in can't be swapped out: the profile has to change.
-func (a *app) swap(f *host.File, name string) error {
+func (a *app) swap(f *host.File, name string, quiet bool) error {
 	m := a.modules[name]
 	if m == nil {
 		return nil
@@ -66,7 +70,10 @@ func (a *app) swap(f *host.File, name string) error {
 			return fmt.Errorf("%q conflicts with %q, which profile %q brings in; change the profile", name, other, from)
 		}
 		f.RemoveModule(other)
-		fmt.Fprintf(a.stdout, "Swapping %s for %s (they conflict).\n", other, name)
+		a.hostChanges = append(a.hostChanges, fmt.Sprintf("- module %s (conflicts with %s)", other, name))
+		if !quiet {
+			fmt.Fprintf(a.stdout, "Swapping %s for %s (they conflict).\n", other, name)
+		}
 	}
 	return nil
 }
@@ -85,13 +92,15 @@ func (a *app) pick(f *host.File, name string) (bool, error) {
 func (a *app) cmdOff(args []string) error {
 	var o opts
 	fs := a.flags("off", &o, true, true)
+	addRemoteFlags(fs, &o)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus off [-f] [-y] [-n] <module|profile>")
+		return errors.New("usage: arcus off [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <module|profile>")
 	}
 	name := fs.Arg(0)
+	a.actionName, a.actionTarget = "off", name
 	return a.change(&o, false, func(f *host.File) error {
 		if a.profiles[name] != nil {
 			if !f.RemoveProfile(name) {
@@ -140,12 +149,14 @@ func (a *app) offModule(f *host.File, name string, force bool) error {
 func (a *app) cmdApply(args []string) error {
 	var o opts
 	fs := a.flags("apply", &o, true, true)
+	addRemoteFlags(fs, &o)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: arcus apply [-f] [-y] [-n]")
+		return errors.New("usage: arcus apply [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive]")
 	}
+	a.actionName = "apply"
 	return a.change(&o, false, nil)
 }
 
@@ -157,7 +168,11 @@ func (a *app) cmdPlan(args []string) error {
 		return err
 	}
 	o.dry = true
+	a.actionName = "apply"
 	names := fs.Args()
+	if len(names) > 0 {
+		a.actionName = "on"
+	}
 	return a.change(&o, len(names) > 0, func(f *host.File) error {
 		for _, name := range names {
 			if _, err := a.pick(f, name); err != nil {
@@ -174,18 +189,47 @@ func (a *app) cmdPlan(args []string) error {
 // rollback); for apply it would mean turning everything off. Past the
 // confirmation, the command gets an entry in the state history.
 func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err error) {
-	if err := a.load(o); err != nil {
+	if o.jsonOut && !o.dry {
+		return errors.New("-json requires -n on mutating commands")
+	}
+	if o.planHash != "" && !isSHA256Hex(o.planHash) {
+		return fmt.Errorf("invalid -plan-hash %q (expected 64 lowercase hex characters)", o.planHash)
+	}
+	if o.nonInteractive {
+		if o.planHash == "" {
+			return errors.New("-non-interactive requires -plan-hash")
+		}
+		o.yes = true
+		a.nonInteractive = true
+		a.noLocalExec = true
+	}
+	if o.jsonOut {
+		a.noLocalExec = true
+	}
+	if a.actionName == "" {
+		a.actionName = "apply"
+	}
+
+	// Resolve paths before taking the user lock so concurrent manifest edits
+	// cannot race between loading and locking.
+	paths, err := a.resolvePaths()
+	if err != nil {
 		return err
 	}
-	if len(a.rebuild) > 0 && a.packages.Name() != state.Pacman {
-		return errors.New("'arcus rebuild' is only available on Arch")
-	}
+	a.paths = paths
 	lock, err := a.lockUser(!o.dry)
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
 	defer func() { a.record(err != nil) }()
+
+	if err := a.loadPaths(paths); err != nil {
+		return err
+	}
+	if len(a.rebuild) > 0 && a.packages.Name() != state.Pacman {
+		return errors.New("'arcus rebuild' is only available on Arch")
+	}
 
 	path, err := a.hostPath()
 	if err != nil {
@@ -243,12 +287,72 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			}
 		}
 	}
+
+	var dot history.DotStatus
+	var planDigest, stepsHash string
+	if o.jsonOut || o.planHash != "" {
+		if a.history {
+			dot = (history.Git{Euid: a.euid}).DotInfo(a.paths.Config)
+		}
+		planDigest, stepsHash, err = a.computePlanDigest(planDigestInput{
+			Action:         a.actionName,
+			Force:          o.force,
+			RecreateHost:   a.recreateHost,
+			RollbackRev:    a.rollbackRev,
+			BeforeProfiles: beforeProfiles,
+			BeforeModules:  beforeModules,
+			AfterProfiles:  f.Profiles,
+			AfterModules:   f.Modules,
+			Dot:            dot,
+			Input:          in,
+			Steps:          steps,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	reasons := interactiveReasons(steps)
+
+	if o.dry && o.jsonOut {
+		return a.writeJSON(previewJSON{
+			SchemaVersion:       jsonSchemaVersion,
+			Action:              a.actionName,
+			Target:              a.actionTarget,
+			Force:               o.force,
+			RollbackRev:         a.rollbackRev,
+			PlanHash:            planDigest,
+			StepsHash:           stepsHash,
+			RequiresInteractive: len(reasons) > 0,
+			InteractiveReasons:  reasons,
+			Dot:                 dot,
+			HostBefore:          hostListsJSON{Profiles: nonNilStrings(beforeProfiles), Modules: nonNilStrings(beforeModules)},
+			HostAfter:           hostListsJSON{Profiles: nonNilStrings(f.Profiles), Modules: nonNilStrings(f.Modules)},
+			HostChanges:         hostChangeSummary(beforeProfiles, beforeModules, f.Profiles, f.Modules, a.hostChanges),
+			Steps:               formatStepsJSON(steps),
+			Diffs:               a.collectPlanDiffs(steps),
+			Notes:               nonNilStrings(notes),
+		})
+	}
+
 	a.printPlan(steps)
 	for _, n := range notes {
 		fmt.Fprintf(a.stdout, "  = %s\n", sanitizeTerminal(n))
 	}
 	if o.dry {
 		return nil
+	}
+
+	if o.planHash != "" && planDigest != o.planHash {
+		return fmt.Errorf("plan hash mismatch: system or dotfiles changed since plan was reviewed (got %s, want %s); nothing was changed", planDigest, o.planHash)
+	}
+	if o.nonInteractive {
+		if len(reasons) > 0 {
+			return fmt.Errorf("plan requires an interactive terminal (%s); run locally", strings.Join(reasons, "; "))
+		}
+		if err := a.preflightRootStages(steps); err != nil {
+			return err
+		}
+		signal.Ignore(syscall.SIGPIPE)
 	}
 
 	hostChanged := !slices.Equal(beforeProfiles, f.Profiles) || !slices.Equal(beforeModules, f.Modules) || a.recreateHost
@@ -803,7 +907,7 @@ func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 		p, ok := info[pkg]
 		return p, ok, nil
 	}
-	if a.euid == 0 {
+	if a.euid == 0 || a.noLocalExec {
 		return system.Package{}, false, nil
 	}
 	m := a.modules[s.Module]
@@ -1050,6 +1154,9 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 			if o.force {
 				args = append(args, "-f")
 			}
+			if o.nonInteractive {
+				args = append(args, "-non-interactive")
+			}
 			args = append(append(args, "--"), in.Desired...)
 			if err := a.sudo(args); err != nil {
 				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
@@ -1061,7 +1168,16 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		if err != nil {
 			return err
 		}
-		r := &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: o.yes}
+		r := &system.Runner{
+			Stdin:          a.stdin,
+			Stdout:         a.stdout,
+			Stderr:         a.stderr,
+			NoConfirm:      o.yes,
+			NonInteractive: o.nonInteractive,
+		}
+		if o.nonInteractive {
+			r.Stdin = nil
+		}
 		if err := a.runSteps(uh, st, group, in, r, o.force); err != nil {
 			return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
 		}

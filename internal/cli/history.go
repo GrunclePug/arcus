@@ -283,16 +283,18 @@ func dotOf(trailer string) (hash string, dirty bool) {
 func (a *app) cmdRollback(args []string) error {
 	var o opts
 	fs := a.flags("rollback", &o, true, true)
+	addRemoteFlags(fs, &o)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus rollback [-f] [-y] [-n] <entry>")
+		return errors.New("usage: arcus rollback [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <entry>")
 	}
 	rev := fs.Arg(0)
 	if !a.history {
 		return fmt.Errorf("arcus rollback needs git: %w", history.ErrNoGit)
 	}
+	a.actionName, a.actionTarget = "rollback", rev
 	// The edit runs under the user lock, before anything changes.
 	return a.change(&o, true, func(f *host.File) error {
 		repo, ok, err := a.historyRepo("rollback")
@@ -325,11 +327,14 @@ func (a *app) cmdRollback(args []string) error {
 		if err != nil {
 			return fmt.Errorf("the host file of entry %s: %w", short, err)
 		}
-		a.printHostChanges(f, old, short, missing)
-		if e, err := repo.Entry(full); err == nil {
-			a.printDotNote(e.Dot)
+		if !o.jsonOut {
+			a.printHostChanges(f, old, short, missing)
+			if e, err := repo.Entry(full); err == nil {
+				a.printDotNote(e.Dot)
+			}
 		}
 		f.Profiles, f.Modules = old.Profiles, old.Modules
+		a.rollbackRev = full
 		a.subject = "rollback " + full
 		a.confirmHost, a.recreateHost = true, missing
 		return nil

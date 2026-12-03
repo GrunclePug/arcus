@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -8,10 +9,155 @@ import (
 	"syscall"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/grunclepug/arcus/internal/plan"
 )
 
 // maxDiffBytes bounds each file read for terminal diff output.
 const maxDiffBytes = 4 << 20
+
+const (
+	maxJSONDiffFile  = 16 << 10 // 16 KiB per file in JSON plan diffs
+	maxJSONDiffTotal = 64 << 10 // 64 KiB total diff text in JSON output
+)
+
+// DiffEntry is one changed copied file entry in JSON plan output.
+type DiffEntry struct {
+	Path   string `json:"path"`
+	Status string `json:"status"` // diff | omitted_private | omitted_binary | truncated | unavailable
+	Diff   string `json:"diff,omitempty"`
+}
+
+// collectPlanDiffs computes secret-safe, size-capped diffs for changed copied
+// files in Restack steps. Both the deployed file and its module source are
+// inspected on their open file descriptors; files without the world-read bit
+// (0o004) are never included so private /etc secrets cannot leak into JSON.
+func (a *app) collectPlanDiffs(steps []plan.Step) []DiffEntry {
+	var diffs []DiffEntry
+	total := 0
+	for _, s := range steps {
+		if s.Op != plan.Restack {
+			continue
+		}
+		h := a.userHalf()
+		if s.Stage.Root() {
+			h = a.systemHalf()
+		}
+		for _, c := range s.Changes {
+			if !strings.HasPrefix(c, "~ ") {
+				continue
+			}
+			hostPath := c[2:]
+			entry := a.jsonDiffFor(h, hostPath, &total)
+			diffs = append(diffs, entry)
+		}
+	}
+	return diffs
+}
+
+func (a *app) jsonDiffFor(h *half, hostPath string, total *int) DiffEntry {
+	st, err := h.loadState()
+	if err != nil {
+		return DiffEntry{Path: hostPath, Status: "unavailable"}
+	}
+	topIdx := -1
+	var topSrc string
+	for i := len(st.Modules) - 1; i >= 0; i-- {
+		l, err := h.layer.LoadLedger(st.Modules[i])
+		if err != nil || l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			if e.Host == hostPath {
+				topIdx = i
+				topSrc = e.Src
+				break
+			}
+		}
+		if topIdx >= 0 {
+			break
+		}
+	}
+	if topIdx < 0 {
+		return DiffEntry{Path: hostPath, Status: "unavailable"}
+	}
+
+	// Verify the topmost layer owning hostPath on disk is actually the stale layer.
+	// If only a shadowed lower layer changed, hostPath on disk holds the unchanged upper
+	// layer's bytes, so diffing hostPath vs topSrc would produce a misleading empty diff.
+	topStale := false
+	if stale, err := h.layer.Stale(st.Modules[topIdx]); err == nil {
+		for _, c := range stale {
+			if c.Op == '~' && c.Host == hostPath {
+				topStale = true
+				break
+			}
+		}
+	}
+	if !topStale {
+		// Still report omitted_private if the changed lower layer's source is private.
+		for i := topIdx - 1; i >= 0; i-- {
+			l, err := h.layer.LoadLedger(st.Modules[i])
+			if err != nil || l == nil {
+				continue
+			}
+			for _, e := range l.Entries {
+				if e.Host != hostPath {
+					continue
+				}
+				if _, st := readJSONDiffFile(e.Src); st == "omitted_private" {
+					return DiffEntry{Path: hostPath, Status: "omitted_private"}
+				}
+			}
+		}
+		return DiffEntry{Path: hostPath, Status: "unavailable"}
+	}
+
+	oldData, oldStatus := readJSONDiffFile(hostPath)
+	if oldStatus != "" {
+		return DiffEntry{Path: hostPath, Status: oldStatus}
+	}
+	curData, curStatus := readJSONDiffFile(topSrc)
+	if curStatus != "" {
+		return DiffEntry{Path: hostPath, Status: curStatus}
+	}
+	lines := lineDiff(string(oldData), string(curData))
+	if len(lines) == 1 && lines[0] == "(too large to show a diff)" {
+		return DiffEntry{Path: hostPath, Status: "truncated"}
+	}
+	text := strings.Join(lines, "\n")
+	if len(text) > maxJSONDiffFile || *total+len(text) > maxJSONDiffTotal {
+		return DiffEntry{Path: hostPath, Status: "truncated"}
+	}
+	*total += len(text)
+	return DiffEntry{Path: hostPath, Status: "diff", Diff: text}
+}
+
+func readJSONDiffFile(path string) (data []byte, status string) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, "unavailable"
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, "unavailable"
+	}
+	if info.Mode().Perm()&0o004 == 0 {
+		return nil, "omitted_private"
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxJSONDiffFile+1))
+	if err != nil {
+		return nil, "unavailable"
+	}
+	if len(data) > maxJSONDiffFile {
+		return nil, "truncated"
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return nil, "omitted_binary"
+	}
+	return data, ""
+}
 
 // printDiff shows how a deployed copied file differs from its changed source,
 // when the changed entry is the one live at that path.
