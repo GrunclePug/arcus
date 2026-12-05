@@ -501,7 +501,7 @@ func TestSafeDotRevApplyAllowsRoutineAndRefusesSensitiveOrDirty(t *testing.T) {
 	// Commit a routine managed-file + own-build update -> -safe-dot-rev applies cleanly without --syncdeps.
 	must(t, os.MkdirAll(filepath.Join(cfgDir, "modules", "app", "pkg", "mytool"), 0o755))
 	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "module.toml"), []byte("description = \"App\"\n[packages]\nlocal = [\"mytool\"]\n"), 0o644))
-	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "pkg", "mytool", "PKGBUILD"), []byte("pkgname=mytool\npkgver=1\npkgrel=1\narch=(any)\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "pkg", "mytool", "PKGBUILD"), []byte("pkgname=mytool\npkgver=1\npkgrel=1\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".apprc2"), []byte("v2\n"), 0o644))
 	runGit("add", ".")
 	runGit("commit", "-q", "-m", "v2")

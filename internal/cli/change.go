@@ -250,6 +250,19 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if err := a.loadPaths(paths); err != nil {
 		return err
 	}
+	var dot history.DotStatus
+	if o.safeDotRev != "" {
+		dot = (history.Git{Euid: a.euid}).DotInfo(a.paths.Config)
+		if !dot.Tracked {
+			return errors.New("safe-dot-rev requires the arcus config directory to be tracked in git")
+		}
+		if dot.Dirty {
+			return fmt.Errorf("dotfiles repository has uncommitted changes (%s); refusing safe-dot-rev apply", strings.Join(dot.DirtyFiles, ", "))
+		}
+		if dot.Commit != o.safeDotRev {
+			return fmt.Errorf("dotfiles commit mismatch: HEAD is %s, want %s", dot.Commit, o.safeDotRev)
+		}
+	}
 	if len(a.rebuild) > 0 && a.packages.Name() != state.Pacman {
 		return errors.New("'arcus rebuild' is only available on Arch")
 	}
@@ -311,22 +324,10 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		}
 	}
 
-	var dot history.DotStatus
 	var planDigest, stepsHash string
 	if o.jsonOut || o.planHash != "" || o.safeDotRev != "" {
-		if a.history || o.safeDotRev != "" {
+		if o.safeDotRev == "" && a.history {
 			dot = (history.Git{Euid: a.euid}).DotInfo(a.paths.Config)
-		}
-		if o.safeDotRev != "" {
-			if !dot.Tracked {
-				return errors.New("safe-dot-rev requires the arcus config directory to be tracked in git")
-			}
-			if dot.Dirty {
-				return fmt.Errorf("dotfiles repository has uncommitted changes (%s); refusing safe-dot-rev apply", strings.Join(dot.DirtyFiles, ", "))
-			}
-			if dot.Commit != o.safeDotRev {
-				return fmt.Errorf("dotfiles commit mismatch: HEAD is %s, want %s", dot.Commit, o.safeDotRev)
-			}
 		}
 		planDigest, stepsHash, err = a.computePlanDigest(planDigestInput{
 			Action:         a.actionName,
