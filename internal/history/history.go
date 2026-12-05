@@ -394,17 +394,19 @@ func (g Git) Dot(dir string) (hash string, dirty, ok bool) {
 
 // DotStatus describes the git repository containing the arcus config directory.
 type DotStatus struct {
-	Tracked  bool   `json:"tracked"`
-	RepoRoot string `json:"repo_root,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Commit   string `json:"commit,omitempty"`
-	Dirty    bool   `json:"dirty"`
+	Tracked    bool     `json:"tracked"`
+	RepoRoot   string   `json:"repo_root,omitempty"`
+	Branch     string   `json:"branch,omitempty"`
+	Commit     string   `json:"commit,omitempty"`
+	Dirty      bool     `json:"dirty"`
+	DirtyFiles []string `json:"dirty_files,omitempty"`
 }
 
 // DotInfo inspects the git repository containing dir without modifying the
-// index or running hooks. Dirty reflects the whole repository working tree so
-// callers checking merge/apply cleanliness see uncommitted changes anywhere in
-// the dotfiles checkout.
+// index or running hooks. Dirty is true when any tracked file in the repository
+// has uncommitted changes or when any untracked file exists inside dir (the
+// arcus config subtree, which arcus reads live). Unrelated untracked scratch
+// files elsewhere in the repository do not mark dot dirty.
 func (g Git) DotInfo(dir string) DotStatus {
 	run := func(args ...string) ([]byte, error) {
 		return g.run(dir, nil, nil, append([]string{"--no-optional-locks"}, args...)...)
@@ -425,19 +427,42 @@ func (g Git) DotInfo(dir string) DotStatus {
 	if err != nil {
 		return DotStatus{}
 	}
-	statusOut, err := run("status", "--porcelain", "-unormal")
+	trackedOut, err := run("status", "--porcelain=v1", "--untracked-files=no")
 	if err != nil {
 		return DotStatus{}
+	}
+	cfgOut, err := run("status", "--porcelain=v1", "-unormal", "--", ".")
+	if err != nil {
+		return DotStatus{}
+	}
+	var dirtyFiles []string
+	seen := map[string]bool{}
+	for _, raw := range [][]byte{trackedOut, cfgOut} {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimRight(line, "\r")
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if !seen[line] {
+				seen[line] = true
+				dirtyFiles = append(dirtyFiles, line)
+			}
+		}
+	}
+	dirty := len(dirtyFiles) > 0
+	if len(dirtyFiles) > 25 {
+		dirtyFiles = dirtyFiles[:25]
 	}
 	branch := ""
 	if brOut, err := run("symbolic-ref", "--short", "-q", "HEAD"); err == nil {
 		branch = strings.TrimSpace(string(brOut))
 	}
 	return DotStatus{
-		Tracked:  true,
-		RepoRoot: strings.TrimSpace(string(rootOut)),
-		Branch:   branch,
-		Commit:   commit,
-		Dirty:    len(statusOut) > 0,
+		Tracked:    true,
+		RepoRoot:   strings.TrimSpace(string(rootOut)),
+		Branch:     branch,
+		Commit:     commit,
+		Dirty:      dirty,
+		DirtyFiles: dirtyFiles,
 	}
 }

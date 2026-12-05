@@ -78,6 +78,7 @@ type planSummaryJSON struct {
 	StepsHash           string      `json:"steps_hash,omitempty"`
 	RequiresInteractive bool        `json:"requires_interactive"`
 	InteractiveReasons  []string    `json:"interactive_reasons,omitempty"`
+	ReviewReasons       []string    `json:"review_reasons,omitempty"`
 	Steps               []stepJSON  `json:"steps"`
 	Diffs               []DiffEntry `json:"diffs,omitempty"`
 	Notes               []string    `json:"notes,omitempty"`
@@ -132,6 +133,7 @@ type previewJSON struct {
 	StepsHash           string            `json:"steps_hash"`
 	RequiresInteractive bool              `json:"requires_interactive"`
 	InteractiveReasons  []string          `json:"interactive_reasons,omitempty"`
+	ReviewReasons       []string          `json:"review_reasons,omitempty"`
 	Dot                 history.DotStatus `json:"dot"`
 	HostBefore          hostListsJSON     `json:"host_before"`
 	HostAfter           hostListsJSON     `json:"host_after"`
@@ -310,10 +312,6 @@ func interactiveReasons(steps []plan.Step) []string {
 	}
 	for _, s := range steps {
 		switch {
-		case s.Stage == plan.Build:
-			add("own builds require makepkg")
-		case s.Stage == plan.LocalPackages:
-			add("own-build install requires local build stage")
 		case s.Stage == plan.AURInstall && s.Op == plan.Install:
 			add("AUR installs require an interactive helper")
 		case s.Stage == plan.AURRemove && s.Op == plan.Remove:
@@ -560,11 +558,13 @@ func (a *app) cmdStatus(args []string) error {
 					out.Plan.Error = derr.Error()
 				} else {
 					reasons := interactiveReasons(steps)
+					reviewReasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root)
 					out.Plan = planSummaryJSON{
 						PlanHash:            digest,
 						StepsHash:           sh,
 						RequiresInteractive: len(reasons) > 0,
 						InteractiveReasons:  reasons,
+						ReviewReasons:       reviewReasons,
 						Steps:               formatStepsJSON(steps),
 						Diffs:               a.collectPlanDiffs(steps),
 						Notes:               nonNilStrings(notes),

@@ -242,7 +242,11 @@ func (a *app) download(ctx context.Context, r *release, name string) ([]byte, er
 }
 
 func isSHA256Hex(s string) bool {
-	if len(s) != 64 {
+	return isHexLen(s, 64)
+}
+
+func isHexLen(s string, n int) bool {
+	if len(s) != n {
 		return false
 	}
 	for i := range len(s) {

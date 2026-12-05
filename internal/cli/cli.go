@@ -213,7 +213,7 @@ func (a *app) run(args []string) error {
 type opts struct {
 	yes, dry, force, fix           bool
 	jsonOut, nonInteractive, probe bool
-	planHash                       string
+	planHash, safeDotRev           string
 }
 
 // flags returns a flag set with -y and -n for changing commands and -f when

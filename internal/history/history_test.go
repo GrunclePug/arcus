@@ -633,3 +633,35 @@ func TestDot(t *testing.T) {
 		}
 	})
 }
+
+func TestDotInfoCanonicalDirtyFiles(t *testing.T) {
+	g := Git{Euid: os.Geteuid()}
+	repo, config := dotRepo(t)
+
+	// Unrelated untracked file outside config/arcus does NOT mark dot dirty.
+	must(t, os.WriteFile(filepath.Join(repo, "scratch.tmp"), []byte("tmp"), 0o644))
+	info := g.DotInfo(config)
+	if !info.Tracked || info.Dirty || len(info.DirtyFiles) != 0 {
+		t.Fatalf("unrelated untracked file marked dirty: %+v", info)
+	}
+
+	// Untracked file inside config/arcus DOES mark dot dirty and lists path.
+	untracked := filepath.Join(config, "modules", "a", "new.txt")
+	must(t, os.WriteFile(untracked, []byte("new"), 0o644))
+	info = g.DotInfo(config)
+	if !info.Dirty || len(info.DirtyFiles) != 1 || !strings.Contains(info.DirtyFiles[0], "config/arcus/modules/a/new.txt") {
+		t.Fatalf("expected untracked config/arcus file in DirtyFiles, got %+v", info)
+	}
+	must(t, os.Remove(untracked))
+
+	// Tracked edit outside config/arcus also marks dot dirty and lists path.
+	outside := filepath.Join(repo, "README.md")
+	must(t, os.WriteFile(outside, []byte("v1\n"), 0o644))
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-q", "-m", "readme")
+	must(t, os.WriteFile(outside, []byte("v2\n"), 0o644))
+	info = g.DotInfo(config)
+	if !info.Dirty || len(info.DirtyFiles) != 1 || !strings.Contains(info.DirtyFiles[0], "README.md") {
+		t.Fatalf("expected tracked edit in DirtyFiles, got %+v", info)
+	}
+}

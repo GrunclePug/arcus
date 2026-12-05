@@ -150,11 +150,12 @@ func (a *app) cmdApply(args []string) error {
 	var o opts
 	fs := a.flags("apply", &o, true, true)
 	addRemoteFlags(fs, &o)
+	fs.StringVar(&o.safeDotRev, "safe-dot-rev", "", "allow unattended apply of routine safe steps at this clean dotfiles commit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: arcus apply [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive]")
+		return errors.New("usage: arcus apply [-f] [-y] [-n] [-json] [-plan-hash <sha256> | -safe-dot-rev <sha1>] [-non-interactive]")
 	}
 	a.actionName = "apply"
 	return a.change(&o, false, nil)
@@ -195,13 +196,35 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if o.planHash != "" && !isSHA256Hex(o.planHash) {
 		return fmt.Errorf("invalid -plan-hash %q (expected 64 lowercase hex characters)", o.planHash)
 	}
+	if o.safeDotRev != "" {
+		if a.actionName != "apply" {
+			return errors.New("-safe-dot-rev is only supported on apply")
+		}
+		if !isHexLen(o.safeDotRev, 40) {
+			return fmt.Errorf("invalid -safe-dot-rev %q (expected 40 lowercase hex characters)", o.safeDotRev)
+		}
+		if !o.nonInteractive {
+			return errors.New("-safe-dot-rev requires -non-interactive")
+		}
+		if o.planHash != "" {
+			return errors.New("-safe-dot-rev cannot be combined with -plan-hash")
+		}
+		if o.force {
+			return errors.New("-safe-dot-rev cannot be combined with -f")
+		}
+		if o.dry || o.jsonOut {
+			return errors.New("-safe-dot-rev cannot be combined with -n or -json")
+		}
+	}
 	if o.nonInteractive {
-		if o.planHash == "" {
-			return errors.New("-non-interactive requires -plan-hash")
+		if o.planHash == "" && o.safeDotRev == "" {
+			return errors.New("-non-interactive requires -plan-hash or -safe-dot-rev")
 		}
 		o.yes = true
 		a.nonInteractive = true
-		a.noLocalExec = true
+		if o.planHash != "" {
+			a.noLocalExec = true
+		}
 	}
 	if o.jsonOut {
 		a.noLocalExec = true
@@ -290,9 +313,20 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 
 	var dot history.DotStatus
 	var planDigest, stepsHash string
-	if o.jsonOut || o.planHash != "" {
-		if a.history {
+	if o.jsonOut || o.planHash != "" || o.safeDotRev != "" {
+		if a.history || o.safeDotRev != "" {
 			dot = (history.Git{Euid: a.euid}).DotInfo(a.paths.Config)
+		}
+		if o.safeDotRev != "" {
+			if !dot.Tracked {
+				return errors.New("safe-dot-rev requires the arcus config directory to be tracked in git")
+			}
+			if dot.Dirty {
+				return fmt.Errorf("dotfiles repository has uncommitted changes (%s); refusing safe-dot-rev apply", strings.Join(dot.DirtyFiles, ", "))
+			}
+			if dot.Commit != o.safeDotRev {
+				return fmt.Errorf("dotfiles commit mismatch: HEAD is %s, want %s", dot.Commit, o.safeDotRev)
+			}
 		}
 		planDigest, stepsHash, err = a.computePlanDigest(planDigestInput{
 			Action:         a.actionName,
@@ -312,6 +346,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		}
 	}
 	reasons := interactiveReasons(steps)
+	reviewReasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root)
 
 	if o.dry && o.jsonOut {
 		return a.writeJSON(previewJSON{
@@ -324,6 +359,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			StepsHash:           stepsHash,
 			RequiresInteractive: len(reasons) > 0,
 			InteractiveReasons:  reasons,
+			ReviewReasons:       reviewReasons,
 			Dot:                 dot,
 			HostBefore:          hostListsJSON{Profiles: nonNilStrings(beforeProfiles), Modules: nonNilStrings(beforeModules)},
 			HostAfter:           hostListsJSON{Profiles: nonNilStrings(f.Profiles), Modules: nonNilStrings(f.Modules)},
@@ -348,6 +384,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if o.nonInteractive {
 		if len(reasons) > 0 {
 			return fmt.Errorf("plan requires an interactive terminal (%s); run locally", strings.Join(reasons, "; "))
+		}
+		if o.safeDotRev != "" && len(reviewReasons) > 0 {
+			return fmt.Errorf("needs review (plan_hash=%s): %s", planDigest, strings.Join(reviewReasons, "; "))
 		}
 		if err := a.preflightRootStages(steps); err != nil {
 			return err
@@ -1156,6 +1195,9 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 			}
 			if o.nonInteractive {
 				args = append(args, "-non-interactive")
+			}
+			if o.safeDotRev != "" {
+				args = append(args, "-safe")
 			}
 			args = append(append(args, "--"), in.Desired...)
 			if err := a.sudo(args); err != nil {

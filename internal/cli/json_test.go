@@ -222,6 +222,8 @@ func TestNonInteractiveRefusesAURAndOwnBuildsWithoutExecutingPKGBUILD(t *testing
 	}
 
 	// Own-build module with a poisoned PKGBUILD that would write a marker if sourced.
+	// Dry-run -n -json must never source the PKGBUILD, while non-interactive apply
+	// no longer classifies own-builds as interactive-only.
 	marker := filepath.Join(t.TempDir(), "pwned")
 	e.module("localmod", "[packages]\nlocal = [\"customtool\"]\n", map[string]string{
 		"pkg/customtool/PKGBUILD": "touch " + marker + "\npkgname=customtool\npkgver=1\npkgrel=1\narch=(any)\n",
@@ -232,14 +234,11 @@ func TestNonInteractiveRefusesAURAndOwnBuildsWithoutExecutingPKGBUILD(t *testing
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("makepkg --printsrcinfo executed PKGBUILD during dry-run -json")
 	}
-	if !prev.RequiresInteractive {
-		t.Fatalf("expected requires_interactive=true for own-build module, got %+v", prev)
+	if prev.RequiresInteractive {
+		t.Fatalf("expected requires_interactive=false for own-build module, got %+v", prev)
 	}
-	if err := e.run("on", "-non-interactive", "-plan-hash", prev.PlanHash, "localmod"); err == nil || !strings.Contains(err.Error(), "interactive terminal") {
-		t.Fatalf("expected interactive refusal for own-build module, got %v", err)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("makepkg --printsrcinfo executed PKGBUILD during -non-interactive")
+	if len(prev.ReviewReasons) != 0 {
+		t.Fatalf("expected routine own-build to have no review_reasons, got %+v", prev.ReviewReasons)
 	}
 }
 
@@ -460,5 +459,103 @@ func TestJSONDiffShadowedLowerLayerRestack(t *testing.T) {
 	}
 	if found.Status != "omitted_private" || found.Diff != "" {
 		t.Fatalf("private shadowed lower-layer restack: got %+v, want status=omitted_private", *found)
+	}
+}
+
+func TestSafeDotRevApplyAllowsRoutineAndRefusesSensitiveOrDirty(t *testing.T) {
+	e := newEnv(t)
+	e.history = true
+	repo := t.TempDir()
+	cfgDir := filepath.Join(repo, "config", "arcus")
+	must(t, os.MkdirAll(filepath.Join(cfgDir, "modules", "app", "home"), 0o755))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "module.toml"), []byte("description = \"App\"\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".apprc"), []byte("v1\n"), 0o644))
+
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_NOSYSTEM=1",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q")
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "init")
+	sha1 := runGit("rev-parse", "HEAD")
+
+	// Point ~/.config/arcus to git-tracked dot checkout.
+	arcusCfgLink := filepath.Join(e.home, ".config", "arcus")
+	must(t, os.RemoveAll(arcusCfgLink))
+	must(t, os.Symlink(cfgDir, arcusCfgLink))
+
+	must(t, e.run("on", "-y", "app"))
+
+	// Commit a routine managed-file + own-build update -> -safe-dot-rev applies cleanly without --syncdeps.
+	must(t, os.MkdirAll(filepath.Join(cfgDir, "modules", "app", "pkg", "mytool"), 0o755))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "module.toml"), []byte("description = \"App\"\n[packages]\nlocal = [\"mytool\"]\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "pkg", "mytool", "PKGBUILD"), []byte("pkgname=mytool\npkgver=1\npkgrel=1\narch=(any)\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".apprc2"), []byte("v2\n"), 0o644))
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "v2")
+	sha2 := runGit("rev-parse", "HEAD")
+
+	// Wrong SHA must fail.
+	if err := e.run("apply", "-non-interactive", "-safe-dot-rev", sha1); err == nil || !strings.Contains(err.Error(), "commit mismatch") {
+		t.Fatalf("expected commit mismatch error, got %v", err)
+	}
+	// Clean matching SHA applies routine file + own-build cleanly without --syncdeps.
+	must(t, e.run("apply", "-non-interactive", "-safe-dot-rev", sha2))
+	got, err := os.ReadFile(filepath.Join(e.home, ".apprc2"))
+	must(t, err)
+	if string(got) != "v2\n" {
+		t.Fatalf(".apprc2 = %q, want v2", got)
+	}
+	contains(t, e.sys.Packages(), "mytool")
+	var sawMakepkg bool
+	for _, entry := range e.sys.Log() {
+		if strings.HasPrefix(entry, "makepkg ") && !strings.Contains(entry, "--printsrcinfo") {
+			sawMakepkg = true
+			if strings.Contains(entry, "--syncdeps") {
+				t.Fatalf("non-interactive makepkg must not pass --syncdeps: %s", entry)
+			}
+		}
+	}
+	if !sawMakepkg {
+		t.Fatalf("expected non-interactive makepkg invocation in log: %v", e.sys.Log())
+	}
+
+	// Dirty tracked file must refuse safe-dot-rev.
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".apprc"), []byte("dirty\n"), 0o644))
+	if err := e.run("apply", "-non-interactive", "-safe-dot-rev", sha2); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("expected dirty refusal, got %v", err)
+	}
+	runGit("checkout", "--", ".")
+
+	// Sensitive path (/.ssh/authorized_keys) must refuse all-or-nothing with needs review + plan_hash.
+	must(t, os.MkdirAll(filepath.Join(cfgDir, "modules", "app", "home", ".ssh"), 0o755))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".ssh", "authorized_keys"), []byte("ssh-ed25519 AAAA\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(cfgDir, "modules", "app", "home", ".apprc3"), []byte("v3\n"), 0o644))
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "sensitive")
+	sha3 := runGit("rev-parse", "HEAD")
+
+	err = e.run("apply", "-non-interactive", "-safe-dot-rev", sha3)
+	if err == nil || !strings.Contains(err.Error(), "needs review") || !strings.Contains(err.Error(), "plan_hash=") || !strings.Contains(err.Error(), "sensitive path") {
+		t.Fatalf("expected sensitive path needs review refusal, got %v", err)
+	}
+	// All-or-nothing: neither authorized_keys nor .apprc3 may be deployed.
+	if _, statErr := os.Lstat(filepath.Join(e.home, ".ssh", "authorized_keys")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("authorized_keys must not be deployed when safe-dot-rev refuses")
+	}
+	if _, statErr := os.Lstat(filepath.Join(e.home, ".apprc3")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("all-or-nothing violated: .apprc3 was deployed despite sensitive path refusal")
 	}
 }

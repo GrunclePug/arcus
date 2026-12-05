@@ -43,6 +43,7 @@ func (a *app) execSystem(args []string) error {
 	rebuild := fs.String("rebuild", "", "comma-separated own builds to rebuild")
 	force := fs.Bool("f", false, "move edited files aside")
 	nonInteractive := fs.Bool("non-interactive", false, "unattended root execution")
+	safe := fs.Bool("safe", false, "enforce safe-policy allowlist on root steps under exclusive lock")
 	probe := fs.Bool("probe", false, "verify passwordless root stage access without changing anything")
 	doctor := fs.Bool("doctor", false, "repair the system half")
 	mv := fs.Bool("mv", false, "rename: <old> <new> <old dir> <new dir>")
@@ -221,7 +222,15 @@ func (a *app) execSystem(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *safe && *force {
+		return errors.New("exec-system: -safe cannot be combined with -f")
+	}
 	steps = plan.Filter(steps, s)
+	if *safe {
+		if reasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root); len(reasons) > 0 {
+			return fmt.Errorf("needs review: %s", strings.Join(reasons, "; "))
+		}
+	}
 	if plan.Hash(steps) != *hash {
 		return errors.New("the root steps changed since the plan was shown; nothing was done, run the command again")
 	}

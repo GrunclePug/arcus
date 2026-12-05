@@ -170,14 +170,25 @@ func (r *Runner) PacmanRemoveConflicting(pkgs []string) error {
 }
 
 // Makepkg builds the PKGBUILD in dir, as the user, writing the package to
-// pkgdest and downloads to srcdest. Missing dependencies are installed
-// through sudo and removed again after the build.
+// pkgdest and downloads to srcdest. Interactive runs install missing build
+// dependencies through sudo (--syncdeps --rmdeps). Non-interactive runs omit
+// --syncdeps so makepkg never invokes sudo; missing dependencies fail closed.
 func (r *Runner) Makepkg(dir, pkgdest, srcdest string) error {
-	args := []string{"--syncdeps", "--rmdeps", "--force", "--clean"}
+	args := []string{"--force", "--clean"}
+	if !r.NonInteractive {
+		args = append([]string{"--syncdeps", "--rmdeps"}, args...)
+	}
 	if r.NoConfirm {
 		args = append(args, "--noconfirm")
 	}
-	return r.runIn(dir, []string{"PKGDEST=" + pkgdest, "SRCDEST=" + srcdest}, "makepkg", args...)
+	err := r.runIn(dir, []string{"PKGDEST=" + pkgdest, "SRCDEST=" + srcdest}, "makepkg", args...)
+	if err != nil && r.NonInteractive {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 8 {
+			return fmt.Errorf("needs review: missing build dependencies (add makedepends to module packages or build locally): %w", err)
+		}
+	}
+	return err
 }
 
 // AURInstall installs packages with the AUR helper, as the user, and
