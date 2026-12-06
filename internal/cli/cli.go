@@ -239,7 +239,11 @@ func (a *app) flags(name string, o *opts, changing, force bool) *flag.FlagSet {
 func addRemoteFlags(fs *flag.FlagSet, o *opts) {
 	fs.BoolVar(&o.jsonOut, "json", false, "emit machine-readable JSON (requires -n)")
 	fs.StringVar(&o.planHash, "plan-hash", "", "require the live plan digest to match this SHA-256")
-	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "run unattended (implies -y, requires --plan-hash)")
+	requires := "--plan-hash"
+	if fs.Name() == "apply" {
+		requires += " or --safe-dot-rev"
+	}
+	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "run unattended (implies -y, requires "+requires+")")
 }
 
 // resolvePaths derives arcus's user and system paths from HOME without reading
