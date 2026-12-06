@@ -21,8 +21,8 @@ var (
 	alert = lipgloss.NewStyle().Foreground(red)
 )
 
-// step is one screen. update gets the keys the parent doesn't handle and
-// reports when the screen is done; view renders it in height lines.
+// step is one screen. update gets messages the parent does not handle and
+// reports when the screen is done. view renders within the available space.
 type step interface {
 	update(msg tea.Msg) (done bool, cmd tea.Cmd)
 	view(width, height int) string
@@ -244,9 +244,13 @@ func (f *form) update(msg tea.Msg) (bool, tea.Cmd) {
 			return true, nil
 		}
 	}
+	input := &f.fields[f.focus].input
+	before := input.Value()
 	var cmd tea.Cmd
-	f.fields[f.focus].input, cmd = f.fields[f.focus].input.Update(msg)
-	f.err = ""
+	*input, cmd = input.Update(msg)
+	if input.Value() != before {
+		f.err = ""
+	}
 	return false, cmd
 }
 

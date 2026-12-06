@@ -271,6 +271,7 @@ func TestLayout(t *testing.T) {
 				assertScreen("enter: next")
 			}
 			key(m, "me", "tab", "pw", "tab", "px", "enter")
+			send(m, tea.KeyReleaseMsg{Code: tea.KeyEnter})
 			assertScreen("the two entries differ")
 			key(m, "ctrl+u", "pw", "enter")
 			assertScreen("Dotfiles")
