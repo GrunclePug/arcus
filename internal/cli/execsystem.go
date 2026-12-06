@@ -36,7 +36,7 @@ var rootProtocol = execsys.Spec{
 	ProtoFlag: "--proto",
 	OpFlag:    "--op",
 	Ops: map[string]execsys.OpMode{
-		"stage": execsys.OpOperands, "probe": execsys.OpOperands,
+		"stage": execsys.OpOperands,
 		"clean": execsys.OpOperands, "doctor": execsys.OpOperands,
 		"machine": execsys.OpOperands, "mv": execsys.OpOperands,
 		"update": execsys.OpOperands,
@@ -89,12 +89,6 @@ func (a *app) execSystem(args []string) error {
 			return errors.New("exec-system update: want <sha256> <absolute file>")
 		}
 		return a.installUpdate(args[0], args[1])
-	case "probe":
-		if len(args) != 1 {
-			return errors.New("exec-system probe: want <stage>")
-		}
-		_, err := parseRootStage(args[0])
-		return err
 	case "stage":
 		return a.execRootStage(args)
 	}
@@ -192,14 +186,19 @@ func (a *app) resolvedRootInput(names []string) (plan.Input, error) {
 }
 
 func (a *app) execRootStage(args []string) error {
+	stage, err := parseRootStage(args[0])
+	if err != nil {
+		return err
+	}
+	// Probe uses the same stage prefix as execution, so the same sudoers
+	// rule can authorize both without approving any maintenance operations.
+	if len(args) == 2 && args[1] == "probe" {
+		return nil
+	}
 	// Fixed operands precede the resolved module list: stage, hash, paths,
 	// three booleans, and two comma-separated lists that may be empty.
 	if len(args) < 11 {
 		return errors.New("exec-system stage: missing operands")
-	}
-	stage, err := parseRootStage(args[0])
-	if err != nil {
-		return err
 	}
 	hash := args[1]
 	if !selfupdate.IsSHA256Hex(hash) {

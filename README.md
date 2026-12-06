@@ -192,10 +192,10 @@ modules  = ["aurora"]
 If you configured unattended runs with a sudoers rule matching `arcus exec-system -stage *`, update that rule when upgrading to 0.23.0. Edit it with `visudo` and use the actual installed binary path and login name.
 
 ```sudoers
-<user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *, /usr/local/bin/arcus exec-system --proto 1 --op probe -- *
+<user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *
 ```
 
-Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
+This rule covers both execution and probing. Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
 
 ## State and history
 

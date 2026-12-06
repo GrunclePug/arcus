@@ -321,7 +321,7 @@ func interactiveReasons(steps []plan.Step) []string {
 }
 
 func rootProbeArgs(stage plan.Stage) []string {
-	return rootArgs("probe", strconv.Itoa(int(stage)))
+	return rootArgs("stage", strconv.Itoa(int(stage)), "probe")
 }
 
 // probeRootStage runs the injected sudoProbe (or falls back to a.sudo -probe

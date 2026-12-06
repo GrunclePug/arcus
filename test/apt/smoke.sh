@@ -231,16 +231,16 @@ if grep -F 'no module lists these' "$test_home/doctor-after.log"; then
 fi
 echo "PASS: one-pass clean promoted jq, kept libjq1/libonig5, removed busybox-static, and doctor passed"
 
-# Exercise the positional stage and probe rules on classic sudo. Older
+# Exercise the positional stage rule on classic sudo. Older
 # sudo-rs releases may need the fallback for trailing wildcard rules.
 sudo_ver=$(sudo --version 2>&1 | head -n 1 || true)
 echo "sudo version: $sudo_ver"
-printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *, /usr/local/bin/arcus exec-system --proto 1 --op probe -- *\n' "$test_user" > /etc/sudoers.d/arcus-test
+printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *\n' "$test_user" > /etc/sudoers.d/arcus-test
 chmod 0440 /etc/sudoers.d/arcus-test
 if ! arcus status --json --probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
 	case "$sudo_ver" in
 		*sudo-rs*)
-			echo "NOTE: sudo-rs ($sudo_ver) rejected the positional sudoers rules; testing exec-system fallback"
+			echo "NOTE: sudo-rs ($sudo_ver) rejected the positional sudoers rule; testing exec-system fallback"
 			printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system *\n' "$test_user" > /etc/sudoers.d/arcus-test
 			chmod 0440 /etc/sudoers.d/arcus-test
 			if ! arcus status --json --probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
@@ -251,7 +251,7 @@ if ! arcus status --json --probe-sudo > "$test_home/status.json" 2>&1 || ! grep 
 			fi
 			;;
 		*)
-			echo "FAIL: classic sudo ($sudo_ver) rejected the positional sudoers rules" >&2
+			echo "FAIL: classic sudo ($sudo_ver) rejected the positional sudoers rule" >&2
 			cat "$test_home/status.json" >&2
 			exit 1
 			;;

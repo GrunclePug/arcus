@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"github.com/grunclepug/rig/flock"
-
 	"errors"
 	"fmt"
 	iofs "io/fs"
@@ -15,6 +13,7 @@ import (
 	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/machine"
+	"github.com/grunclepug/rig/flock"
 )
 
 // recorder is one command's entry in the state history.

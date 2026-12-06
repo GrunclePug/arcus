@@ -263,19 +263,20 @@ func TestExecSystemMixedFlagsAndRootPreflight(t *testing.T) {
 
 	for _, bad := range [][]string{
 		{"-stage", "2", "-probe"},
-		{"--op", "probe", "--proto", "1", "--", "2"},
-		{"--proto", "2", "--op", "probe", "--", "2"},
-		{"--proto", "1", "--op", "probe", "2"},
-		{"--proto", "1", "--op", "probe", "--", "2", "--op", "update"},
-		rootArgs("probe", "1"),
-		rootArgs("probe", "2", "update"),
+		{"--op", "stage", "--proto", "1", "--", "2", "probe"},
+		{"--proto", "2", "--op", "stage", "--", "2", "probe"},
+		{"--proto", "1", "--op", "stage", "2", "probe"},
+		{"--proto", "1", "--op", "stage", "--", "2", "probe", "--op", "update"},
+		rootArgs("stage", "1", "probe"),
+		rootArgs("stage", "2", "probe", "update"),
+		rootArgs("stage", "2", "update"),
 		rootArgs("doctor", e.home),
 	} {
 		if err := runRoot(bad...); err == nil {
 			t.Errorf("expected exec-system %v to fail", bad)
 		}
 	}
-	if err := runRoot("--proto", "1", "--op", "probe", "--", "2"); err != nil {
+	if err := runRoot("--proto", "1", "--op", "stage", "--", "2", "probe"); err != nil {
 		t.Fatalf("expected root-stage probe to succeed, got %v", err)
 	}
 
