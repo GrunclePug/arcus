@@ -31,13 +31,13 @@ import (
 const usage = `usage: arcus <command> [flags] [arguments]
 
   ls                       list profiles and modules: status, stack rank, files
-  status [--json]           show machine summary: dot, modules, plan, doctor, history
+  status [--json]          show machine summary: dot, modules, plan, doctor, history
   plan [name...]           show what apply (or on <name...>) would do
   on <name>                turn a module or profile on; record it in the host file
   off [-f] <name>          turn a module or profile off; remove it from the host file
   apply [-f]               make the system match the host file
-  doctor [--fix]            check state, ledgers and deployed files; --fix applies safe repairs
-  new [--unlisted] <name>   create a user module; --unlisted lists what no module that's on lists
+  doctor [--fix]           check state, ledgers and deployed files; --fix applies safe repairs
+  new [--unlisted] <name>  create a user module; --unlisted lists what no module that's on lists
   rm <name>                delete a user module that is off
   mv <old> <new>           rename a user module
   rebuild <package...>     build and reinstall own builds even if their recipes didn't change
@@ -49,14 +49,14 @@ const usage = `usage: arcus <command> [flags] [arguments]
   --version                print the version
 
 Flags (before arguments, or anywhere for on and off):
-  -y                    don't ask for confirmation
-  -n                    only show the plan
-  -f                    off: also turn off modules that require it; off, apply: move
+  -y                       don't ask for confirmation
+  -n                       only show the plan
+  -f                       off: also turn off modules that require it; off, apply: move
                         files edited since deployment aside to <dir>/.arcus/<file>/foreign
-  --json                machine-readable output (status; apply/on/off/rollback with -n)
-  --probe-sudo          status: check passwordless sudo for root stages
-  --plan-hash <sha256>  refuse execution if the live plan differs from the reviewed JSON plan
-  --non-interactive     run unattended (implies -y; requires --plan-hash or --safe-dot-rev)
+  --json                   machine-readable output (status; apply/on/off/rollback with -n)
+  --probe-sudo             status: check passwordless sudo for root stages
+  --plan-hash <sha256>     refuse execution if the live plan differs from the reviewed JSON plan
+  --non-interactive        run unattended (implies -y; requires --plan-hash or --safe-dot-rev)
   --safe-dot-rev <sha1> apply: allow routine unattended changes from a clean dotfiles commit
 
 arcus runs as your user and asks sudo for the root steps.

@@ -245,6 +245,12 @@ func (f *form) update(msg tea.Msg) (bool, tea.Cmd) {
 		}
 	}
 	input := &f.fields[f.focus].input
+	if paste, ok := msg.(tea.PasteMsg); ok && input.EchoMode == textinput.EchoPassword {
+		// A copied line may include its terminator. Bubbles would turn it
+		// into a space, which is hard to spot in a masked field.
+		paste.Content = strings.TrimRight(paste.Content, "\r\n")
+		msg = paste
+	}
 	before := input.Value()
 	var cmd tea.Cmd
 	*input, cmd = input.Update(msg)

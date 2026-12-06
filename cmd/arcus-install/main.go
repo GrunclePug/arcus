@@ -32,8 +32,8 @@ const usage = `usage: arcus-install [command] [arguments]
   (none)                   edit an install plan in the TUI, then save or run it
   detect                   show the hardware and the modules it needs
   check <plan.toml>        validate a plan against this machine; changes nothing
-  run [--yes] <plan.toml>   install the plan; erases the plan's disk
-  --version                 print the version
+  run [--yes] <plan.toml>  install the plan; erases the plan's disk
+  --version                print the version
 `
 
 func main() {

@@ -227,12 +227,17 @@ func TestDotfiles(t *testing.T) {
 func TestSecretFieldsPreserveWhitespace(t *testing.T) {
 	m := newModel(env(t), Defaults())
 	key(m, "enter", "enter", "enter", "down", "enter") // encryption: yes
-	key(m, "  luks  ", "tab", "  luks  ", "enter")
+	send(m, tea.PasteMsg{Content: "  luks  \r\n"})
+	key(m, "tab")
+	send(m, tea.PasteMsg{Content: "  luks  \n"})
+	key(m, "enter")
 	if m.result.Passphrase != "  luks  " {
 		t.Fatalf("passphrase = %q, want leading/trailing spaces preserved", m.result.Passphrase)
 	}
 	key(m, "enter", "enter", "enter", "enter", "enter", "enter", "enter")
-	key(m, "  me  ", "tab", "  pw  ", "tab", "  pw  ", "enter")
+	key(m, "  me  ", "tab", "  pw  ", "tab")
+	send(m, tea.PasteMsg{Content: "  pw  \n"})
+	key(m, "enter")
 	if m.plan.User.Name != "me" {
 		t.Errorf("username = %q, want trimmed %q", m.plan.User.Name, "me")
 	}
@@ -286,5 +291,14 @@ func TestLayout(t *testing.T) {
 			key(m, "s")
 			assertScreen("saved to /root/plan.toml")
 		})
+	}
+}
+
+func TestShortReviewShowsSaveError(t *testing.T) {
+	m := newModel(env(t), Defaults())
+	m.cur = &review{m: m, err: errors.New("write failed")}
+	send(m, tea.WindowSizeMsg{Width: 50, Height: 8})
+	if content := screen(m); !strings.Contains(content, "saving: write failed") {
+		t.Errorf("review hides the save error:\n%s", content)
 	}
 }

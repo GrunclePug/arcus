@@ -195,7 +195,7 @@ If you configured unattended runs with a sudoers rule matching `arcus exec-syste
 <user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *
 ```
 
-This rule covers both execution and probing. Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
+This rule allows passwordless execution of root stages, including changes from user-controlled modules. Grant it only to a trusted administrator. Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
 
 ## State and history
 

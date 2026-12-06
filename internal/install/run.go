@@ -1,8 +1,6 @@
 package install
 
 import (
-	"github.com/grunclepug/rig/tty"
-
 	"bufio"
 	"bytes"
 	"context"
@@ -26,6 +24,7 @@ import (
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/rig/tty"
 )
 
 // Options are run's settings besides the plan.

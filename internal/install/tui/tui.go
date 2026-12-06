@@ -486,7 +486,7 @@ func (r *review) update(msg tea.Msg) (bool, tea.Cmd) {
 	return false, nil
 }
 
-// lines is the plan as TOML, one entry per line.
+// lines renders the TOML plan at the current width.
 func (r *review) lines(width int) []string {
 	var buf bytes.Buffer
 	if err := r.m.plan.Encode(&buf); err != nil {
@@ -499,16 +499,20 @@ func (r *review) view(width, height int) string {
 	header := append(screenHeader("Review", "This is plan.toml. Run checks the machine again and asks you to type the disk name.", width), "")
 	var footer []string
 	if err := r.m.plan.Validate(); err != nil {
-		footer = append(footer, "", alert.Render(err.Error()))
+		footer = append(footer, wrapLines(alert.Render(err.Error()), width)...)
 	}
 	switch {
 	case r.err != nil:
-		footer = append(footer, "", alert.Render("saving: "+r.err.Error()))
+		footer = append(footer, wrapLines(alert.Render("saving: "+r.err.Error()), width)...)
 	case r.saved != "":
-		footer = append(footer, "", mark.Render("saved to "+r.saved))
+		footer = append(footer, wrapLines(mark.Render("saved to "+r.saved), width)...)
 	}
 	if len(footer) > 0 {
-		footer = wrapLines(strings.Join(footer, "\n"), width)
+		if len(header)+len(footer) >= height {
+			heading := min(1, max(0, height-len(footer)))
+			return strings.Join(append(header[:heading], footer[:min(len(footer), height)]...), "\n")
+		}
+		footer = append([]string{""}, footer...)
 	}
 	lines := r.lines(width)
 	shown := min(len(lines), max(0, height-len(header)-len(footer)))
