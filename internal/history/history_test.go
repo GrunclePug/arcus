@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/grunclepug/rig/teststub"
 )
 
 func needGit(t *testing.T) {
@@ -461,9 +463,9 @@ func TestAvailable(t *testing.T) {
 // fakeGit puts a git script first on PATH.
 func fakeGit(t *testing.T, script string) {
 	t.Helper()
-	bin := t.TempDir()
-	must(t, os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\n"+script), 0o755))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	stubs := teststub.New(t)
+	stubs.Write("git", script)
+	stubs.PrependPATH()
 }
 
 // gone waits for a process to be gone or a zombie.
