@@ -6,7 +6,6 @@ import (
 	iofs "io/fs"
 	"maps"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,17 +21,20 @@ import (
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
+	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/rig/selfupdate"
+	"github.com/grunclepug/rig/tty"
 )
 
 func (a *app) cmdOn(args []string) error {
 	var o opts
 	fs := a.flags("on", &o, true, false)
 	addRemoteFlags(fs, &o)
-	if err := fs.Parse(args); err != nil {
+	if _, err := flexflag.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus on [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <module|profile>")
+		return errors.New("usage: arcus on [-y] [-n] [--json] [--plan-hash <sha256>] [--non-interactive] <module|profile>")
 	}
 	name := fs.Arg(0)
 	a.actionName, a.actionTarget = "on", name
@@ -93,11 +95,11 @@ func (a *app) cmdOff(args []string) error {
 	var o opts
 	fs := a.flags("off", &o, true, true)
 	addRemoteFlags(fs, &o)
-	if err := fs.Parse(args); err != nil {
+	if _, err := flexflag.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus off [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <module|profile>")
+		return errors.New("usage: arcus off [-f] [-y] [-n] [--json] [--plan-hash <sha256>] [--non-interactive] <module|profile>")
 	}
 	name := fs.Arg(0)
 	a.actionName, a.actionTarget = "off", name
@@ -155,7 +157,7 @@ func (a *app) cmdApply(args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: arcus apply [-f] [-y] [-n] [-json] [-plan-hash <sha256> | -safe-dot-rev <sha1>] [-non-interactive]")
+		return errors.New("usage: arcus apply [-f] [-y] [-n] [--json] [--plan-hash <sha256> | --safe-dot-rev <sha1>] [--non-interactive]")
 	}
 	a.actionName = "apply"
 	return a.change(&o, false, nil)
@@ -191,37 +193,39 @@ func (a *app) cmdPlan(args []string) error {
 // confirmation, the command gets an entry in the state history.
 func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err error) {
 	if o.jsonOut && !o.dry {
-		return errors.New("-json requires -n on mutating commands")
+		return errors.New("--json requires -n on mutating commands")
 	}
-	if o.planHash != "" && !isSHA256Hex(o.planHash) {
-		return fmt.Errorf("invalid -plan-hash %q (expected 64 lowercase hex characters)", o.planHash)
+	if o.planHash != "" && !selfupdate.IsSHA256Hex(o.planHash) {
+		return fmt.Errorf("invalid --plan-hash %q (expected 64 lowercase hex characters)", o.planHash)
 	}
 	if o.safeDotRev != "" {
 		if a.actionName != "apply" {
-			return errors.New("-safe-dot-rev is only supported on apply")
+			return errors.New("--safe-dot-rev is only supported on apply")
 		}
 		if !isHexLen(o.safeDotRev, 40) {
-			return fmt.Errorf("invalid -safe-dot-rev %q (expected 40 lowercase hex characters)", o.safeDotRev)
+			return fmt.Errorf("invalid --safe-dot-rev %q (expected 40 lowercase hex characters)", o.safeDotRev)
 		}
 		if !o.nonInteractive {
-			return errors.New("-safe-dot-rev requires -non-interactive")
+			return errors.New("--safe-dot-rev requires --non-interactive")
 		}
 		if o.planHash != "" {
-			return errors.New("-safe-dot-rev cannot be combined with -plan-hash")
+			return errors.New("--safe-dot-rev cannot be combined with --plan-hash")
 		}
 		if o.force {
-			return errors.New("-safe-dot-rev cannot be combined with -f")
+			return errors.New("--safe-dot-rev cannot be combined with -f")
 		}
 		if o.dry || o.jsonOut {
-			return errors.New("-safe-dot-rev cannot be combined with -n or -json")
+			return errors.New("--safe-dot-rev cannot be combined with -n or --json")
 		}
 	}
 	if o.nonInteractive {
 		if o.planHash == "" && o.safeDotRev == "" {
-			return errors.New("-non-interactive requires -plan-hash or -safe-dot-rev")
+			return errors.New("--non-interactive requires --plan-hash or --safe-dot-rev")
 		}
 		o.yes = true
 		a.nonInteractive = true
+		stop := tty.CatchSIGPIPE()
+		defer stop()
 		if o.planHash != "" {
 			a.noLocalExec = true
 		}
@@ -244,7 +248,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 
 	if err := a.loadPaths(paths); err != nil {
@@ -392,7 +396,6 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		if err := a.preflightRootStages(steps); err != nil {
 			return err
 		}
-		signal.Ignore(syscall.SIGPIPE)
 	}
 
 	hostChanged := !slices.Equal(beforeProfiles, f.Profiles) || !slices.Equal(beforeModules, f.Modules) || a.recreateHost
@@ -1174,33 +1177,19 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		}
 		stage := group[0].Stage
 		if stage.Root() {
-			args := []string{
-				"-stage", strconv.Itoa(int(stage)), "-hash", plan.Hash(group),
-				"-home", a.paths.Home, "-config", a.paths.Config, "-cache", a.paths.Cache,
-				"-state", a.paths.UserState,
-			}
+			var local []string
 			if stage == plan.LocalPackages {
-				var names []string
 				for _, s := range group {
 					if s.Op == plan.InstallLocal {
-						names = append(names, s.Names...)
+						local = append(local, s.Names...)
 					}
 				}
-				args = append(args, "-local", strings.Join(names, ","))
 			}
-			if len(a.rebuild) > 0 {
-				args = append(args, "-rebuild", strings.Join(a.rebuild, ","))
-			}
-			if o.force {
-				args = append(args, "-f")
-			}
-			if o.nonInteractive {
-				args = append(args, "-non-interactive")
-			}
-			if o.safeDotRev != "" {
-				args = append(args, "-safe")
-			}
-			args = append(append(args, "--"), in.Desired...)
+			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.Hash(group),
+				a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
+				strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
+				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","))
+			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
 				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
 			}

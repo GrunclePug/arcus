@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 const atRemovedir = 0x200 // Linux AT_REMOVEDIR for unlinkat(2)

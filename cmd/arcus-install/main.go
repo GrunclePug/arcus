@@ -32,8 +32,8 @@ const usage = `usage: arcus-install [command] [arguments]
   (none)                   edit an install plan in the TUI, then save or run it
   detect                   show the hardware and the modules it needs
   check <plan.toml>        validate a plan against this machine; changes nothing
-  run [-yes] <plan.toml>   install the plan; erases the plan's disk
-  -version                 print the version
+  run [--yes] <plan.toml>   install the plan; erases the plan's disk
+  --version                 print the version
 `
 
 func main() {
@@ -54,11 +54,19 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println("arcus-install", Version)
 		return nil
 	case "detect":
+		if wantsHelp(args[1:]) {
+			fmt.Println("usage: arcus-install detect")
+			return nil
+		}
 		h := install.Detect("/")
 		fmt.Printf("cpu        %s\ngpus       %s\nvm         %s\nbluetooth  %v\nmodules    %s\n",
 			cmp.Or(machine.CPU("/proc/cpuinfo"), "-"), cmp.Or(strings.Join(h.GPUs, " "), "-"), cmp.Or(h.VM, "-"), h.Bluetooth, cmp.Or(strings.Join(h.Modules(), " "), "-"))
 		return nil
 	case "check":
+		if wantsHelp(args[1:]) {
+			fmt.Println("usage: arcus-install check <plan.toml>")
+			return nil
+		}
 		if len(args) != 2 {
 			return errors.New("usage: arcus-install check <plan.toml>")
 		}
@@ -66,11 +74,19 @@ func run(ctx context.Context, args []string) error {
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ContinueOnError)
 		yes := fs.Bool("yes", false, "don't ask to type the device name")
+		const runUsage = "usage: arcus-install run [--yes] <plan.toml>"
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), runUsage)
+			fmt.Fprintln(fs.Output(), "  --yes  don't ask to type the device name")
+		}
 		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("usage: arcus-install run [-yes] <plan.toml>")
+			return errors.New(runUsage)
 		}
 		return runPlan(ctx, fs.Arg(0), *yes)
 	case "help", "-h", "-help", "--help":
@@ -79,6 +95,10 @@ func run(ctx context.Context, args []string) error {
 	}
 	fmt.Fprint(os.Stderr, usage)
 	return fmt.Errorf("unknown command %q", args[0])
+}
+
+func wantsHelp(args []string) bool {
+	return len(args) == 1 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help")
 }
 
 func check(ctx context.Context, file string) error {

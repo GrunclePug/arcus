@@ -63,16 +63,16 @@ type page struct {
 }
 
 type model struct {
-	env      Env
-	plan     *install.Plan
-	result   Result
-	modules  module.Set
-	profiles profile.Set
-	picked   []string // independent module selections kept across profile toggles
-	pages    []page
-	at       int
-	cur      step
-	height   int
+	env           Env
+	plan          *install.Plan
+	result        Result
+	modules       module.Set
+	profiles      profile.Set
+	picked        []string // independent module selections kept across profile toggles
+	pages         []page
+	at            int
+	cur           step
+	width, height int
 }
 
 // loadedMsg carries what Env.Modules loaded.
@@ -99,7 +99,7 @@ func Run(env Env, p *install.Plan) (Result, error) {
 }
 
 func newModel(env Env, p *install.Plan) *model {
-	m := &model{env: env, plan: p, result: Result{Plan: p}, height: 24}
+	m := &model{env: env, plan: p, result: Result{Plan: p}, width: 80, height: 24}
 	if p.Host.Modules != nil {
 		m.picked = slices.Clone(p.Host.Modules)
 	} else if p.Dotfiles.URL == "" {
@@ -115,7 +115,8 @@ func (m *model) Init() tea.Cmd { return nil }
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.height = msg.Height
+		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
+		return m, nil
 	case loadedMsg:
 		if msg.err != nil {
 			m.cur = &text{title: "Modules", body: alert.Render(msg.err.Error()) + "\n\n" + faint.Render("esc goes back to change the repository")}
@@ -127,6 +128,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if r, ok := m.cur.(*review); ok {
 			r.saved, r.err = msg.path, msg.err
 		}
+		return m, nil
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
@@ -134,25 +136,24 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc":
 			return m, m.back()
 		}
-		done, cmd := m.cur.update(msg)
-		if r, ok := m.cur.(*review); ok {
-			switch {
-			case r.run:
-				m.result.Run = true
-				return m, tea.Quit
-			case r.quit:
-				return m, tea.Quit
-			case r.save:
-				r.save = false
-				return m, func() tea.Msg { path, err := m.env.Save(m.plan); return savedMsg{path, err} }
-			}
-		}
-		if done {
-			return m, tea.Batch(cmd, m.next())
-		}
-		return m, cmd
 	}
-	return m, nil
+	done, cmd := m.cur.update(msg)
+	if r, ok := m.cur.(*review); ok {
+		switch {
+		case r.run:
+			m.result.Run = true
+			return m, tea.Quit
+		case r.quit:
+			return m, tea.Quit
+		case r.save:
+			r.save = false
+			return m, func() tea.Msg { path, err := m.env.Save(m.plan); return savedMsg{path, err} }
+		}
+	}
+	if done {
+		return m, tea.Batch(cmd, m.next())
+	}
+	return m, cmd
 }
 
 // next moves to the next page that applies.
@@ -189,8 +190,13 @@ func (m *model) View() tea.View {
 	case *review:
 		help = "↑/↓: scroll · s: save · r: run · esc: back · q: quit"
 	}
-	body := m.cur.view(m.height - 4)
-	v := tea.NewView(faint.Render("arcus-install") + "\n\n" + body + "\n" + faint.Render(help))
+	header := append(wrapLines(faint.Render("arcus-install"), m.width), "")
+	footer := append([]string{""}, wrapLines(faint.Render(help), m.width)...)
+	height := max(0, m.height-len(header)-len(footer))
+	body := strings.Split(m.cur.view(m.width, height), "\n")
+	lines := append(header, body[:min(len(body), height)]...)
+	lines = append(lines, footer...)
+	v := tea.NewView(strings.Join(lines[:min(len(lines), m.height)], "\n"))
 	v.AltScreen = true
 	return v
 }
@@ -459,13 +465,17 @@ type review struct {
 	top             int // first plan line shown
 }
 
-func (r *review) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
+func (r *review) update(msg tea.Msg) (bool, tea.Cmd) {
+	key, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return false, nil
+	}
 	valid := r.m.plan.Validate() == nil
-	switch msg.String() {
+	switch key.String() {
 	case "up", "k":
 		r.top = max(r.top-1, 0)
 	case "down", "j":
-		r.top = min(r.top+1, max(len(r.lines())-1, 0))
+		r.top = min(r.top+1, max(len(r.lines(r.m.width))-1, 0))
 	case "s":
 		r.save = valid
 	case "r":
@@ -477,28 +487,31 @@ func (r *review) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 }
 
 // lines is the plan as TOML, one entry per line.
-func (r *review) lines() []string {
+func (r *review) lines(width int) []string {
 	var buf bytes.Buffer
 	if err := r.m.plan.Encode(&buf); err != nil {
-		return []string{alert.Render(err.Error())}
+		return wrapLines(alert.Render(err.Error()), width)
 	}
-	return strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	return wrapLines(strings.TrimRight(buf.String(), "\n"), width)
 }
 
-func (r *review) view(height int) string {
-	lines := r.lines()
-	shown := max(height-8, 1)
-	top := min(r.top, max(len(lines)-shown, 0))
-	out := title.Render("Review") + "\n" + faint.Render("This is plan.toml. Run checks the machine again and asks you to type the disk name.") + "\n\n" +
-		strings.Join(lines[top:min(top+shown, len(lines))], "\n") + "\n"
+func (r *review) view(width, height int) string {
+	header := append(screenHeader("Review", "This is plan.toml. Run checks the machine again and asks you to type the disk name.", width), "")
+	var footer []string
 	if err := r.m.plan.Validate(); err != nil {
-		out += "\n" + alert.Render(err.Error()) + "\n"
+		footer = append(footer, "", alert.Render(err.Error()))
 	}
 	switch {
 	case r.err != nil:
-		out += "\n" + alert.Render("saving: "+r.err.Error()) + "\n"
+		footer = append(footer, "", alert.Render("saving: "+r.err.Error()))
 	case r.saved != "":
-		out += "\n" + mark.Render("saved to "+r.saved) + "\n"
+		footer = append(footer, "", mark.Render("saved to "+r.saved))
 	}
-	return out
+	if len(footer) > 0 {
+		footer = wrapLines(strings.Join(footer, "\n"), width)
+	}
+	lines := r.lines(width)
+	shown := min(len(lines), max(0, height-len(header)-len(footer)))
+	top := min(r.top, len(lines)-shown)
+	return strings.Join(append(append(header, lines[top:top+shown]...), footer...), "\n")
 }

@@ -1,6 +1,8 @@
 package install
 
 import (
+	"github.com/grunclepug/rig/tty"
+
 	"bufio"
 	"bytes"
 	"context"
@@ -251,16 +253,14 @@ func (x *installer) secrets() error {
 }
 
 func (x *installer) secret(prompt string) (string, error) {
-	if f, ok := x.o.Stdin.(*os.File); ok {
-		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			stty := func(arg string) {
-				cmd := exec.Command("stty", arg)
-				cmd.Stdin = f
-				_ = cmd.Run()
-			}
-			stty("-echo")
-			defer stty("echo")
+	if f, ok := x.o.Stdin.(*os.File); ok && tty.IsTerminal(f) {
+		stty := func(arg string) {
+			cmd := exec.Command("stty", arg)
+			cmd.Stdin = f
+			_ = cmd.Run()
 		}
+		stty("-echo")
+		defer stty("echo")
 	}
 	var answers [2]string
 	for i, label := range []string{prompt + ": ", "Again: "} {

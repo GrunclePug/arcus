@@ -22,10 +22,10 @@ The project is in early development: until 1.0, commands and file formats may st
 * **Plan, then act**: every change is shown before it runs, including diffs of changed copied files.
 * **Least privilege**: arcus runs as you and asks sudo only for root steps; the root side refuses unless it recomputes exactly the steps you confirmed. Modules (which copy files into `/etc` and `/usr/local` and supply packages) and `sudo` access to `arcus` are root-equivalent: only enable modules you trust, and treat the user who runs `arcus` as an administrator.
 * **State history**: every command that changes the machine is recorded in a private git repository, and `arcus rollback` puts the host file back as of any entry and applies it.
-* **Crash-safe**: a write-ahead ledger is fsynced before every file change, Ctrl-C rolls back cleanly, and `arcus doctor -fix` repairs what a power loss leaves behind.
+* **Crash-safe**: a write-ahead ledger is fsynced before every file change, Ctrl-C rolls back cleanly, and `arcus doctor --fix` repairs what a power loss leaves behind.
 * **Plain files**: modules, profiles and the host file are TOML with comments; state is readable JSON.
 * **Config apart from state**: modules and profiles can live in a dotfiles repository; what a machine has on stays on the machine.
-* **Static binaries**: pure Go, no CGO; `arcus` needs only the standard library and one TOML parser.
+* **Static binaries**: pure Go, no CGO; `arcus` uses the standard library, rig and a TOML parser.
 
 ## Installation
 
@@ -34,7 +34,7 @@ The project is in early development: until 1.0, commands and file formats may st
 * Arch Linux, Debian or Ubuntu with sudo. The APT backend is tested on Debian 13, Ubuntu 24.04 and Ubuntu 26.04.
 * On Arch: yay, paru or aurlock for AUR packages and `base-devel` for own builds
 * git for the state history (without it, arcus works and records nothing)
-* To build from source: Go 1.27.3 or newer and Make
+* To build from source: Go 1.27.4 or newer and Make
 
 ### Download
 
@@ -66,7 +66,7 @@ Without a clone, `arcus update` replaces the installed binary with the latest re
 
 ```sh
 arcus new editor           # create ~/.config/arcus/modules/editor/module.toml
-arcus new -unlisted mine   # a module of what this machine has that no module that's on lists
+arcus new --unlisted mine   # a module of what this machine has that no module that's on lists
 arcus plan editor          # show what turning it on would do
 arcus on editor            # turn it on and record it in this machine's host file
 arcus ls                   # every profile and module, its status and stack rank
@@ -81,21 +81,23 @@ arcus history              # the latest entries of the state history
 arcus rollback 3f2a91c     # put the host file back as of an entry and apply it
 ```
 
-When a module that's on changes, `apply` redeploys it and the modules above it, and keeps the directories their files live in, so programs watching them keep working. If a redeploy is cut short in a way that leaves its bookkeeping behind (a crash or power loss), `plan` and `apply` stop until you run `arcus doctor -fix`, then `arcus apply`.
+Run a subcommand with `--help` for its flags. Both `on` and `off` also accept flags after the module or profile, as in `arcus off editor -f`. Existing scripts can keep using single-dash long flags.
+
+When a module that's on changes, `apply` redeploys it and the modules above it, and keeps the directories their files live in, so programs watching them keep working. If a redeploy is cut short in a way that leaves its bookkeeping behind (a crash or power loss), `plan` and `apply` stop until you run `arcus doctor --fix`, then `arcus apply`.
 
 To start from an Arch system you already have, write its machine module and turn it on, then let arcus list the rest:
 
 ```sh
 arcus machine && arcus on machine
-arcus new -unlisted mine   # explicitly installed packages, enabled units and groups no module lists
+arcus new --unlisted mine   # explicitly installed packages, enabled units and groups no module lists
 $EDITOR ~/.config/arcus/modules/mine/module.toml   # review it; delete what you don't want kept
 arcus on mine              # takes over what is already there
 arcus clean -n             # shows what's left: dependencies nothing needs any more
 ```
 
-`-unlisted` lists packages installed explicitly (from the repositories in `pacman`, the rest in `aur`), enabled system and user units (including stock system defaults such as `getty@tty1.service`, `remote-fs.target` and `systemd-userdbd.socket`, and template instances such as `wg-quick@wg0.service`) and groups, leaving out protected packages and whatever a module that's on lists. A unit that another listed unit enables through `Also=` isn't listed again, and names a module can't hold are left out and shown. User units cover only `$XDG_CONFIG_HOME/systemd/user`, not system-wide package links in `/etc/systemd/user`. It never touches files in `/etc` or `$HOME`. Turning the module off removes everything it lists (including `getty@tty1.service` if left in it), so split it into real modules as you go. A package in `aur` that isn't on the AUR, or a unit you wrote yourself, works on this machine but needs its recipe or unit file in the module before it works on another.
+`--unlisted` lists packages installed explicitly (from the repositories in `pacman`, the rest in `aur`), enabled system and user units (including stock system defaults such as `getty@tty1.service`, `remote-fs.target` and `systemd-userdbd.socket`, and template instances such as `wg-quick@wg0.service`) and groups, leaving out protected packages and whatever a module that's on lists. A unit that another listed unit enables through `Also=` isn't listed again, and names a module can't hold are left out and shown. User units cover only `$XDG_CONFIG_HOME/systemd/user`, not system-wide package links in `/etc/systemd/user`. It never touches files in `/etc` or `$HOME`. Turning the module off removes everything it lists (including `getty@tty1.service` if left in it), so split it into real modules as you go. A package in `aur` that isn't on the AUR, or a unit you wrote yourself, works on this machine but needs its recipe or unit file in the module before it works on another.
 
-`arcus doctor` also reports what the modules don't account for: a machine module older than what `arcus machine` would write, enabled system units in `/etc/systemd/system` and user units in `$XDG_CONFIG_HOME/systemd/user` and groups that no module that's on lists (following `Also=` in the unit files), dangling systemd symlinks in `/etc/systemd/system` and `$XDG_CONFIG_HOME/systemd/user`, and, with aurlock, approvals no module lists. It only reports these; `-fix` never disables a unit, removes a symlink, leaves a group or rewrites the machine module. Without root, system files in root-only directories (such as `/etc/sudoers.d`) are listed as non-failing notes; `-fix` inspects them as root when system repairs run. Files moved aside by `-f` for known modules are also listed as non-failing notes until you inspect and remove them. On machines upgraded from an older arcus whose `base` module predates this check, add the system defaults you want kept (`getty@tty1.service`, `remote-fs.target`, `systemd-userdbd.socket`) to `base`. Any user unit a module previously adopted through a global `/etc/systemd/user` link is enabled once in `$XDG_CONFIG_HOME/systemd/user` on the next `apply`.
+`arcus doctor` also reports what the modules don't account for: a machine module older than what `arcus machine` would write, enabled system units in `/etc/systemd/system` and user units in `$XDG_CONFIG_HOME/systemd/user` and groups that no module that's on lists (following `Also=` in the unit files), dangling systemd symlinks in `/etc/systemd/system` and `$XDG_CONFIG_HOME/systemd/user`, and, with aurlock, approvals no module lists. It only reports these; `--fix` never disables a unit, removes a symlink, leaves a group or rewrites the machine module. Without root, system files in root-only directories (such as `/etc/sudoers.d`) are listed as non-failing notes; `--fix` inspects them as root when system repairs run. Files moved aside by `-f` for known modules are also listed as non-failing notes until you inspect and remove them. On machines upgraded from an older arcus whose `base` module predates this check, add the system defaults you want kept (`getty@tty1.service`, `remote-fs.target`, `systemd-userdbd.socket`) to `base`. Any user unit a module previously adopted through a global `/etc/systemd/user` link is enabled once in `$XDG_CONFIG_HOME/systemd/user` on the next `apply`.
 
 ### Debian and Ubuntu
 
@@ -103,11 +105,11 @@ The manager checks `ID` and then `ID_LIKE` in `os-release` to select Pacman (`ar
 
 List concrete native or architecture-independent package names in `apt`. arcus never runs `apt update`, so refresh package lists yourself before installing new packages. APT installs Recommends according to the system's settings, and arcus marks packages it installs or takes over as manual. Installing a package that conflicts with an installed package outside the same plan is refused at plan time before anything changes, rather than removing the unowned package as on Arch. Turning a module off uses `apt-get remove --no-auto-remove`, which leaves package configuration files and any transitive dependencies until `arcus clean`. Packages another installed package still needs stay installed and are marked automatic. `arcus clean` promotes listed and protected packages to manual and removes autoremovable unlisted dependencies in one pass, while keeping unlisted manual packages. Keep packages you always want in `protected` in `config.toml` (`apt`, `dpkg`, `sudo`, `sudo-rs` and `systemd` are protected by default). `arcus doctor` also reports packages left in an unfinished dpkg state.
 
-AUR, own builds, `arcus rebuild`, `arcus new -unlisted`, and `arcus machine` are Arch-only. `arcus-install` still installs Arch from the Arch ISO.
+AUR, own builds, `arcus rebuild`, `arcus new --unlisted`, and `arcus machine` are Arch-only. `arcus-install` still installs Arch from the Arch ISO.
 
 ### The Arch installer and starter config
 
-On the Arch ISO, `arcus-install` opens a TUI that writes an install plan and runs it, or saves it to `/root/plan.toml`. Without a dotfiles repository, it writes the starter config in [examples/](examples/) (`config.toml`, `profiles/` and `modules/`, including a `desktop` profile with Sway — log in on tty1 and run `sway`) to `~/.config/arcus`. `arcus-install detect` shows the hardware modules a machine needs, `arcus-install check plan.toml` validates a plan against the machine without changing anything, and `arcus-install run plan.toml` installs it.
+On the Arch ISO, `arcus-install` opens a TUI that writes an install plan and runs it, or saves it to `/root/plan.toml`. Input fields accept bracketed paste, and screen text wraps to the terminal width. Without a dotfiles repository, it writes the starter config in [examples/](examples/) (`config.toml`, `profiles/` and `modules/`, including a `desktop` profile with Sway — log in on tty1 and run `sway`) to `~/.config/arcus`. `arcus-install detect` shows the hardware modules a machine needs, `arcus-install check plan.toml` validates a plan against the machine without changing anything, and `arcus-install run plan.toml` installs it.
 
 See [examples/](examples/) for a working starter configuration laid out like `~/.config/arcus` that you can read or copy (`config.toml`, `profiles/` and `modules/`). A module is a directory with a `module.toml`, a `home/` tree that is linked into `$HOME`, a `system/` tree that is copied into `/etc` and `/usr/local` as root, and a `pkg/<name>/PKGBUILD` recipe for each own build. Direct files in `home/.config/systemd/user/` and `home/.local/share/systemd/user/` (honoring `XDG_CONFIG_HOME` and `XDG_DATA_HOME`) are copied instead of linked so `systemctl --user disable` does not delete them: edits in the module need `arcus apply` (redeploying home layers above it), editing the deployed copy blocks `off` without `-f`, and drop-ins (`*.d/*.conf`) stay linked. Python bytecode caches (`__pycache__/`) in `home/` and `system/` are never deployed. The next `apply` removes those an earlier version deployed, and in `home/` also ones Python has rewritten since. When a module replaces an existing file or stacks over another module, the displaced file is kept under `.arcus/<file>/` beside the target (pruned on teardown once empty), so modules cannot contain a `.arcus` directory, and modules and profiles cannot be named `foreign`:
 
@@ -169,10 +171,15 @@ modules  = ["aurora"]
 | | `-y` | off | Don't ask for confirmation |
 | | `-n` | off | Only show the plan |
 | | `-f` | off | `off`: also turn off modules that require it; `off`, `apply`: move files edited since deployment aside to `<dir>/.arcus/<file>/foreign` |
-| | `-fix` | off | `doctor`: apply the safe repairs |
-| | `-unlisted` | off | `new` (Arch only): list what this machine has that no module that's on lists |
-| | `-yes` | off | `arcus-install run`: don't ask to type the device name |
-| | `-version` | | Print the version (both binaries) |
+| | `--json` | off | `status` emits JSON. `apply`, `on`, `off` and `rollback` emit a JSON plan when used with `-n`. |
+| | `--probe-sudo` | off | `status` checks passwordless sudo access to root stages |
+| | `--plan-hash <sha256>` | | Refuse execution if the live plan differs from the reviewed JSON plan |
+| | `--non-interactive` | off | Run unattended with a reviewed plan hash or, for `apply`, an approved dotfiles commit |
+| | `--safe-dot-rev <sha1>` | | `apply`: allow routine unattended changes from this clean dotfiles commit |
+| | `--fix` | off | `doctor`: apply the safe repairs |
+| | `--unlisted` | off | `new` (Arch only): list what this machine has that no module that's on lists |
+| | `--yes` | off | `arcus-install run`: don't ask to type the device name |
+| | `--version` | | Print the version (both binaries) |
 | `XDG_CONFIG_HOME` | | `~/.config` | Holds `arcus/config.toml`, `arcus/profiles/` and `arcus/modules/` |
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds the host file (`arcus/host.toml`) and the user half's state and ledgers in `arcus/` |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds own builds, their packages and sources in `arcus/` |
@@ -180,15 +187,25 @@ modules  = ["aurora"]
 | `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper. APT: apt, dpkg, sudo, sudo-rs, systemd. | Extra packages arcus never removes |
 | `module_dirs` in `config.toml` | | none | Extra directories of user modules |
 
+### Passwordless sudo
+
+If you configured unattended runs with a sudoers rule matching `arcus exec-system -stage *`, update that rule when upgrading to 0.23.0. Edit it with `visudo` and use the actual installed binary path and login name.
+
+```sudoers
+<user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *, /usr/local/bin/arcus exec-system --proto 1 --op probe -- *
+```
+
+Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
+
 ## State and history
 
 arcus records the machine's state in a bare git repository at `~/.local/state/arcus/history`, readable only by you: the host file, both halves' state and ledgers, and the machine module's `module.toml`, as arcus read them. It records what arcus decided and did, never the contents of the files modules deploy. The system half is recorded as it was when the entry was made.
 
-Each command that changes the machine (`on`, `off`, `apply`, `rebuild`, `rollback`, `clean`, `machine`, `mv` of a module something selects or records, and `doctor -fix` when it repairs something) adds an entry once it is past its confirmation, named after the command line, with ` (failed)` when it failed. Plans, dry runs and declined confirmations add nothing. A change made in between, such as a hand edit of the host file or a run without git, becomes an entry of its own, `unrecorded changes`, before the next command's; the first entry on a machine with state is `history starts`.
+Each command that changes the machine (`on`, `off`, `apply`, `rebuild`, `rollback`, `clean`, `machine`, `mv` of a module something selects or records, and `doctor --fix` when it repairs something) adds an entry once it is past its confirmation, named after the command line, with ` (failed)` when it failed. Plans, dry runs and declined confirmations add nothing. A change made in between, such as a hand edit of the host file or a run without git, becomes an entry of its own, `unrecorded changes`, before the next command's; the first entry on a machine with state is `history starts`.
 
 When `~/.config/arcus` is in a git repository, as with a dotfiles repository, each entry also notes that repository's commit, and whether the config directory had uncommitted changes. Only that repository is noted, not other `module_dirs`. Recording and rollback never check out a revision of it or edit it; git may run the helpers you configured for it, as your own `git status` would.
 
-`arcus history [count]` lists the latest entries, with the dotfiles commit and a `*` when it had changes. `arcus rollback <entry>` puts the host file's profiles and modules back as they were after that entry, keeping the rest of the file, and then does what `apply` does, with the same plan, confirmation and flags; to undo the latest command, roll back to the entry before it. It doesn't change the modules: when their repository has moved on since the entry, it says so. If a killed arcus left a lock in the history, the next commands warn and `arcus doctor -fix` removes it. To drop the history, remove its directory: `rm -rf ~/.local/state/arcus/history`.
+`arcus history [count]` lists the latest entries, with the dotfiles commit and a `*` when it had changes. `arcus rollback <entry>` puts the host file's profiles and modules back as they were after that entry, keeping the rest of the file, and then does what `apply` does, with the same plan, confirmation and flags; to undo the latest command, roll back to the entry before it. It doesn't change the modules: when their repository has moved on since the entry, it says so. If a killed arcus left a lock in the history, the next commands warn and `arcus doctor --fix` removes it. To drop the history, remove its directory: `rm -rf ~/.local/state/arcus/history`.
 
 ## Development
 

@@ -31,7 +31,7 @@ func (a *app) cmdClean(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 
 	in, err := a.hostSelection(&o)
@@ -59,7 +59,7 @@ func (a *app) cmdClean(args []string) (err error) {
 	if err := a.begin(); err != nil {
 		return err
 	}
-	args = append([]string{"-clean", "-hash", plan.Hash(steps), "-home", a.paths.Home, "-config", a.paths.Config, "--"}, in.Desired...)
+	args = append(rootArgs("clean", a.paths.Home, a.paths.Config, plan.Hash(steps)), in.Desired...)
 	if err := a.sudo(args); err != nil {
 		return fmt.Errorf("clean failed: %w", err)
 	}

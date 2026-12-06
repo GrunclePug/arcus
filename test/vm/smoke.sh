@@ -149,7 +149,7 @@ scenario_check() {
 }
 
 scenario_install() {
-	vm install uefi 24G './arcus-install run -yes uefi-btrfs.toml && echo "arcus-vm: installed"'
+	vm install uefi 24G './arcus-install run --yes uefi-btrfs.toml && echo "arcus-vm: installed"'
 	expect install "arcus-vm: installed"
 	grep -aq "arcus-vm: installed" "$logs/install.log" || return 0
 	installed install uefi
@@ -164,7 +164,7 @@ scenario_install() {
 }
 
 scenario_luks() {
-	vm luks uefi 24G 'printf "arcusvm\narcusvm\n" | ./arcus-install run -yes uefi-ext4-luks.toml && echo "arcus-vm: installed"'
+	vm luks uefi 24G 'printf "arcusvm\narcusvm\n" | ./arcus-install run --yes uefi-ext4-luks.toml && echo "arcus-vm: installed"'
 	expect luks "arcus-vm: installed"
 	grep -aq "arcus-vm: installed" "$logs/luks.log" || return 0
 	# systemd-cryptsetup reads the cryptsetup.passphrase credential, which
@@ -178,7 +178,7 @@ scenario_luks() {
 }
 
 scenario_bios() {
-	vm bios bios 24G './arcus-install run -yes bios-xfs.toml && echo "arcus-vm: installed"'
+	vm bios bios 24G './arcus-install run --yes bios-xfs.toml && echo "arcus-vm: installed"'
 	expect bios "arcus-vm: installed"
 	grep -aq "arcus-vm: installed" "$logs/bios.log" || return 0
 	installed bios bios
@@ -192,7 +192,7 @@ scenario_bios() {
 
 scenario_dot() {
 	in_chroot='arch-chroot /mnt runuser -u tester -- env -i HOME=/home/tester PATH=/usr/local/bin:/usr/bin LANG=C.UTF-8 arcus'
-	vm dot uefi 48G "./arcus-install run -yes dot.toml && echo \"arcus-vm: installed\"
+	vm dot uefi 48G "./arcus-install run --yes dot.toml && echo \"arcus-vm: installed\"
 mount /dev/vda2 /mnt && mount /dev/vda1 /mnt/boot
 $in_chroot plan
 $in_chroot doctor && echo \"arcus-vm: doctor clean\""
@@ -209,7 +209,7 @@ combination() {
 	mkdir -p "$work/$name"
 	sed -e "s/^filesystem = .*/filesystem = \"$fs\"/" -e "s/^encrypt    = .*/encrypt    = $encrypt/" \
 		-e "s/^modules = .*/modules = [$modules]/" "$here/plans/uefi-ext4-luks.toml" > "$work/$name/combination.toml"
-	vm "$name" "$fw" 24G 'printf "arcusvm\narcusvm\n" | ./arcus-install run -yes combination.toml && echo "arcus-vm: installed"'
+	vm "$name" "$fw" 24G 'printf "arcusvm\narcusvm\n" | ./arcus-install run --yes combination.toml && echo "arcus-vm: installed"'
 	expect "$name" "arcus-vm: installed"
 	grep -aq "arcus-vm: installed" "$logs/$name.log" || return 0
 	installed "$name" "$fw" -smbios type=11,value=io.systemd.credential:cryptsetup.passphrase=arcusvm

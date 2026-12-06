@@ -25,7 +25,7 @@ import (
 // report collects doctor findings.
 type report struct {
 	w io.Writer
-	// issues are the findings, repairable those -fix has a repair for;
+	// issues are the findings, repairable those --fix has a repair for;
 	// fixed and failures count the repairs done and failed.
 	issues, repairable, fixed, failures int
 	// beforeRepair runs once, before the first repair: the history's
@@ -44,7 +44,7 @@ func (r *report) note(format string, args ...any) {
 	fmt.Fprintf(r.w, "  · %s\n", sanitizeLines(fmt.Sprintf(format, args...)))
 }
 
-// fixable is a problem -fix has a repair for.
+// fixable is a problem --fix has a repair for.
 func (r *report) fixable(format string, args ...any) {
 	r.repairable++
 	r.problem(format, args...)
@@ -90,7 +90,7 @@ func (r *report) err() error {
 }
 
 // cmdDoctor audits both halves, the host file, the machine and the state
-// history. With -fix it applies only repairs that are provably safe:
+// history. With --fix it applies only repairs that are provably safe:
 // releasing what an interrupted restack held, rolling back interrupted
 // activations, finishing interrupted teardowns, forgetting resources
 // removed outside arcus and removing the history's stale locks. It never
@@ -112,7 +112,7 @@ func (a *app) cmdDoctor(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 	failed := false
 	defer func() { a.record(failed) }()
 
@@ -142,7 +142,7 @@ func (a *app) cmdDoctor(args []string) error {
 	if o.fix && sr.repairable > 0 {
 		err := a.begin()
 		if err == nil {
-			err = a.sudo([]string{"-doctor", "-home", a.paths.Home, "-config", a.paths.Config})
+			err = a.sudo(rootArgs("doctor", a.paths.Home, a.paths.Config))
 		}
 		if err != nil {
 			sudoFailed = true
@@ -181,7 +181,7 @@ func (a *app) cmdDoctor(args []string) error {
 		}
 		return nil
 	default:
-		fmt.Fprintf(a.stdout, "\n%d problem(s). 'arcus doctor -fix' applies the safe repairs.\n", issues)
+		fmt.Fprintf(a.stdout, "\n%d problem(s). 'arcus doctor --fix' applies the safe repairs.\n", issues)
 		return fmt.Errorf("doctor found %d problem(s)", issues)
 	}
 }
@@ -229,10 +229,10 @@ func (a *app) doctorHistory(r *report, unlocked []string) {
 		return
 	}
 	if wrongMode {
-		r.problem("%s should be readable by you only (mode 0700); the next command that records, or 'arcus doctor -fix', sets it", repo.Dir)
+		r.problem("%s should be readable by you only (mode 0700); the next command that records, or 'arcus doctor --fix', sets it", repo.Dir)
 	}
 	for _, path := range repo.StaleLocks() {
-		r.problem("stale lock %s, left by a killed arcus: 'arcus doctor -fix' removes it", path)
+		r.problem("stale lock %s, left by a killed arcus: 'arcus doctor --fix' removes it", path)
 	}
 	if _, err := repo.Status(); err != nil {
 		r.problem("%v", err)
@@ -284,7 +284,7 @@ func (a *app) doctorHostWithPlan(in plan.Input, steps []plan.Step, r *report) {
 // that's on lists, dangling systemd unit symlinks, and aurlock approvals no
 // module lists at all. It only reports. Writing the machine module changes
 // packages, and disabling a unit, removing a symlink or leaving a group can
-// break what was set up on purpose, so -fix leaves all of it alone.
+// break what was set up on purpose, so --fix leaves all of it alone.
 func (a *app) doctorMachine(o *opts, r *report) {
 	if a.packages.Name() == state.Pacman {
 		a.doctorMachineModule(r)
@@ -442,7 +442,7 @@ func (a *app) unlistedUnits(in plan.Input, user bool) ([]string, error) {
 
 // unitDirs are the directories systemd reads system or user unit files from.
 func (a *app) unitDirs(user bool) []string {
-	return system.UnitDirs(a.root, a.xdg("XDG_CONFIG_HOME", ".config"), a.xdg("XDG_DATA_HOME", ".local/share"), user)
+	return system.UnitDirs(a.root, a.paths.XDG.Config, a.paths.XDG.Data, user)
 }
 
 // doctorGroups reports the user's groups that no module that's on lists.
@@ -495,7 +495,7 @@ func (a *app) doctorApprovals(r *report) {
 	if a.packages.Name() != state.Pacman || a.cfg.AURHelper != "aurlock" {
 		return
 	}
-	approved, err := readColumns(filepath.Join(a.xdg("XDG_CONFIG_HOME", ".config"), "aurlock", "approved"))
+	approved, err := readColumns(filepath.Join(a.paths.XDG.Config, "aurlock", "approved"))
 	if errors.Is(err, iofs.ErrNotExist) {
 		return
 	}
@@ -503,7 +503,7 @@ func (a *app) doctorApprovals(r *report) {
 		r.problem("reading the aurlock approvals: %v", err)
 		return
 	}
-	installed, err := readColumns(filepath.Join(a.xdg("XDG_STATE_HOME", ".local/state"), "aurlock", "installed"))
+	installed, err := readColumns(filepath.Join(a.paths.XDG.State, "aurlock", "installed"))
 	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
 		r.problem("reading what aurlock installed: %v", err)
 		return
@@ -531,15 +531,6 @@ func (a *app) doctorApprovals(r *report) {
 		r.problem("aurlock approvals no module lists: %s", strings.Join(extra, " "))
 		fmt.Fprintln(r.w, "    → list them in a module's aur, or drop the approvals with 'aurlock forget'")
 	}
-}
-
-// xdg returns the directory an XDG variable names, or fallback under $HOME
-// when it is unset or relative.
-func (a *app) xdg(variable, fallback string) string {
-	if dir := a.getenv(variable); filepath.IsAbs(dir) {
-		return dir
-	}
-	return filepath.Join(a.paths.Home, fallback)
 }
 
 // readColumns reads a file of whitespace-separated columns, skipping blank

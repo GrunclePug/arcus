@@ -46,7 +46,7 @@ now    = false
 `
 
 // cmdNew creates a module skeleton in ~/.config/arcus/modules, or with
-// -unlisted a module listing what no module that's on lists.
+// --unlisted a module listing what no module that's on lists.
 func (a *app) cmdNew(args []string) error {
 	var o opts
 	fs := a.flags("new", &o, false, false)
@@ -55,7 +55,7 @@ func (a *app) cmdNew(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus new [-unlisted] <name>")
+		return errors.New("usage: arcus new [--unlisted] <name>")
 	}
 	name := fs.Arg(0)
 	if err := module.ValidateName(name); err != nil {
@@ -79,7 +79,7 @@ func (a *app) cmdNew(args []string) error {
 	var u *unlisted
 	if *capture {
 		if a.packages.Name() != state.Pacman {
-			return errors.New("'arcus new -unlisted' is only available on Arch; Debian and Ubuntu mark base system packages manual, so create a module with 'arcus new <name>'")
+			return errors.New("'arcus new --unlisted' is only available on Arch; Debian and Ubuntu mark base system packages manual, so create a module with 'arcus new <name>'")
 		}
 		var err error
 		if u, err = a.unlisted(); err != nil {
@@ -100,7 +100,7 @@ func (a *app) cmdNew(args []string) error {
 		return err
 	}
 	// A directory without a module.toml isn't a module yet, but the files
-	// in it would be deployed with the listing; -unlisted starts empty.
+	// in it would be deployed with the listing; --unlisted starts empty.
 	mkdir := os.Mkdir
 	if u == nil {
 		mkdir = os.MkdirAll
@@ -215,7 +215,7 @@ func (a *app) cmdRm(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 
 	m, err := a.module(name)
 	if err != nil {
@@ -274,7 +274,7 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 
 	m, err := a.module(oldName)
@@ -329,13 +329,13 @@ func (a *app) cmdMv(args []string) (err error) {
 		return err
 	}
 	if ust.Has(newName) {
-		return fmt.Errorf("the user half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+		return fmt.Errorf("the user half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
 	}
 	if err := sh.layer.CheckRenameLedgers(oldName, newName, oldDir, newDir, sst.Modules, !inSystem); err != nil {
 		return err
 	}
 	if inSystem && sst.Has(newName) {
-		return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+		return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
 	}
 	if !inSystem {
 		// On a retry after the system half was already renamed, old is still
@@ -349,7 +349,7 @@ func (a *app) cmdMv(args []string) (err error) {
 		if newInSystem {
 			canRetry := inUser || (f != nil && slices.Contains(f.Modules, oldName))
 			if !canRetry {
-				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
 			}
 			if newL, err := sh.layer.LoadLedger(newName); err != nil {
 				return err
@@ -359,7 +359,7 @@ func (a *app) cmdMv(args []string) (err error) {
 				}
 			}
 			if sst.Has(newName) && !moduleDeclaresSystemState(m, sst, newName) {
-				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor -fix' first", newName)
+				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
 			}
 		}
 	}
@@ -375,7 +375,7 @@ func (a *app) cmdMv(args []string) (err error) {
 	// directory on disk, so a root refusal or cancelled sudo leaves the
 	// module directory and user half untouched.
 	if inSystem {
-		args := []string{"-mv", "-home", a.paths.Home, "-config", a.paths.Config, "--", oldName, newName, oldDir, newDir}
+		args := rootArgs("mv", a.paths.Home, a.paths.Config, oldName, newName, oldDir, newDir)
 		if err := a.sudo(args); err != nil {
 			return fmt.Errorf("renaming the system layer (module directory and home files were not changed): %w", err)
 		}
@@ -423,7 +423,7 @@ func verifySystemRetryLedger(sh *half, newL *layer.Ledger, oldName, oldDir, newD
 			return err
 		}
 		if !hasSys {
-			return fmt.Errorf("the system half already has a ledger for %q; run 'arcus apply' or 'arcus doctor -fix' first", newL.Module)
+			return fmt.Errorf("the system half already has a ledger for %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module)
 		}
 		empty := true
 		err = filepath.WalkDir(filepath.Join(oldDir, sh.layer.Subdir), func(p string, d iofs.DirEntry, err error) error {
@@ -439,17 +439,17 @@ func verifySystemRetryLedger(sh *half, newL *layer.Ledger, oldName, oldDir, newD
 			return err
 		}
 		if !empty {
-			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor -fix' first", newL.Module, oldName)
+			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module, oldName)
 		}
 		return nil
 	}
 	for _, e := range newL.Entries {
 		rel, ok := strings.CutPrefix(e.Src, newPrefix)
 		if !ok {
-			return fmt.Errorf("the system half already has a ledger for %q from another directory; run 'arcus apply' or 'arcus doctor -fix' first", newL.Module)
+			return fmt.Errorf("the system half already has a ledger for %q from another directory; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module)
 		}
 		if _, err := os.Lstat(filepath.Join(oldDir, sh.layer.Subdir, rel)); err != nil {
-			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor -fix' first", newL.Module, oldName)
+			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module, oldName)
 		}
 	}
 	return nil

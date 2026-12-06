@@ -13,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/grunclepug/arcus/internal/machine"
+	"github.com/grunclepug/rig/xdg"
 )
 
 // DefaultProtected are packages arcus never removes, even when it installed
@@ -82,6 +83,7 @@ func LoadForHost(path, home string, arch bool) (*Config, error) {
 
 // Paths are the directories arcus reads and writes.
 type Paths struct {
+	XDG         xdg.Dirs
 	Home        string // the main user's $HOME, where home/ trees deploy
 	Config      string // ~/.config/arcus: config.toml, profiles/, modules/
 	UserState   string // ~/.local/state/arcus: the host file, user-half state and ledgers
@@ -93,25 +95,20 @@ type Paths struct {
 // UserPaths resolves the paths for the user home, honouring XDG_CONFIG_HOME,
 // XDG_STATE_HOME and XDG_CACHE_HOME through getenv. root is the root prefix
 // ("/" outside tests).
-func UserPaths(home, root string, getenv func(string) string) Paths {
-	p := Paths{
+func UserPaths(home, root string, getenv func(string) string) (Paths, error) {
+	dirs, err := xdg.ResolveWithHome(home, getenv)
+	if err != nil {
+		return Paths{}, err
+	}
+	return Paths{
+		XDG:         dirs,
 		Home:        home,
-		Config:      filepath.Join(home, ".config", "arcus"),
-		UserState:   filepath.Join(home, ".local", "state", "arcus"),
-		Cache:       filepath.Join(home, ".cache", "arcus"),
+		Config:      filepath.Join(dirs.Config, "arcus"),
+		UserState:   filepath.Join(dirs.State, "arcus"),
+		Cache:       filepath.Join(dirs.Cache, "arcus"),
 		SystemState: filepath.Join(root, "var", "lib", "arcus"),
 		Machine:     filepath.Join(root, machine.Dir),
-	}
-	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
-		p.Config = filepath.Join(dir, "arcus")
-	}
-	if dir := getenv("XDG_STATE_HOME"); filepath.IsAbs(dir) {
-		p.UserState = filepath.Join(dir, "arcus")
-	}
-	if dir := getenv("XDG_CACHE_HOME"); filepath.IsAbs(dir) {
-		p.Cache = filepath.Join(dir, "arcus")
-	}
-	return p
+	}, nil
 }
 
 // HostFile is this machine's selection: its profiles and its own modules.

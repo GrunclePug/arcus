@@ -56,7 +56,7 @@ func (a *app) cmdMachine(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 	if !o.yes && !a.confirm("Proceed?") {
 		return errors.New("cancelled, nothing was changed")
@@ -64,7 +64,7 @@ func (a *app) cmdMachine(args []string) (err error) {
 	if err := a.begin(); err != nil {
 		return err
 	}
-	if err := a.sudo([]string{"-machine", "-hash", facts.Hash(), "-home", a.paths.Home, "-config", a.paths.Config}); err != nil {
+	if err := a.sudo(rootArgs("machine", a.paths.Home, a.paths.Config, facts.Hash())); err != nil {
 		return fmt.Errorf("writing the machine module: %w", err)
 	}
 	fmt.Fprintln(a.stdout, a.machineHint())

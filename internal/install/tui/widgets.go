@@ -24,18 +24,49 @@ var (
 // step is one screen. update gets the keys the parent doesn't handle and
 // reports when the screen is done; view renders it in height lines.
 type step interface {
-	update(msg tea.KeyPressMsg) (done bool, cmd tea.Cmd)
-	view(height int) string
+	update(msg tea.Msg) (done bool, cmd tea.Cmd)
+	view(width, height int) string
 }
 
 // window returns the range of n lines to show so that line cursor is
 // visible in height lines.
 func window(n, cursor, height int) (int, int) {
-	if height < 1 || n <= height {
+	if height <= 0 {
+		return 0, 0
+	}
+	if n <= height {
 		return 0, n
 	}
 	start := min(max(cursor-height/2, 0), n-height)
 	return start, start + height
+}
+
+func wrapLines(s string, width int) []string {
+	return strings.Split(lipgloss.Wrap(s, width, ""), "\n")
+}
+
+func screenHeader(heading, help string, width int) []string {
+	lines := wrapLines(title.Render(heading), width)
+	if help != "" {
+		lines = append(lines, wrapLines(faint.Render(help), width)...)
+	}
+	return lines
+}
+
+func newInput() textinput.Model {
+	in := textinput.New()
+	styles := in.Styles()
+	styles.Cursor.Blink = false
+	in.SetStyles(styles)
+	return in
+}
+
+// inputView constrains a copy so rendering at a different width does not
+// change the editing state. SetCursor recalculates the visible text offsets.
+func inputView(in textinput.Model, width int) string {
+	in.SetWidth(max(1, width-lipgloss.Width(in.Prompt)-1))
+	in.SetCursor(in.Position())
+	return in.View()
 }
 
 // option is one entry of a choice; a disabled one says why.
@@ -64,7 +95,7 @@ func newChoice(title, help string, options []option, current string, pick func(s
 
 // filtered makes the choice searchable, for long lists.
 func (c *choice) filtered() *choice {
-	in := textinput.New()
+	in := newInput()
 	in.Prompt = "search: "
 	in.Focus()
 	c.filter = &in
@@ -84,65 +115,68 @@ func (c *choice) visible() []option {
 	return out
 }
 
-func (c *choice) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
-	shown := c.visible()
-	switch msg.String() {
-	case "up", "ctrl+p":
-		c.cursor = max(c.cursor-1, 0)
-	case "down", "ctrl+n":
-		c.cursor = min(c.cursor+1, len(shown)-1)
-	case "enter":
-		if c.cursor < len(shown) && shown[c.cursor].disabled == "" {
-			c.pick(shown[c.cursor].value)
-			return true, nil
-		}
-	default:
-		if c.filter != nil {
-			before := c.filter.Value()
-			in, cmd := c.filter.Update(msg)
-			c.filter = &in
-			if in.Value() != before {
-				c.cursor = 0
-			}
-			return false, cmd
-		}
-		switch msg.String() {
-		case "k":
+func (c *choice) update(msg tea.Msg) (bool, tea.Cmd) {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
+		shown := c.visible()
+		switch key.String() {
+		case "up", "ctrl+p":
 			c.cursor = max(c.cursor-1, 0)
+			return false, nil
+		case "down", "ctrl+n":
+			c.cursor = max(0, min(c.cursor+1, len(shown)-1))
+			return false, nil
+		case "enter":
+			if c.cursor < len(shown) && shown[c.cursor].disabled == "" {
+				c.pick(shown[c.cursor].value)
+				return true, nil
+			}
+			return false, nil
+		case "k":
+			if c.filter == nil {
+				c.cursor = max(c.cursor-1, 0)
+			}
 		case "j":
-			c.cursor = min(c.cursor+1, len(shown)-1)
+			if c.filter == nil {
+				c.cursor = max(0, min(c.cursor+1, len(shown)-1))
+			}
 		}
 	}
-	return false, nil
+	if c.filter == nil {
+		return false, nil
+	}
+	before := c.filter.Value()
+	in, cmd := c.filter.Update(msg)
+	c.filter = &in
+	if in.Value() != before {
+		c.cursor = 0
+	}
+	return false, cmd
 }
 
-func (c *choice) view(height int) string {
-	var b strings.Builder
-	b.WriteString(title.Render(c.title) + "\n")
-	if c.help != "" {
-		b.WriteString(faint.Render(c.help) + "\n")
-	}
+func (c *choice) view(width, height int) string {
+	header := screenHeader(c.title, c.help, width)
 	if c.filter != nil {
-		b.WriteString(c.filter.View() + "\n")
+		header = append(header, wrapLines(inputView(*c.filter, width), width)...)
 	}
-	b.WriteString("\n")
-	shown := c.visible()
-	start, end := window(len(shown), c.cursor, height-6)
-	for i := start; i < end; i++ {
-		o := shown[i]
+	header = append(header, "")
+	var lines []string
+	cursorLine := 0
+	for i, o := range c.visible() {
 		line := "  " + o.label
-		switch {
-		case o.disabled != "":
-			line = faint.Render(fmt.Sprintf("  %s  (%s)", o.label, o.disabled))
-		case i == c.cursor:
+		if i == c.cursor {
+			cursorLine = len(lines)
 			line = focus.Render("> " + o.label)
 		}
-		b.WriteString(line + "\n")
+		if o.disabled != "" {
+			line = faint.Render("  " + o.label + "  (" + o.disabled + ")")
+		}
+		lines = append(lines, wrapLines(line, width)...)
 	}
-	if len(shown) == 0 {
-		b.WriteString(faint.Render("  no match") + "\n")
+	if len(lines) == 0 {
+		lines = []string{faint.Render("  no match")}
 	}
-	return b.String()
+	start, end := window(len(lines), cursorLine, height-len(header))
+	return strings.Join(append(header, lines[start:end]...), "\n")
 }
 
 // field is one text input of a form.
@@ -152,7 +186,7 @@ type field struct {
 }
 
 func newField(label, value string, secret bool) field {
-	in := textinput.New()
+	in := newInput()
 	in.SetValue(value)
 	if secret {
 		in.EchoMode = textinput.EchoPassword
@@ -184,29 +218,31 @@ func (f *form) move(to int) tea.Cmd {
 	return f.fields[f.focus].input.Focus()
 }
 
-func (f *form) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
-	switch msg.String() {
-	case "tab", "down":
-		return false, f.move(f.focus + 1)
-	case "shift+tab", "up":
-		return false, f.move(f.focus - 1)
-	case "enter":
-		values := make([]string, len(f.fields))
-		for i, fl := range f.fields {
-			v := fl.input.Value()
-			if fl.input.EchoMode == textinput.EchoNormal {
-				v = strings.TrimSpace(v)
-			}
-			values[i] = v
-		}
-		if f.focus < len(f.fields)-1 && (f.enough == nil || !f.enough(values)) {
+func (f *form) update(msg tea.Msg) (bool, tea.Cmd) {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "tab", "down":
 			return false, f.move(f.focus + 1)
+		case "shift+tab", "up":
+			return false, f.move(f.focus - 1)
+		case "enter":
+			values := make([]string, len(f.fields))
+			for i, fl := range f.fields {
+				v := fl.input.Value()
+				if fl.input.EchoMode == textinput.EchoNormal {
+					v = strings.TrimSpace(v)
+				}
+				values[i] = v
+			}
+			if f.focus < len(f.fields)-1 && (f.enough == nil || !f.enough(values)) {
+				return false, f.move(f.focus + 1)
+			}
+			if err := f.submit(values); err != nil {
+				f.err = err.Error()
+				return false, nil
+			}
+			return true, nil
 		}
-		if err := f.submit(values); err != nil {
-			f.err = err.Error()
-			return false, nil
-		}
-		return true, nil
 	}
 	var cmd tea.Cmd
 	f.fields[f.focus].input, cmd = f.fields[f.focus].input.Update(msg)
@@ -214,24 +250,24 @@ func (f *form) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	return false, cmd
 }
 
-func (f *form) view(int) string {
-	var b strings.Builder
-	b.WriteString(title.Render(f.title) + "\n")
-	if f.help != "" {
-		b.WriteString(faint.Render(f.help) + "\n")
-	}
-	b.WriteString("\n")
+func (f *form) view(width, height int) string {
+	header := append(screenHeader(f.title, f.help, width), "")
+	var lines []string
+	cursorLine := 0
 	for i, fl := range f.fields {
 		label := fmt.Sprintf("%-22s", fl.label)
 		if i == f.focus {
+			cursorLine = len(lines)
 			label = focus.Render(label)
 		}
-		b.WriteString(label + fl.input.View() + "\n")
+		lines = append(lines, wrapLines(label+inputView(fl.input, width-lipgloss.Width(label)), width)...)
 	}
+	var errorLines []string
 	if f.err != "" {
-		b.WriteString("\n" + alert.Render(f.err) + "\n")
+		errorLines = append([]string{""}, wrapLines(alert.Render(f.err), width)...)
 	}
-	return b.String()
+	start, end := window(len(lines), cursorLine, height-len(header)-len(errorLines))
+	return strings.Join(append(append(header, lines[start:end]...), errorLines...), "\n")
 }
 
 // item is one entry of a multi-select. A fixed one follows another choice
@@ -273,12 +309,16 @@ func (m *multi) count() int {
 	return n
 }
 
-func (m *multi) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
-	switch msg.String() {
+func (m *multi) update(msg tea.Msg) (bool, tea.Cmd) {
+	key, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return false, nil
+	}
+	switch key.String() {
 	case "up", "k":
 		m.cursor = max(m.cursor-1, 0)
 	case "down", "j":
-		m.cursor = min(m.cursor+1, m.count()-1)
+		m.cursor = max(0, min(m.cursor+1, m.count()-1))
 	case "space", "x":
 		if it := m.at(m.cursor); it != nil && !it.fixed {
 			it.checked = !it.checked
@@ -298,38 +338,35 @@ func (m *multi) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	return false, nil
 }
 
-func (m *multi) view(height int) string {
+func (m *multi) view(width, height int) string {
 	var lines []string
 	cursorLine, n := 0, 0
 	for _, s := range m.sections {
-		lines = append(lines, mark.Render(s.name))
+		lines = append(lines, wrapLines(mark.Render(s.name), width)...)
 		for _, it := range s.items {
 			box := "[ ]"
 			if it.checked {
 				box = "[x]"
 			}
-			line := fmt.Sprintf("  %s %-18s", box, it.label)
+			label := it.label
+			if it.note != "" {
+				label += " (" + it.note + ")"
+			}
+			line := fmt.Sprintf("  %s %-18s", box, label)
 			if n == m.cursor {
-				line = focus.Render(fmt.Sprintf("> %s %-18s", box, it.label))
+				line = focus.Render(fmt.Sprintf("> %s %-18s", box, label))
 				cursorLine = len(lines)
 			}
-			line += " " + faint.Render(it.desc)
-			if it.note != "" {
-				line += " " + faint.Render("("+it.note+")")
+			if it.desc != "" {
+				line += " " + faint.Render(it.desc)
 			}
-			lines = append(lines, line)
+			lines = append(lines, wrapLines(line, width)...)
 			n++
 		}
 	}
-	var b strings.Builder
-	b.WriteString(title.Render(m.title) + "\n")
-	if m.help != "" {
-		b.WriteString(faint.Render(m.help) + "\n")
-	}
-	b.WriteString("\n")
-	start, end := window(len(lines), cursorLine, height-4)
-	b.WriteString(strings.Join(lines[start:end], "\n") + "\n")
-	return b.String()
+	header := append(screenHeader(m.title, m.help, width), "")
+	start, end := window(len(lines), cursorLine, height-len(header))
+	return strings.Join(append(header, lines[start:end]...), "\n")
 }
 
 // text is a screen to read; enter goes on.
@@ -337,10 +374,11 @@ type text struct {
 	title, body string
 }
 
-func (t *text) update(msg tea.KeyPressMsg) (bool, tea.Cmd) {
-	return msg.String() == "enter", nil
+func (t *text) update(msg tea.Msg) (bool, tea.Cmd) {
+	key, ok := msg.(tea.KeyPressMsg)
+	return ok && key.String() == "enter", nil
 }
 
-func (t *text) view(int) string {
-	return title.Render(t.title) + "\n\n" + t.body + "\n"
+func (t *text) view(width, _ int) string {
+	return lipgloss.Wrap(title.Render(t.title)+"\n\n"+t.body, width, "")
 }

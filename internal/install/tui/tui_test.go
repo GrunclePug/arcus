@@ -3,12 +3,13 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/grunclepug/arcus/internal/install"
 	"github.com/grunclepug/arcus/internal/module"
@@ -40,38 +41,28 @@ func send(m *model, msg tea.Msg) {
 	run(m, cmd)
 }
 
-// run runs cmd, giving up on the slow ones: those are cursor blink timers.
-// On the loading page it waits, however slow the machine, for the modules.
+// run delivers command results in-process, including batched events.
 func run(m *model, cmd tea.Cmd) {
 	if cmd == nil {
 		return
 	}
-	done := make(chan tea.Msg, 1)
-	go func() { done <- cmd() }()
-	wait := 20 * time.Millisecond
-	if m.pages[m.at].loading {
-		wait = time.Minute
-	}
-	var msg tea.Msg
-	select {
-	case msg = <-done:
-	case <-time.After(wait):
-		return
-	}
-	switch msg := msg.(type) {
-	case loadedMsg, savedMsg:
-		send(m, msg)
+	switch msg := cmd().(type) {
+	case nil, tea.QuitMsg:
 	case tea.BatchMsg:
 		for _, c := range msg {
 			run(m, c)
 		}
+	default:
+		send(m, msg)
 	}
 }
 
 func key(m *model, names ...string) {
 	codes := map[string]rune{"enter": tea.KeyEnter, "esc": tea.KeyEscape, "down": tea.KeyDown, "up": tea.KeyUp, "space": tea.KeySpace, "tab": tea.KeyTab}
 	for _, name := range names {
-		if code, ok := codes[name]; ok {
+		if name == "ctrl+u" {
+			send(m, tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+		} else if code, ok := codes[name]; ok {
 			send(m, tea.KeyPressMsg{Code: code})
 		} else {
 			for _, r := range name {
@@ -91,10 +82,11 @@ func TestDefaults(t *testing.T) {
 	if !strings.Contains(screen(m), "live medium") {
 		t.Errorf("the live medium must be shown as unusable:\n%s", screen(m))
 	}
-	key(m, "enter", "enter", "enter")          // disk, filesystem, encryption
-	key(m, "enter")                            // swap
-	key(m, "enter")                            // host name
-	key(m, "Berl", "enter")                    // time zone, searched
+	key(m, "enter", "enter", "enter") // disk, filesystem, encryption
+	key(m, "enter")                   // swap
+	key(m, "enter")                   // host name
+	send(m, tea.PasteMsg{Content: "Berl"})
+	key(m, "enter")                            // time zone, searched
 	key(m, "enter", "enter", "enter", "enter") // locale, keymap, kernel, multilib
 	key(m, "me", "tab", "pw", "tab", "px", "enter")
 	if !strings.Contains(screen(m), "the two entries differ") {
@@ -202,13 +194,17 @@ func TestDotfiles(t *testing.T) {
 	e := env(t)
 	shell, dev := &module.Module{Name: "shell"}, &module.Module{Name: "dev"}
 	shell.Category, dev.Category = "system", "dev"
-	e.Modules = func(*install.Plan) (module.Set, profile.Set, error) {
+	e.Modules = func(p *install.Plan) (module.Set, profile.Set, error) {
+		if p.Dotfiles.URL != "https://example.com/dot" {
+			t.Fatalf("dotfiles URL = %q", p.Dotfiles.URL)
+		}
 		return module.Set{"shell": shell, "dev": dev}, profile.Set{"laptop": {Name: "laptop", Modules: []string{"shell"}}}, nil
 	}
 	m := newModel(e, Defaults())
 	key(m, "enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter")
 	key(m, "me", "tab", "pw", "tab", "pw", "enter")
-	key(m, "https://example.com/dot", "enter", "enter", "enter")
+	send(m, tea.PasteMsg{Content: "https://example.com/dot"})
+	key(m, "enter", "enter", "enter")
 	key(m, "space", "enter") // the laptop profile
 	if !strings.Contains(screen(m), "(profile)") {
 		t.Fatalf("modules screen:\n%s", screen(m))
@@ -242,5 +238,52 @@ func TestSecretFieldsPreserveWhitespace(t *testing.T) {
 	}
 	if m.result.Password != "  pw  " {
 		t.Errorf("password = %q, want leading/trailing spaces preserved", m.result.Password)
+	}
+}
+
+func TestLayout(t *testing.T) {
+	for _, width := range []int{80, 50} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			const height = 24
+			m := newModel(env(t), Defaults())
+			send(m, tea.WindowSizeMsg{Width: width, Height: height})
+			assertScreen := func(want ...string) {
+				t.Helper()
+				content := screen(m)
+				lines := strings.Split(content, "\n")
+				if len(lines) > height {
+					t.Errorf("height = %d, want at most %d", len(lines), height)
+				}
+				for _, line := range lines {
+					if n := lipgloss.Width(line); n > width {
+						t.Errorf("line width = %d, want at most %d: %q", n, width, line)
+					}
+				}
+				for _, text := range want {
+					if !strings.Contains(content, text) {
+						t.Errorf("screen missing %q:\n%s", text, content)
+					}
+				}
+			}
+			assertScreen("Install Arch Linux")
+			for range 11 {
+				key(m, "enter")
+				assertScreen("enter: next")
+			}
+			key(m, "me", "tab", "pw", "tab", "px", "enter")
+			assertScreen("the two entries differ")
+			key(m, "ctrl+u", "pw", "enter")
+			assertScreen("Dotfiles")
+			send(m, tea.PasteMsg{Content: "https://example.com/" + strings.Repeat("directory/", 15) + "dotfiles-tail"})
+			assertScreen("dotfiles-tail")
+			key(m, "ctrl+u", "enter")
+			assertScreen("Profiles", "[ ] desktop")
+			key(m, "enter")
+			assertScreen("Modules", "[x] machine", "(always)", "space: toggle")
+			key(m, "enter")
+			assertScreen("Review", "plan.toml", "s: save")
+			key(m, "s")
+			assertScreen("saved to /root/plan.toml")
+		})
 	}
 }

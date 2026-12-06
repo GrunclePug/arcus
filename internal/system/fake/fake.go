@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/grunclepug/rig/teststub"
 )
 
 // System is a fake system rooted in a temporary directory.
@@ -483,10 +485,7 @@ func New(t *testing.T) *System {
 	t.Helper()
 	s := &System{t: t, Dir: t.TempDir()}
 	s.SetUnitDirs(filepath.Join(s.Dir, "root"), filepath.Join(s.Dir, "root/home/u/.config"))
-	bin := filepath.Join(s.Dir, "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs := teststub.New(t)
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
 		"systemctl": systemctlScript, "id": idScript, "gpasswd": gpasswdScript,
@@ -494,11 +493,9 @@ func New(t *testing.T) *System {
 	}
 	for name, script := range scripts {
 		script = strings.ReplaceAll(script, "%DIR%", "'"+s.Dir+"'")
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		stubs.Write(name, script)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	stubs.PrependPATH()
 	return s
 }
 
