@@ -231,27 +231,27 @@ if grep -F 'no module lists these' "$test_home/doctor-after.log"; then
 fi
 echo "PASS: one-pass clean promoted jq, kept libjq1/libonig5, removed busybox-static, and doctor passed"
 
-# Test -non-interactive with real sudoers rule (exec-system -stage * required on
-# classic sudo; fallback allowed only if sudo-rs predates trailing-wildcard rules).
+# Exercise the positional stage rule on classic sudo. Older
+# sudo-rs releases may need the fallback for trailing wildcard rules.
 sudo_ver=$(sudo --version 2>&1 | head -n 1 || true)
 echo "sudo version: $sudo_ver"
-printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system -stage *\n' "$test_user" > /etc/sudoers.d/arcus-test
+printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *\n' "$test_user" > /etc/sudoers.d/arcus-test
 chmod 0440 /etc/sudoers.d/arcus-test
-if ! arcus status -json -probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
+if ! arcus status --json --probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
 	case "$sudo_ver" in
 		*sudo-rs*)
-			echo "NOTE: sudo-rs ($sudo_ver) rejected -stage *; testing exec-system fallback"
+			echo "NOTE: sudo-rs ($sudo_ver) rejected the positional sudoers rule; testing exec-system fallback"
 			printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system *\n' "$test_user" > /etc/sudoers.d/arcus-test
 			chmod 0440 /etc/sudoers.d/arcus-test
-			if ! arcus status -json -probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
+			if ! arcus status --json --probe-sudo > "$test_home/status.json" 2>&1 || ! grep -F '"sudo_ready":true' "$test_home/status.json"; then
 				printf '%s ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system\n' "$test_user" > /etc/sudoers.d/arcus-test
 				chmod 0440 /etc/sudoers.d/arcus-test
-				arcus status -json -probe-sudo > "$test_home/status.json"
+				arcus status --json --probe-sudo > "$test_home/status.json"
 				grep -F '"sudo_ready":true' "$test_home/status.json"
 			fi
 			;;
 		*)
-			echo "FAIL: classic sudo ($sudo_ver) failed -stage * sudoers rule" >&2
+			echo "FAIL: classic sudo ($sudo_ver) rejected the positional sudoers rule" >&2
 			cat "$test_home/status.json" >&2
 			exit 1
 			;;
@@ -313,36 +313,36 @@ mkdir -p "$layer_mod/system/etc"
 : > "$layer_mod/module.toml"
 printf '# managed by arcus\nmode = layered\n' > "$layer_mod/system/etc/arcus-conftest.conf"
 chown -R "$test_user" "$layer_mod"
-arcus on -n -json conffile-layer > "$test_home/conffile-layer-plan.json"
+arcus on -n --json conffile-layer > "$test_home/conffile-layer-plan.json"
 layer_hash=$(jq -r .plan_hash "$test_home/conffile-layer-plan.json")
-arcus on -non-interactive -plan-hash "$layer_hash" conffile-layer < /dev/null
+arcus on --non-interactive --plan-hash "$layer_hash" conffile-layer < /dev/null
 test "$(cat /etc/arcus-conftest.conf)" = "$(printf '# managed by arcus\nmode = layered\n')"
 
-# Step 2: Install v2 via -non-interactive under closed stdin; dpkg must keep the
+# Step 2: Install v2 via --non-interactive under closed stdin; dpkg must keep the
 # layered file intact via --force-confold and write v2 to .dpkg-dist without prompting.
 pkg_mod=$modules/conffile-pkg
 mkdir -p "$pkg_mod"
 printf '[packages]\napt = ["arcus-conftest"]\n' > "$pkg_mod/module.toml"
 chown -R "$test_user" "$pkg_mod"
-arcus on -n -json conffile-pkg > "$test_home/conffile-pkg-plan.json"
+arcus on -n --json conffile-pkg > "$test_home/conffile-pkg-plan.json"
 pkg_hash=$(jq -r .plan_hash "$test_home/conffile-pkg-plan.json")
 test -n "$pkg_hash"
-arcus on -non-interactive -plan-hash "$pkg_hash" conffile-pkg < /dev/null
+arcus on --non-interactive --plan-hash "$pkg_hash" conffile-pkg < /dev/null
 test "$(status arcus-conftest)" = "ii "
 test "$(cat /etc/arcus-conftest.conf)" = "$(printf '# managed by arcus\nmode = layered\n')"
 test -f /etc/arcus-conftest.conf.dpkg-dist
 test "$(cat /etc/arcus-conftest.conf.dpkg-dist)" = "$(printf '# dist v2\nmode = v2\n')"
 
-# Step 3: Tear both modules down cleanly under -non-interactive.
-arcus off -n -json conffile-pkg > "$test_home/conffile-pkg-off.json"
-arcus off -non-interactive -plan-hash "$(jq -r .plan_hash "$test_home/conffile-pkg-off.json")" conffile-pkg < /dev/null
+# Step 3: Tear both modules down cleanly under --non-interactive.
+arcus off -n --json conffile-pkg > "$test_home/conffile-pkg-off.json"
+arcus off --non-interactive --plan-hash "$(jq -r .plan_hash "$test_home/conffile-pkg-off.json")" conffile-pkg < /dev/null
 test "$(status arcus-conftest)" = "rc "
-arcus off -n -json conffile-layer > "$test_home/conffile-layer-off.json"
-arcus off -non-interactive -plan-hash "$(jq -r .plan_hash "$test_home/conffile-layer-off.json")" conffile-layer < /dev/null
+arcus off -n --json conffile-layer > "$test_home/conffile-layer-off.json"
+arcus off --non-interactive --plan-hash "$(jq -r .plan_hash "$test_home/conffile-layer-off.json")" conffile-layer < /dev/null
 test "$(cat /etc/arcus-conftest.conf)" = "$(printf '# dist v1\nmode = v1\n')"
 rm -f /etc/apt/sources.list.d/arcus-conftest.list /etc/arcus-conftest.conf.dpkg-dist
 rm -rf "$deb_work"
-echo "PASS: -non-interactive -plan-hash preserved layered conffile across v1->v2 dpkg conflict, wrote .dpkg-dist, and tore down cleanly"
+echo "PASS: --non-interactive --plan-hash preserved layered conffile across v1->v2 dpkg conflict, wrote .dpkg-dist, and tore down cleanly"
 GUEST
 	rm -f "$work/cid"
 done

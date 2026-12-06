@@ -17,8 +17,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // Action is what brings the file at an AppImage's path in line with its pin.

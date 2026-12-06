@@ -1,6 +1,6 @@
 module github.com/grunclepug/arcus
 
-go 1.27.3
+go 1.27.4
 
 tool honnef.co/go/tools/cmd/staticcheck
 
@@ -9,6 +9,7 @@ require (
 	charm.land/bubbletea/v2 v2.1.0
 	charm.land/lipgloss/v2 v2.0.6
 	github.com/BurntSushi/toml v1.6.0
+	github.com/grunclepug/rig v0.1.0
 )
 
 require (

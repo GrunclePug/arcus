@@ -31,7 +31,7 @@ func releaseServer(t *testing.T, tag, bin, sums string) *httptest.Server {
 	})
 	mux.HandleFunc("GET /arcus", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, bin) })
 	mux.HandleFunc("GET /sums", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, sums) })
-	srv = httptest.NewServer(mux)
+	srv = httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -46,6 +46,7 @@ func updateEnv(t *testing.T, version string, srv *httptest.Server) *env {
 	e.version = version
 	if srv != nil {
 		e.releases = srv.URL + "/latest"
+		e.updateClient = srv.Client()
 	}
 	return e
 }
@@ -108,7 +109,7 @@ func TestUpdateThroughSudo(t *testing.T) {
 		return e.app("").sudo(args)
 	}
 	must(t, a.run([]string{"update", "-y"}))
-	if len(got) != 4 || got[0] != "-update" || got[1] != "-hash" {
+	if len(got) != 7 || strings.Join(got[:5], " ") != "--proto 1 --op update --" {
 		t.Fatalf("sudo args = %q", got)
 	}
 	if b := e.read("usr/local/bin/arcus"); b != "new" {
@@ -118,8 +119,8 @@ func TestUpdateThroughSudo(t *testing.T) {
 	// The root side refuses a file whose content changed after the check.
 	file := filepath.Join(t.TempDir(), "arcus")
 	must(t, os.WriteFile(file, []byte("swapped"), 0o644))
-	if err := e.app("").sudo([]string{"-update", "-hash", got[2], file}); err == nil || !strings.Contains(err.Error(), "changed after it was verified") {
-		t.Errorf("exec-system -update with a changed file: %v", err)
+	if err := e.app("").sudo(rootArgs("update", got[5], file)); err == nil || !strings.Contains(err.Error(), "changed after it was verified") {
+		t.Errorf("exec-system update with a changed file: %v", err)
 	}
 	if b := e.read("usr/local/bin/arcus"); b != "new" {
 		t.Errorf("binary = %q after a refused update", b)
@@ -159,12 +160,7 @@ func TestUpdateHardening(t *testing.T) {
 		}))
 		defer tlsSrv.Close()
 
-		saved := updateClient
-		updateClient = newUpdateClient(tlsSrv.Client().Transport)
-		t.Cleanup(func() { updateClient = saved })
-
-		e := updateEnv(t, "0.1.0", nil)
-		e.releases = tlsSrv.URL + "/latest"
+		e := updateEnv(t, "0.1.0", tlsSrv)
 		if err := e.run("update", "-y"); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
 			t.Fatalf("update across HTTPS->HTTP redirect = %v, want non-HTTPS refusal", err)
 		}
@@ -183,12 +179,7 @@ func TestUpdateHardening(t *testing.T) {
 		}))
 		defer tlsSrv.Close()
 
-		saved := updateClient
-		updateClient = newUpdateClient(tlsSrv.Client().Transport)
-		t.Cleanup(func() { updateClient = saved })
-
-		e := updateEnv(t, "0.1.0", nil)
-		e.releases = tlsSrv.URL + "/latest"
+		e := updateEnv(t, "0.1.0", tlsSrv)
 		if err := e.run("update", "-y"); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
 			t.Fatalf("update with http asset URL = %v, want non-HTTPS refusal", err)
 		}
@@ -213,21 +204,21 @@ func TestUpdateHardening(t *testing.T) {
 		goodHash := hex.EncodeToString(sum[:])
 
 		// Invalid hash rejected.
-		if err := e.app("").sudo([]string{"-update", "-hash", "not-a-hash", file}); err == nil {
+		if err := e.app("").sudo(rootArgs("update", "not-a-hash", file)); err == nil {
 			t.Fatal("expected invalid hash to be refused")
 		}
 
 		// Symlinked file rejected via O_NOFOLLOW.
 		link := filepath.Join(t.TempDir(), "link")
 		must(t, os.Symlink(file, link))
-		if err := e.app("").sudo([]string{"-update", "-hash", goodHash, link}); err == nil {
+		if err := e.app("").sudo(rootArgs("update", goodHash, link)); err == nil {
 			t.Fatal("expected symlinked update file to be refused")
 		}
 
 		// Oversized staged file rejected.
 		saved := maxUpdateBytes
 		maxUpdateBytes = 3
-		err := e.app("").sudo([]string{"-update", "-hash", goodHash, file})
+		err := e.app("").sudo(rootArgs("update", goodHash, file))
 		maxUpdateBytes = saved
 		if err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Fatalf("oversized staged file = %v, want size limit error", err)
@@ -238,8 +229,8 @@ func TestUpdateHardening(t *testing.T) {
 		must(t, os.MkdirAll(stateDir, 0o755))
 		lock, err := state.AcquireLock(filepath.Join(stateDir, ".lock"), true)
 		must(t, err)
-		defer lock.Release()
-		if err := e.app("").sudo([]string{"-update", "-hash", goodHash, file}); err == nil || !strings.Contains(err.Error(), "another arcus process") {
+		defer lock.Close()
+		if err := e.app("").sudo(rootArgs("update", goodHash, file)); err == nil || !strings.Contains(err.Error(), "another arcus process") {
 			t.Fatalf("installUpdate under held lock = %v, want lock error", err)
 		}
 	})

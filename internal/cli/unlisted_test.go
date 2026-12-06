@@ -106,7 +106,7 @@ func TestNewUnlisted(t *testing.T) {
 			t.Errorf("%s = %v, want %v", c.field, c.got, c.want)
 		}
 	}
-	if !strings.HasPrefix(e.read("home/u/.config/arcus/modules/mine/module.toml"), "# Written by 'arcus new -unlisted'") {
+	if !strings.HasPrefix(e.read("home/u/.config/arcus/modules/mine/module.toml"), "# Written by 'arcus new --unlisted'") {
 		t.Error("the module lacks its header")
 	}
 

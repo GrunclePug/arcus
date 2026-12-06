@@ -46,7 +46,7 @@ func SensitivePath(hostPath, root, home string) bool {
 }
 
 // ReviewReasons classifies steps against a default-deny allowlist of routine,
-// non-destructive operations safe for unattended -safe-dot-rev execution.
+// non-destructive operations safe for unattended --safe-dot-rev execution.
 // Any returned reason means the plan must not auto-apply (all-or-nothing).
 func ReviewReasons(steps []Step, in Input, home, root string) []string {
 	var reasons []string

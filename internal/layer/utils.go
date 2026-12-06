@@ -15,8 +15,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // access(2) mode bits; the syscall package does not export them on Linux.

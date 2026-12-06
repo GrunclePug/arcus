@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -24,18 +25,19 @@ import (
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
+	"github.com/grunclepug/rig/flock"
 )
 
 const usage = `usage: arcus <command> [flags] [arguments]
 
   ls                       list profiles and modules: status, stack rank, files
-  status [-json]           show machine summary: dot, modules, plan, doctor, history
+  status [--json]          show machine summary: dot, modules, plan, doctor, history
   plan [name...]           show what apply (or on <name...>) would do
   on <name>                turn a module or profile on; record it in the host file
   off [-f] <name>          turn a module or profile off; remove it from the host file
   apply [-f]               make the system match the host file
-  doctor [-fix]            check state, ledgers and deployed files; -fix applies safe repairs
-  new [-unlisted] <name>   create a user module; -unlisted lists what no module that's on lists
+  doctor [--fix]           check state, ledgers and deployed files; --fix applies safe repairs
+  new [--unlisted] <name>  create a user module; --unlisted lists what no module that's on lists
   rm <name>                delete a user module that is off
   mv <old> <new>           rename a user module
   rebuild <package...>     build and reinstall own builds even if their recipes didn't change
@@ -44,16 +46,18 @@ const usage = `usage: arcus <command> [flags] [arguments]
   update                   replace arcus with the latest release from GitHub
   history [count]          list the latest entries of the state history
   rollback [-f] <entry>    put the host file's lists back as of an entry and apply them
-  -version                 print the version
+  --version                print the version
 
-Flags (before the arguments):
-  -y                  don't ask for confirmation
-  -n                  only show the plan
-  -f                  off: also turn off modules that require it; off, apply: move
-                      files edited since deployment aside to <dir>/.arcus/<file>/foreign
-  -json               machine-readable JSON output (status; apply/on/off/rollback with -n)
-  -plan-hash <sha256> refuse apply/on/off/rollback unless the live plan matches this digest
-  -non-interactive    unattended apply/on/off/rollback (implies -y, requires -plan-hash)
+Flags (before arguments, or anywhere for on and off):
+  -y                       don't ask for confirmation
+  -n                       only show the plan
+  -f                       off: also turn off modules that require it; off, apply: move
+                        files edited since deployment aside to <dir>/.arcus/<file>/foreign
+  --json                   machine-readable output (status; apply/on/off/rollback with -n)
+  --probe-sudo             status: check passwordless sudo for root stages
+  --plan-hash <sha256>     refuse execution if the live plan differs from the reviewed JSON plan
+  --non-interactive        run unattended (implies -y; requires --plan-hash or --safe-dot-rev)
+  --safe-dot-rev <sha1> apply: allow routine unattended changes from a clean dotfiles commit
 
 arcus runs as your user and asks sudo for the root steps.
 `
@@ -76,9 +80,10 @@ type app struct {
 	// sudoProbe verifies passwordless sudo for a root stage without modifying state.
 	sudoProbe func(stage plan.Stage) error
 	// exe returns the path of the running binary, which update replaces.
-	exe      func() (string, error)
-	version  string // the running version, "dev" unless built by make
-	releases string // the latest-release URL; empty skips doctor's check
+	exe          func() (string, error)
+	version      string // the running version, "dev" unless built by make
+	updateClient *http.Client
+	releases     string // the latest-release URL; empty skips doctor's check
 
 	user       string // the main user's login name
 	paths      config.Paths
@@ -90,11 +95,11 @@ type app struct {
 	stagedPkgs map[stagedPkg]string // root stage 6: {pkg, recipe} -> root-owned staged archive path
 
 	subject        string      // the history entry's subject: the command line
-	userLock       *state.Lock // the exclusive user lock, which git children inherit
+	userLock       *flock.Lock // the exclusive user lock, which git children inherit
 	rec            recorder
 	confirmHost    bool     // rollback: a host file change alone is confirmed too
 	recreateHost   bool     // rollback: the host file is missing and is saved anyway
-	nonInteractive bool     // -non-interactive: sudo -n, closed stdin, EPIPE-draining output
+	nonInteractive bool     // --non-interactive: sudo -n, closed stdin, EPIPE-draining output
 	noLocalExec    bool     // skip makepkg --printsrcinfo during read/preview/non-interactive plans
 	actionName     string   // apply | on | off | rollback (bound into PlanDigest)
 	actionTarget   string   // target module/profile or rollback ref for JSON output
@@ -102,33 +107,10 @@ type app struct {
 	hostChanges    []string // structured host.toml change lines for JSON preview
 }
 
-const rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
-
-func keepRootEnv(name string) bool {
-	switch name {
-	case "SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "TZ", "NO_COLOR",
-		"http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy",
-		"HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY":
-		return true
-	}
-	return strings.HasPrefix(name, "LC_")
-}
-
-func scrubRootEnvWith(environ []string, setenv func(string, string) error, unsetenv func(string) error) {
-	for _, kv := range environ {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || !keepRootEnv(name) {
-			_ = unsetenv(name)
-		}
-	}
-	_ = setenv("PATH", rootPath)
-	_ = setenv("HOME", "/root")
-}
-
 // Run runs one arcus command; version is the running arcus's.
 func Run(ctx context.Context, version string, args []string) error {
 	if len(args) > 0 && args[0] == "exec-system" && os.Geteuid() == 0 {
-		scrubRootEnvWith(os.Environ(), os.Setenv, os.Unsetenv)
+		scrubRootEnv()
 	}
 	a := &app{
 		ctx:   ctx,
@@ -168,6 +150,14 @@ func (a *app) run(args []string) error {
 	}
 	a.user = u.Username
 
+	err = a.runUserCommand(cmd, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return err
+}
+
+func (a *app) runUserCommand(cmd string, args []string) error {
 	switch cmd {
 	case "ls":
 		return a.cmdLs(args)
@@ -221,6 +211,19 @@ type opts struct {
 func (a *app) flags(name string, o *opts, changing, force bool) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(a.stderr, "Usage of arcus %s:\n", name)
+		var defaults strings.Builder
+		fs.SetOutput(&defaults)
+		fs.PrintDefaults()
+		fs.SetOutput(a.stderr)
+		for line := range strings.Lines(defaults.String()) {
+			if rest, ok := strings.CutPrefix(line, "  -"); ok && strings.IndexAny(rest, " \t\n") > 1 {
+				line = "  -" + strings.TrimPrefix(line, "  ")
+			}
+			fmt.Fprint(a.stderr, line)
+		}
+	}
 	if changing {
 		fs.BoolVar(&o.yes, "y", false, "don't ask for confirmation")
 		fs.BoolVar(&o.dry, "n", false, "only show the plan")
@@ -231,12 +234,16 @@ func (a *app) flags(name string, o *opts, changing, force bool) *flag.FlagSet {
 	return fs
 }
 
-// addRemoteFlags registers -json, -plan-hash and -non-interactive on
+// addRemoteFlags registers --json, --plan-hash and --non-interactive on
 // apply, on, off and rollback.
 func addRemoteFlags(fs *flag.FlagSet, o *opts) {
 	fs.BoolVar(&o.jsonOut, "json", false, "emit machine-readable JSON (requires -n)")
 	fs.StringVar(&o.planHash, "plan-hash", "", "require the live plan digest to match this SHA-256")
-	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "run unattended (implies -y, requires -plan-hash)")
+	requires := "--plan-hash"
+	if fs.Name() == "apply" {
+		requires += " or --safe-dot-rev"
+	}
+	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "run unattended (implies -y, requires "+requires+")")
 }
 
 // resolvePaths derives arcus's user and system paths from HOME without reading
@@ -246,7 +253,7 @@ func (a *app) resolvePaths() (config.Paths, error) {
 	if !filepath.IsAbs(home) {
 		return config.Paths{}, errors.New("HOME must be set to an absolute path")
 	}
-	return config.UserPaths(home, a.root, a.getenv), nil
+	return config.UserPaths(home, a.root, a.getenv)
 }
 
 // load resolves the paths and loads config.toml and every module.
@@ -319,7 +326,7 @@ func (h *half) statePath() string { return filepath.Join(h.dir, "state.json") }
 func (h *half) loadState() (*state.State, error) { return state.Load(h.statePath()) }
 
 // lock takes the half's lock. An exclusive lock creates the state directory.
-func (h *half) lock(exclusive bool) (*state.Lock, error) {
+func (h *half) lock(exclusive bool) (*flock.Lock, error) {
 	if exclusive {
 		if err := os.MkdirAll(h.dir, 0o755); err != nil {
 			return nil, fmt.Errorf("creating %s: %w", h.dir, err)
@@ -343,8 +350,8 @@ func (a *app) userHalf() *half {
 		st.ProtectedDirs = append(st.ProtectedDirs, a.paths.ModuleDirs(a.cfg)...)
 	}
 	st.CopyDirs = []string{
-		filepath.Join(a.xdg("XDG_CONFIG_HOME", ".config"), "systemd/user"),
-		filepath.Join(a.xdg("XDG_DATA_HOME", ".local/share"), "systemd/user"),
+		filepath.Join(a.paths.XDG.Config, "systemd/user"),
+		filepath.Join(a.paths.XDG.Data, "systemd/user"),
 	}
 	return &half{
 		name:  "user",
@@ -391,7 +398,7 @@ func (a *app) systemHalf() *half {
 }
 
 // execSudo runs this binary's exec-system through sudo with the terminal
-// attached. sudo passes a terminal Ctrl-C on to it. In -non-interactive mode
+// attached. sudo passes a terminal Ctrl-C on to it. In --non-interactive mode
 // it passes -n, detaches stdin, and wraps stdout/stderr in EPIPE-draining
 // writers so a dropped SSH session cannot kill an in-flight package manager.
 func (a *app) execSudo(args []string) error {
@@ -435,7 +442,8 @@ func (a *app) execSudoProbe(stage plan.Stage) error {
 	if _, err := os.Stat(sudoBin); err != nil {
 		sudoBin = "sudo"
 	}
-	cmd := exec.Command(sudoBin, "-n", "--", exe, "exec-system", "-stage", fmt.Sprintf("%d", int(stage)), "-probe")
+	args := append([]string{"-n", "--", exe, "exec-system"}, rootProbeArgs(stage)...)
+	cmd := exec.Command(sudoBin, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

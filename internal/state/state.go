@@ -14,7 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // Resource kinds whose ownership is recorded. Each half records only its own

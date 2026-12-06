@@ -10,11 +10,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // Ledger statuses. Anything other than StatusActive means an operation on the
-// module was interrupted and must be reconciled by `arcus doctor -fix`.
+// module was interrupted and must be reconciled by `arcus doctor --fix`.
 const (
 	StatusActivating   = "activating"
 	StatusActive       = "active"

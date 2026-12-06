@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	iofs "io/fs"
 	"maps"
@@ -157,7 +156,7 @@ type planDigestInput struct {
 	Steps          []plan.Step
 }
 
-// canonicalPlanDigest is serialized deterministically into SHA-256 hex for -plan-hash.
+// canonicalPlanDigest is serialized deterministically into SHA-256 hex for --plan-hash.
 type canonicalPlanDigest struct {
 	Version          int               `json:"version"`
 	Action           string            `json:"action"`
@@ -300,7 +299,7 @@ func hashHomeTree(root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// interactiveReasons reports why steps cannot execute unattended over -non-interactive.
+// interactiveReasons reports why steps cannot execute unattended over --non-interactive.
 func interactiveReasons(steps []plan.Step) []string {
 	var reasons []string
 	seen := map[string]bool{}
@@ -321,6 +320,10 @@ func interactiveReasons(steps []plan.Step) []string {
 	return reasons
 }
 
+func rootProbeArgs(stage plan.Stage) []string {
+	return rootArgs("stage", strconv.Itoa(int(stage)), "probe")
+}
+
 // probeRootStage runs the injected sudoProbe (or falls back to a.sudo -probe
 // for in-process test harnesses that only hook a.sudo).
 func (a *app) probeRootStage(stage plan.Stage) error {
@@ -328,7 +331,7 @@ func (a *app) probeRootStage(stage plan.Stage) error {
 		return a.sudoProbe(stage)
 	}
 	if a.sudo != nil {
-		return a.sudo([]string{"-stage", strconv.Itoa(int(stage)), "-probe"})
+		return a.sudo(rootProbeArgs(stage))
 	}
 	return a.execSudoProbe(stage)
 }
@@ -348,18 +351,17 @@ func (a *app) preflightRootStages(steps []plan.Step) error {
 }
 
 // cmdStatus emits a single-pass offline machine snapshot suitable for fleet
-// controllers (with -json) or quick inspection.
+// controllers (with --json) or quick inspection.
 func (a *app) cmdStatus(args []string) error {
 	var o opts
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
+	fs := a.flags("status", &o, false, false)
 	fs.BoolVar(&o.jsonOut, "json", false, "emit machine-readable JSON")
-	fs.BoolVar(&o.probe, "probe-sudo", false, "verify passwordless sudo via exec-system -stage 2 -probe")
+	fs.BoolVar(&o.probe, "probe-sudo", false, "verify passwordless sudo for root stages")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: arcus status [-json] [-probe-sudo]")
+		return errors.New("usage: arcus status [--json] [--probe-sudo]")
 	}
 
 	a.releases = "" // always offline
@@ -405,7 +407,7 @@ func (a *app) cmdStatus(args []string) error {
 		}
 		return err
 	}
-	defer lock.Release()
+	defer lock.Close()
 
 	if err := a.loadPaths(paths); err != nil {
 		return err

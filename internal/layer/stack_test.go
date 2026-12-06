@@ -485,7 +485,7 @@ func (sb *sandbox) assertLedgerCovers(before, pristine map[string]string) {
 }
 
 // A crash at any point leaves a ledger describing a superset of the disk, and
-// the doctor -fix repairs (rollback of an interrupted activation, re-running
+// the doctor --fix repairs (rollback of an interrupted activation, re-running
 // an interrupted deactivation) converge exactly.
 func TestCrashAtAnyPointConverges(t *testing.T) {
 	setup := func(sb *sandbox) {
@@ -1086,7 +1086,7 @@ func TestReleaseAfterInterruptedRestack(t *testing.T) {
 	}
 }
 
-// doctor repairs the layers the way `arcus doctor -fix` does, in its order
+// doctor repairs the layers the way `arcus doctor --fix` does, in its order
 // (the hold first), in a new process (no hold in effect).
 func (sb *sandbox) doctor() {
 	sb.t.Helper()
@@ -1228,7 +1228,7 @@ func TestHoldRefusesALeftoverHold(t *testing.T) {
 	eachHalf(t, func(t *testing.T, sb *sandbox) {
 		must(t, sb.s.Hold())
 		sb.s.holding = false // the process died here
-		if err := sb.s.Hold(); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+		if err := sb.s.Hold(); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 			t.Fatalf("Hold over a leftover hold = %v", err)
 		}
 		must(t, sb.s.Release())
@@ -1899,8 +1899,8 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 			newDir := filepath.Join(filepath.Dir(oldDir), "new")
 
 			// Active stack omits "old", leaving an orphan ledger on disk.
-			if err := sb.s.CheckRename("old", "new", oldDir, newDir, nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-				t.Fatalf("CheckRename orphan err = %v, want doctor -fix refusal", err)
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, nil); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+				t.Fatalf("CheckRename orphan err = %v, want doctor --fix refusal", err)
 			}
 			if err := sb.s.Rename("old", "new", oldDir, newDir, nil); err == nil {
 				t.Fatal("Rename succeeded with orphan old ledger")
@@ -1923,22 +1923,22 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 
 			oldDir := sb.s.Dirs["old"]
 			newDir := filepath.Join(filepath.Dir(oldDir), "new")
-			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-				t.Fatalf("CheckRename(%s) err = %v, want doctor -fix refusal", status, err)
+			if err := sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+				t.Fatalf("CheckRename(%s) err = %v, want doctor --fix refusal", status, err)
 			}
 		}
 
 		sb := newSandbox(t, halves[0])
-		if err := sb.s.CheckRename("old", "new", "/a", "/b", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("CheckRename missing ledger err = %v, want doctor -fix refusal", err)
+		if err := sb.s.CheckRename("old", "new", "/a", "/b", []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("CheckRename missing ledger err = %v, want doctor --fix refusal", err)
 		}
 	})
 
 	t.Run("hold ledger refused", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
 		must(t, sb.s.Hold())
-		if err := sb.s.CheckRename("old", "new", "/a", "/b", nil); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("CheckRename with hold err = %v, want doctor -fix refusal", err)
+		if err := sb.s.CheckRename("old", "new", "/a", "/b", nil); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("CheckRename with hold err = %v, want doctor --fix refusal", err)
 		}
 	})
 
@@ -1966,8 +1966,8 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 		}
 
 		// Orphan new ledger is refused even when allowCoherentNew is true.
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, nil, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("CheckRenameLedgers orphan new err = %v, want doctor -fix refusal", err)
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, nil, true); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("CheckRenameLedgers orphan new err = %v, want doctor --fix refusal", err)
 		}
 
 		// Interrupted new ledger in activeStack is refused even when allowCoherentNew is true.
@@ -1975,8 +1975,8 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 		must(t, err)
 		newL.Status = StatusActivating
 		must(t, sb.s.saveLedger(newL))
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("CheckRenameLedgers interrupted new err = %v, want doctor -fix refusal", err)
+		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("CheckRenameLedgers interrupted new err = %v, want doctor --fix refusal", err)
 		}
 	})
 
@@ -2024,8 +2024,8 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 		newDir := filepath.Join(filepath.Dir(oldDir), "new")
 
 		// top is left as an orphan ledger while activeStack only has old.
-		if err := sb.s.CheckRename("old", "new", oldDir, newDir, []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("CheckRename with orphan backup holder err = %v, want doctor -fix refusal", err)
+		if err := sb.s.CheckRename("old", "new", oldDir, newDir, []string{"old"}); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("CheckRename with orphan backup holder err = %v, want doctor --fix refusal", err)
 		}
 	})
 

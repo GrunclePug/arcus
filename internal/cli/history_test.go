@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"github.com/grunclepug/rig/flock"
+
 	"bytes"
 	"context"
 	"os"
@@ -182,7 +184,7 @@ func TestHostChangeWithAnEmptyPlanIsRecorded(t *testing.T) {
 // its answer, so the lock is busy from the point of no return on.
 type stdinThatLocks struct {
 	path string
-	lock *state.Lock
+	lock *flock.Lock
 	r    *strings.Reader
 }
 
@@ -217,7 +219,7 @@ func TestSystemLockIsOwnerOnlyAndDoesNotBlockUnprivilegedReads(t *testing.T) {
 	a.stdin = in
 	e.out.Reset()
 	must(t, a.run([]string{"on", "a"}))
-	defer in.lock.Release()
+	defer in.lock.Close()
 	if strings.Contains(e.out.String(), "this command isn't recorded") {
 		t.Errorf("unexpected history skip:\n%s", e.out.String())
 	}

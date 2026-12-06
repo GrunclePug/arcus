@@ -22,6 +22,7 @@ import (
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/profile"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/rig/teststub"
 )
 
 const validPlan = `version = 1
@@ -283,12 +284,9 @@ func live(t *testing.T, lsblk string) Machine {
 	if err := os.MkdirAll(filepath.Join(root, "sys/firmware/efi"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
-	script := "#!/bin/sh\nprintf '%s\\n' '" + lsblk + "'\n" // printf is built in: no PATH needed
-	if err := os.WriteFile(filepath.Join(bin, "lsblk"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	stubs := teststub.New(t)
+	stubs.Write("lsblk", "printf '%s\\n' '"+lsblk+"'")
+	stubs.PrependPATH()
 	return Machine{Root: root, Online: func(context.Context) error { return nil }}
 }
 

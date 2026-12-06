@@ -16,8 +16,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // File is a loaded host file.

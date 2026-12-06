@@ -20,7 +20,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/grunclepug/arcus/internal/atomicfile"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 // Stacker manages the layers of one half: the home/ trees of the modules
@@ -270,7 +270,7 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 	if l, err := s.LoadLedger(module); err != nil {
 		return err
 	} else if l != nil {
-		return fmt.Errorf("module %q already has a ledger (status %q); run 'arcus doctor -fix'", module, l.Status)
+		return fmt.Errorf("module %q already has a ledger (status %q); run 'arcus doctor --fix'", module, l.Status)
 	}
 
 	below, err := s.loadStack(activeStack)
@@ -300,7 +300,7 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 			return
 		}
 		if rbErr := s.Rollback(module); rbErr != nil {
-			err = fmt.Errorf("%w; rollback incomplete: %v (run 'arcus doctor -fix')", err, rbErr)
+			err = fmt.Errorf("%w; rollback incomplete: %v (run 'arcus doctor --fix')", err, rbErr)
 		}
 	}()
 
@@ -1504,7 +1504,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 
 	for i := len(l.Entries) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("deactivation of %q interrupted, re-run it or 'arcus doctor -fix' to finish: %w", module, err)
+			return fmt.Errorf("deactivation of %q interrupted, re-run it or 'arcus doctor --fix' to finish: %w", module, err)
 		}
 		host := l.Entries[i].Host
 		s.crashPoint()
@@ -1624,10 +1624,10 @@ func (s *Stacker) HoldPath() string { return s.ledgerPath(HoldLedger) }
 func (s *Stacker) CheckHold() error {
 	l, err := s.LoadLedger(HoldLedger)
 	if err != nil {
-		return fmt.Errorf("%w; run 'arcus doctor -fix'", err)
+		return fmt.Errorf("%w; run 'arcus doctor --fix'", err)
 	}
 	if l != nil {
-		return fmt.Errorf("a restack of the %s files was interrupted; run 'arcus doctor -fix' first", s.Subdir)
+		return fmt.Errorf("a restack of the %s files was interrupted; run 'arcus doctor --fix' first", s.Subdir)
 	}
 	return nil
 }
@@ -1636,7 +1636,7 @@ func (s *Stacker) CheckHold() error {
 // a ledger with files or directories in it, whether that layer is on or was
 // interrupted, and the empty ones are removed, as the deactivations would
 // have done. If a directory can be neither handed over nor removed, the hold
-// stays for the next 'arcus doctor -fix'.
+// stays for the next 'arcus doctor --fix'.
 func (s *Stacker) Release() error {
 	s.holding = false
 	hold, err := s.LoadLedger(HoldLedger)
@@ -1976,20 +1976,20 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 	if !removeOldOnly && !saveStateOnly {
 		switch {
 		case oldL != nil && pos < 0:
-			return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", oldName, s.Subdir, oldL.Status)
+			return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", oldName, s.Subdir, oldL.Status)
 		case oldL != nil && oldL.Status != StatusActive:
-			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, oldName, oldL.Status)
+			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, oldName, oldL.Status)
 		case oldL == nil && pos >= 0:
-			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", oldName, s.Subdir)
+			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", oldName, s.Subdir)
 		}
 
 		switch {
 		case newL != nil && newPos < 0:
-			return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor -fix' first", newName, s.Subdir, newL.Status)
+			return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", newName, s.Subdir, newL.Status)
 		case newL != nil && newL.Status != StatusActive:
-			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor -fix' first", s.Subdir, newName, newL.Status)
+			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, newName, newL.Status)
 		case newL == nil && newPos >= 0:
-			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor -fix' first", newName, s.Subdir)
+			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", newName, s.Subdir)
 		case newL != nil && !allowCoherentNew:
 			return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
 		}
@@ -2021,7 +2021,7 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 			continue
 		}
 		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil || removeOldOnly {
-			return fmt.Errorf("%s ledger (%s) still references backups of %q; run 'arcus doctor -fix' first", name, other.Status, oldName)
+			return fmt.Errorf("%s ledger (%s) still references backups of %q; run 'arcus doctor --fix' first", name, other.Status, oldName)
 		}
 	}
 	return nil

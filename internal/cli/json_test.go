@@ -17,6 +17,7 @@ import (
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
+	"github.com/grunclepug/rig/selfupdate"
 )
 
 func TestStatusJSONOfflineAndBusy(t *testing.T) {
@@ -91,7 +92,7 @@ func TestStatusJSONOfflineAndBusy(t *testing.T) {
 	lockPath := filepath.Join(e.home, ".local", "state", "arcus", ".lock")
 	lock, err := state.AcquireLock(lockPath, true)
 	must(t, err)
-	defer lock.Release()
+	defer lock.Close()
 
 	must(t, e.run("status", "-json"))
 	st = statusJSON{}
@@ -123,7 +124,7 @@ func TestDryRunJSONPlanHashAndDriftGuards(t *testing.T) {
 	must(t, e.run("on", "-n", "-json", "app"))
 	var prev previewJSON
 	must(t, json.Unmarshal(e.out.Bytes(), &prev))
-	if prev.Action != "on" || prev.Target != "app" || !isSHA256Hex(prev.PlanHash) {
+	if prev.Action != "on" || prev.Target != "app" || !selfupdate.IsSHA256Hex(prev.PlanHash) {
 		t.Fatalf("unexpected preview: %+v", prev)
 	}
 
@@ -260,23 +261,23 @@ func TestExecSystemMixedFlagsAndRootPreflight(t *testing.T) {
 		return a.run(append([]string{"exec-system"}, args...))
 	}
 
-	// Mixed stage + maintenance modes must all fail, including -stage 0 and repeated -stage.
 	for _, bad := range [][]string{
-		{"-stage", "0", "-update", "-hash", strings.Repeat("a", 64), "/tmp/x"},
-		{"-stage", "2", "-update", "-hash", strings.Repeat("a", 64), "/tmp/x"},
-		{"-stage", "2", "-stage", "0", "-update", "-hash", strings.Repeat("a", 64), "/tmp/x"},
-		{"-stage", "2", "-doctor"},
-		{"-stage", "1", "-probe"},
-		{"-probe"},
+		{"-stage", "2", "-probe"},
+		{"--op", "stage", "--proto", "1", "--", "2", "probe"},
+		{"--proto", "2", "--op", "stage", "--", "2", "probe"},
+		{"--proto", "1", "--op", "stage", "2", "probe"},
+		{"--proto", "1", "--op", "stage", "--", "2", "probe", "--op", "update"},
+		rootArgs("stage", "1", "probe"),
+		rootArgs("stage", "2", "probe", "update"),
+		rootArgs("stage", "2", "update"),
+		rootArgs("doctor", e.home),
 	} {
 		if err := runRoot(bad...); err == nil {
 			t.Errorf("expected exec-system %v to fail", bad)
 		}
 	}
-
-	// Valid root stage -probe succeeds without -home/-config.
-	if err := runRoot("-stage", "2", "-probe"); err != nil {
-		t.Fatalf("expected exec-system -stage 2 -probe to succeed, got %v", err)
+	if err := runRoot("--proto", "1", "--op", "stage", "--", "2", "probe"); err != nil {
+		t.Fatalf("expected root-stage probe to succeed, got %v", err)
 	}
 
 	// Failing root preflight must abort before any user-half changes.

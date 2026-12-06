@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -27,6 +28,7 @@ import (
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
 	"github.com/grunclepug/arcus/internal/system/fake"
+	"github.com/grunclepug/rig/execsys"
 )
 
 // env is a sandboxed machine: a root prefix with /etc, a $HOME inside it,
@@ -42,9 +44,10 @@ type env struct {
 	ctx   context.Context
 	// What update sees: the running binary, its version and where the
 	// latest release is described (empty: doctor doesn't look).
-	exe      string
-	version  string
-	releases string
+	exe          string
+	version      string
+	releases     string
+	updateClient *http.Client
 	// history turns the state history on: real git, so only the tests of
 	// it do.
 	history bool
@@ -82,7 +85,7 @@ func (e *env) app(stdin string) *app {
 		root: e.root, euid: 1000, uid: os.Getuid(), history: e.history, getenv: os.Getenv,
 		hostname: func() (string, error) { return "testhost", nil },
 		exe:      func() (string, error) { return e.exe, nil },
-		version:  e.version, releases: e.releases,
+		version:  e.version, releases: e.releases, updateClient: e.updateClient,
 	}
 	a.sudo = func(args []string) error {
 		e.sudos++
@@ -290,7 +293,7 @@ func TestOnOffRoundTrip(t *testing.T) {
 		t.Errorf("plan after on:\n%s", e.out.String())
 	}
 
-	must(t, e.run("off", "-y", "wl-base"))
+	must(t, e.run("off", "wl-base", "-f", "-y"))
 	if got := e.hostModules(); len(got) != 0 {
 		t.Fatalf("host file = %v", got)
 	}
@@ -500,17 +503,18 @@ func TestExecSystemRefuses(t *testing.T) {
 	e := newEnv(t)
 	e.wlBase()
 	a := e.app("")
-	if err := a.run([]string{"exec-system", "-stage", strconv.Itoa(int(plan.Packages))}); err == nil || !strings.Contains(err.Error(), "through sudo") {
+	if err := a.run(append([]string{"exec-system"}, rootProbeArgs(plan.Packages)...)); err == nil || !strings.Contains(err.Error(), "through sudo") {
 		t.Fatalf("not root: %v", err)
 	}
 
 	a.euid = 0
-	if err := a.run([]string{"exec-system", "-stage", strconv.Itoa(int(plan.Packages))}); err == nil || !strings.Contains(err.Error(), "through sudo") {
+	if err := a.run(append([]string{"exec-system"}, rootProbeArgs(plan.Packages)...)); err == nil || !strings.Contains(err.Error(), "through sudo") {
 		t.Fatalf("root without SUDO_USER: %v", err)
 	}
 
-	err := a.sudo([]string{"-stage", strconv.Itoa(int(plan.Packages)), "-hash", "0000", "-home", e.home,
-		"-config", filepath.Join(e.home, ".config", "arcus"), "--", "base", "wl-base"})
+	err := a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), strings.Repeat("0", 64), e.home,
+		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
+		"false", "false", "false", "local=", "rebuild=", "base", "wl-base"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("hash mismatch: %v", err)
 	}
@@ -520,6 +524,23 @@ func TestExecSystemRefuses(t *testing.T) {
 
 	if err := e.app("").run([]string{"exec-system"}); err == nil {
 		t.Fatal("exec-system must refuse without sudo")
+	}
+}
+
+func TestSubcommandHelp(t *testing.T) {
+	e := newEnv(t)
+	for _, args := range [][]string{
+		{"apply", "-h"}, {"on", "module", "--help"}, {"off", "--help"}, {"status", "--help"},
+		{"update", "-h"}, {"history", "-h"}, {"doctor", "-h"},
+	} {
+		must(t, e.run(args...))
+		out := e.out.String()
+		if !strings.Contains(out, "Usage of arcus "+args[0]+":") || strings.Contains(out, "help requested") {
+			t.Errorf("%v: %s", args, out)
+		}
+		if args[0] == "apply" && !strings.Contains(out, "  --safe-dot-rev") {
+			t.Errorf("apply help lacks --safe-dot-rev:\n%s", out)
+		}
 	}
 }
 
@@ -621,10 +642,10 @@ func TestDoctor(t *testing.T) {
 
 	_ = e.run("doctor", "-fix")
 	if e.read("home/u/.orphan") != "<missing>" {
-		t.Error("doctor -fix did not roll back the orphan layer")
+		t.Error("doctor --fix did not roll back the orphan layer")
 	}
 	if got := e.state(true).Owned[state.Pacman]["wl-base"]; slices.Contains(got, "wmenu") {
-		t.Errorf("doctor -fix kept the record of a removed package: %v", got)
+		t.Errorf("doctor --fix kept the record of a removed package: %v", got)
 	}
 	must(t, e.run("apply", "-y"))
 	must(t, e.run("doctor"))
@@ -700,7 +721,7 @@ func TestDoctorMachine(t *testing.T) {
 	contains(t, e.sys.Units(false), "sshd.service")
 	contains(t, e.sys.Groups(), "input")
 	if e.read("etc/arcus/modules/machine/module.toml") == "<missing>" || strings.Contains(e.read("etc/arcus/modules/machine/module.toml"), "amd-ucode") {
-		t.Error("doctor -fix rewrote the machine module")
+		t.Error("doctor --fix rewrote the machine module")
 	}
 }
 
@@ -745,7 +766,7 @@ func TestTemplateInstancesAndLegacyRecords(t *testing.T) {
 	lacks(t, e.sys.Units(false), "wg-quick@wg0.service")
 
 	// Legacy bare-template record in system state reads as absent and is
-	// dropped by doctor -fix without ever calling systemctl disable on it.
+	// dropped by doctor --fix without ever calling systemctl disable on it.
 	st := e.state(true)
 	st.Own(state.SystemUnits, "legacy", []string{"wg-quick@.service"})
 	must(t, st.Save(filepath.Join(e.root, "var/lib/arcus/state.json")))
@@ -753,7 +774,7 @@ func TestTemplateInstancesAndLegacyRecords(t *testing.T) {
 	_ = e.run("doctor", "-fix")
 	for _, call := range e.sys.Log()[before:] {
 		if strings.Contains(call, "disable") && strings.Contains(call, "wg-quick@.service") {
-			t.Fatalf("doctor -fix disabled legacy bare template: %s", call)
+			t.Fatalf("doctor --fix disabled legacy bare template: %s", call)
 		}
 	}
 	if got := e.state(true).Owned[state.SystemUnits]["legacy"]; len(got) != 0 {
@@ -1819,14 +1840,14 @@ func TestOldHostFileRefused(t *testing.T) {
 	}
 }
 
-func TestUserNameRegex(t *testing.T) {
+func TestExecSystemLoginNames(t *testing.T) {
 	for _, ok := range []string{"u", "alice", "Alice", "_svc", "first.last", "a-b_c", "machine$"} {
-		if !userNameRegex.MatchString(ok) {
+		if !execsys.ValidUsername(ok) {
 			t.Errorf("%q should be a valid login name", ok)
 		}
 	}
 	for _, bad := range []string{"", "-u", ".u", "1u", "a b", "a/b", "a;b", "../x", "a$b"} {
-		if userNameRegex.MatchString(bad) {
+		if execsys.ValidUsername(bad) {
 			t.Errorf("%q should be rejected", bad)
 		}
 	}
@@ -1871,7 +1892,7 @@ func TestInterruptedRestackNeedsDoctor(t *testing.T) {
 
 				stuck := e.snapshot()
 				for _, args := range [][]string{{"plan"}, {"apply", "-y"}} {
-					if err := e.run(args...); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+					if err := e.run(args...); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 						t.Fatalf("%v = %v, want the doctor hint", args, err)
 					}
 				}
@@ -1879,7 +1900,7 @@ func TestInterruptedRestackNeedsDoctor(t *testing.T) {
 
 				_ = e.run("doctor", "-fix") // non-zero while the host file still needs apply
 				if _, err := os.Stat(h.layer.HoldPath()); !errors.Is(err, iofs.ErrNotExist) {
-					t.Fatalf("hold after doctor -fix: %v\n%s", err, e.out.String())
+					t.Fatalf("hold after doctor --fix: %v\n%s", err, e.out.String())
 				}
 				must(t, e.run("apply", "-y"))
 				must(t, e.run("off", "-y", "a"))
@@ -1905,7 +1926,7 @@ func TestRootStageRechecksTheHold(t *testing.T) {
 		must(t, os.WriteFile(hold, []byte(`{"version":1,"module":"_restack","status":"active"}`), 0o644))
 		return sudo(args)
 	}
-	if err := a.run([]string{"apply", "-y"}); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
+	if err := a.run([]string{"apply", "-y"}); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 		t.Fatalf("apply = %v, want the doctor hint from the root stage", err)
 	}
 	if got := e.read("etc/a/x"); got != "<missing>" {
@@ -2018,7 +2039,7 @@ func TestOwnBuildBatchHashRefusesChangedRecipe(t *testing.T) {
 	a := e.app("")
 	sudo := a.sudo
 	a.sudo = func(args []string) error {
-		if slices.Contains(args, "-local") {
+		if cmd, err := rootProtocol.Parse(args); err == nil && cmd.Op == "stage" && cmd.Operands[0] == strconv.Itoa(int(plan.LocalPackages)) {
 			must(t, os.WriteFile(filepath.Join(dir, "pkg/a/PKGBUILD"), []byte("pkgname=a\npkgver=2\npkgrel=1\n"), 0o644))
 		}
 		return sudo(args)
@@ -2250,7 +2271,7 @@ func TestAURRemoveProjectedInPackages(t *testing.T) {
 		a.sudo = func(args []string) error {
 			before := len(e.sys.Log())
 			err := sudo(args)
-			if i := slices.Index(args, "-stage"); i >= 0 && i+1 < len(args) && args[i+1] == strconv.Itoa(int(plan.SystemTeardown)) {
+			if cmd, err := rootProtocol.Parse(args); err == nil && cmd.Op == "stage" && cmd.Operands[0] == strconv.Itoa(int(plan.SystemTeardown)) {
 				teardownLog = append(teardownLog, e.sys.Log()[before:]...)
 			}
 			return err
@@ -2772,7 +2793,7 @@ exit $rc
 		for _, want := range []string{
 			"own-build recipe hashes recorded with no owner: orphan",
 			"local recorded as added by arcus are gone (removed outside arcus): vanished",
-			"3 problem(s). 'arcus doctor -fix' applies the safe repairs.",
+			"3 problem(s). 'arcus doctor --fix' applies the safe repairs.",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("doctor output missing %q:\n%s", want, out)
@@ -2782,7 +2803,7 @@ exit $rc
 		// -fix fixes both state problems and reports matching counts (host drift remains until apply).
 		err = e.run("doctor", "-fix")
 		if err == nil || !strings.Contains(err.Error(), "1 problem(s) need attention") {
-			t.Fatalf("doctor -fix err = %v\n%s", err, e.out.String())
+			t.Fatalf("doctor --fix err = %v\n%s", err, e.out.String())
 		}
 		fixOut := e.out.String()
 		for _, want := range []string{
@@ -2791,14 +2812,14 @@ exit $rc
 			"3 problem(s), 2 fixed.",
 		} {
 			if !strings.Contains(fixOut, want) {
-				t.Errorf("doctor -fix output missing %q:\n%s", want, fixOut)
+				t.Errorf("doctor --fix output missing %q:\n%s", want, fixOut)
 			}
 		}
 		if got := strings.Count(fixOut, "forgot them"); got != 2 {
-			t.Errorf("doctor -fix reported %d 'forgot them' lines, want 2:\n%s", got, fixOut)
+			t.Errorf("doctor --fix reported %d 'forgot them' lines, want 2:\n%s", got, fixOut)
 		}
 		if len(e.state(true).Built) != 0 || len(e.state(true).Owned[state.Local]) != 0 {
-			t.Errorf("state after doctor -fix: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
+			t.Errorf("state after doctor --fix: owned=%v built=%v", e.state(true).Owned[state.Local], e.state(true).Built)
 		}
 	})
 
@@ -2842,14 +2863,9 @@ func TestExecSystemPackagesRefusesWithoutAURRemove(t *testing.T) {
 		}
 	}
 
-	err = a.sudo([]string{
-		"-stage", strconv.Itoa(int(plan.Packages)),
-		"-hash", plan.Hash(pkgSteps),
-		"-home", e.home,
-		"-config", filepath.Join(e.home, ".config", "arcus"),
-		"-state", filepath.Join(e.home, ".local", "state", "arcus"),
-		"--", "b",
-	})
+	err = a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), plan.Hash(pkgSteps), e.home,
+		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
+		"false", "false", "false", "local=", "rebuild=", "b"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("exec-system without AURRemove = %v", err)
 	}
@@ -3317,7 +3333,7 @@ func TestDoctorRootOnlySystemDir(t *testing.T) {
 	}
 	must(t, e.run("doctor", "-fix"))
 	if e.sudos != sudosBefore {
-		t.Fatalf("doctor -fix with notes only called sudo (%d -> %d)", sudosBefore, e.sudos)
+		t.Fatalf("doctor --fix with notes only called sudo (%d -> %d)", sudosBefore, e.sudos)
 	}
 
 	// Source drift still fails doctor even while the host path is unreadable.
@@ -3331,7 +3347,7 @@ func TestDoctorRootOnlySystemDir(t *testing.T) {
 	}
 	must(t, os.WriteFile(src, []byte("%wheel ALL=(ALL) ALL\n"), 0o644))
 
-	// doctor -fix with a repairable system problem (an orphan system ledger)
+	// doctor --fix with a repairable system problem (an orphan system ledger)
 	// repairs it as root and exits 0 when only root-only notes remain in the
 	// unprivileged post-audit.
 	e.module("orphan", "", map[string]string{"system/etc/orphan.conf": "x\n"})
@@ -3346,10 +3362,10 @@ func TestDoctorRootOnlySystemDir(t *testing.T) {
 	}
 	e.out.Reset()
 	if err := a.run([]string{"doctor", "-fix"}); err != nil {
-		t.Fatalf("doctor -fix with root-only dir failed: %v\n%s", err, e.out.String())
+		t.Fatalf("doctor --fix with root-only dir failed: %v\n%s", err, e.out.String())
 	}
 	if strings.Contains(e.out.String(), "what is left") {
-		t.Fatalf("doctor -fix reported leftover system problems:\n%s", e.out.String())
+		t.Fatalf("doctor --fix reported leftover system problems:\n%s", e.out.String())
 	}
 }
 
@@ -3632,7 +3648,7 @@ func TestRestackPreFlightRefusesBeforeTeardown(t *testing.T) {
 }
 
 func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
-	t.Run("user orphan ledger refused without sudo and succeeds after doctor -fix", func(t *testing.T) {
+	t.Run("user orphan ledger refused without sudo and succeeds after doctor --fix", func(t *testing.T) {
 		e := newEnv(t)
 		must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
 		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
@@ -3642,8 +3658,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 
 		sudosBefore := e.sudos
 		err := e.run("mv", "old", "new")
-		if err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("mv with user orphan err = %v, want doctor -fix refusal", err)
+		if err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("mv with user orphan err = %v, want doctor --fix refusal", err)
 		}
 		if e.sudos != sudosBefore {
 			t.Errorf("mv called sudo on user orphan (%d -> %d)", sudosBefore, e.sudos)
@@ -3671,8 +3687,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		must(t, layer.NewSystem(e.root, filepath.Join(e.root, "var/lib/arcus"), dirs).Activate(context.Background(), "old", nil))
 
 		sudosBefore := e.sudos
-		if err := e.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("mv with system orphan err = %v, want doctor -fix refusal", err)
+		if err := e.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("mv with system orphan err = %v, want doctor --fix refusal", err)
 		}
 		if e.sudos != sudosBefore {
 			t.Errorf("mv called sudo on system orphan (%d -> %d)", sudosBefore, e.sudos)
@@ -3690,8 +3706,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		must(t, os.RemoveAll(dstDir))
 
 		sudosBefore = e.sudos
-		if err := e.run("mv", "old", "ghost"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("mv onto destination system orphan err = %v, want doctor -fix refusal", err)
+		if err := e.run("mv", "old", "ghost"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("mv onto destination system orphan err = %v, want doctor --fix refusal", err)
 		}
 		if e.sudos != sudosBefore {
 			t.Errorf("mv called sudo on destination system orphan (%d -> %d)", sudosBefore, e.sudos)
@@ -3716,8 +3732,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		e2.module("old", "", map[string]string{"home/.oldrc": "x\n"})
 		must(t, layer.NewSystem(e2.root, filepath.Join(e2.root, "var/lib/arcus"), nil).Hold())
 		sudosBefore := e2.sudos
-		if err := e2.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("mv with system hold err = %v, want doctor -fix refusal", err)
+		if err := e2.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("mv with system hold err = %v, want doctor --fix refusal", err)
 		}
 		if e2.sudos != sudosBefore {
 			t.Errorf("mv called sudo despite system hold (%d -> %d)", sudosBefore, e2.sudos)
@@ -3732,7 +3748,7 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		})
 		must(t, e.run("on", "-y", "old"))
 
-		// Trigger a mid-mv failure right after exec-system -mv succeeds:
+		// Trigger a mid-mv failure right after exec-system mv succeeds:
 		// swap home/.config/app into a symlink inside the sudo hook so the
 		// second uh.layer.CheckRename fails after the system half is renamed.
 		syncDir := filepath.Join(e.root, "sync-app")
@@ -3859,8 +3875,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		oldDir := e4.module("old", "[packages]\npacman = [\"htop\"]\n", nil)
 		must(t, e4.run("on", "-y", "old"))
 		newDir := filepath.Join(filepath.Dir(oldDir), "new")
-		// Simulate exec-system -mv having already renamed sst.Owned["pacman"]["old"] -> ["new"].
-		must(t, e4.app("").sudo([]string{"-mv", "-home", e4.home, "-config", filepath.Join(e4.home, ".config/arcus"), "--", "old", "new", oldDir, newDir}))
+		// Simulate exec-system mv having already renamed sst.Owned["pacman"]["old"] -> ["new"].
+		must(t, e4.app("").sudo(rootArgs("mv", e4.home, filepath.Join(e4.home, ".config/arcus"), "old", "new", oldDir, newDir)))
 		sudosBefore := e4.sudos
 		must(t, e4.run("mv", "old", "new"))
 		if e4.sudos != sudosBefore {
@@ -3899,8 +3915,8 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 		must(t, e6.run("on", "-y", "old"))
 		must(t, layer.NewHome(e6.home, filepath.Join(e6.home, ".local/state/arcus"), nil).Hold())
 		sudosBefore = e6.sudos
-		if err := e6.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor -fix") {
-			t.Fatalf("mv with user hold and !inUser err = %v, want doctor -fix refusal", err)
+		if err := e6.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+			t.Fatalf("mv with user hold and !inUser err = %v, want doctor --fix refusal", err)
 		}
 		if e6.sudos != sudosBefore {
 			t.Errorf("mv called sudo despite user hold (%d -> %d)", sudosBefore, e6.sudos)
@@ -4077,14 +4093,14 @@ func TestIndirectAlsoOnlyUnits(t *testing.T) {
 			must(t, e.run("doctor"))
 
 			// Disabling one Also= target outside arcus preserves ownership under
-			// doctor -fix (doctorHost still flags the drift for apply, and doctorHalf
+			// doctor --fix (doctorHost still flags the drift for apply, and doctorHalf
 			// does not forget foo.service), and apply repairs it.
 			e.sys.SetUnits(tc.user, "foo.socket")
 			if err := e.run("doctor", "-fix"); err == nil {
-				t.Fatalf("doctor -fix exited 0 while host drift remained:\n%s", e.out.String())
+				t.Fatalf("doctor --fix exited 0 while host drift remained:\n%s", e.out.String())
 			}
 			if out := e.out.String(); strings.Contains(out, "forgot them") || !strings.Contains(out, "run 'arcus apply'") {
-				t.Fatalf("doctor -fix on partial disable unexpectedly pruned or missed drift:\n%s", out)
+				t.Fatalf("doctor --fix on partial disable unexpectedly pruned or missed drift:\n%s", out)
 			}
 			must(t, e.run("apply", "-y"))
 			if got := e.sys.Units(tc.user); !slices.Equal(got, []string{"foo-helper.timer", "foo.socket"}) {
@@ -4115,7 +4131,7 @@ func TestIndirectAlsoOnlyUnits(t *testing.T) {
 				t.Fatalf("doctor after disabling all targets = %v:\n%s", err, e.out.String())
 			}
 			if err := e.run("doctor", "-fix"); err == nil || !strings.Contains(e.out.String(), "forgot them") {
-				t.Fatalf("doctor -fix after disabling all targets = %v:\n%s", err, e.out.String())
+				t.Fatalf("doctor --fix after disabling all targets = %v:\n%s", err, e.out.String())
 			}
 			// After pruning, turning off leaves nothing enabled and doctor clean.
 			must(t, e.run("off", "-y", "m"))
@@ -4323,11 +4339,11 @@ func TestDoctorDanglingUnitLinks(t *testing.T) {
 
 		// -fix must not remove dangling symlinks.
 		if err := e.run("doctor", "-fix"); err == nil {
-			t.Fatalf("doctor -fix exited 0 with dangling unit symlinks:\n%s", e.out.String())
+			t.Fatalf("doctor --fix exited 0 with dangling unit symlinks:\n%s", e.out.String())
 		}
 		for _, p := range []string{sysLink, userLink} {
 			if _, err := os.Lstat(p); err != nil {
-				t.Errorf("doctor -fix removed %s: %v", p, err)
+				t.Errorf("doctor --fix removed %s: %v", p, err)
 			}
 		}
 	})
@@ -4559,33 +4575,37 @@ func TestExecSystemHardening(t *testing.T) {
 			"LD_PRELOAD":        "/tmp/evil.so",
 			"BASH_ENV":          "/tmp/evil.sh",
 		}
-		var list []string
+		// ScrubEnv replaces the process environment. Restore it at subtest exit.
+		before := os.Environ()
+		t.Cleanup(func() {
+			os.Clearenv()
+			for _, entry := range before {
+				k, v, _ := strings.Cut(entry, "=")
+				_ = os.Setenv(k, v)
+			}
+		})
 		for k, v := range env {
-			list = append(list, k+"="+v)
+			must(t, os.Setenv(k, v))
 		}
-		scrubRootEnvWith(list,
-			func(k, v string) error { env[k] = v; return nil },
-			func(k string) error { delete(env, k); return nil },
-		)
-		for _, want := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "LANG", "LC_TIME", "TZ", "NO_COLOR", "http_proxy", "HTTPS_PROXY", "no_proxy"} {
-			if _, ok := env[want]; !ok {
-				t.Errorf("expected %s to be preserved", want)
+		scrubRootEnv()
+		for _, want := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "TERM", "TZ", "NO_COLOR", "http_proxy", "HTTPS_PROXY", "no_proxy"} {
+			if got := os.Getenv(want); got != env[want] {
+				t.Errorf("%s = %q, want %q", want, got, env[want])
 			}
 		}
-		if env["PATH"] != rootPath {
-			t.Errorf("PATH = %q, want %q", env["PATH"], rootPath)
+		for k, want := range map[string]string{"PATH": rootPath, "HOME": execsys.DefaultHome, "LC_ALL": execsys.DefaultLocale} {
+			if got := os.Getenv(k); got != want {
+				t.Errorf("%s = %q, want %q", k, got, want)
+			}
 		}
-		if env["HOME"] != "/root" {
-			t.Errorf("HOME = %q, want /root", env["HOME"])
-		}
-		for _, drop := range []string{"TMPDIR", "APT_CONFIG", "DPKG_ROOT", "SYSTEMD_UNIT_PATH", "LD_PRELOAD", "BASH_ENV"} {
-			if _, ok := env[drop]; ok {
+		for _, drop := range []string{"LANG", "LC_TIME", "TMPDIR", "APT_CONFIG", "DPKG_ROOT", "SYSTEMD_UNIT_PATH", "LD_PRELOAD", "BASH_ENV"} {
+			if _, ok := os.LookupEnv(drop); ok {
 				t.Errorf("expected %s to be unset", drop)
 			}
 		}
 	})
 
-	t.Run("exec-system -mv validates module and paths", func(t *testing.T) {
+	t.Run("exec-system mv validates module and paths", func(t *testing.T) {
 		e := newEnv(t)
 		oldDir := e.module("old", "[packages]\npacman = [\"htop\"]\n", nil)
 		e.module("taken", "", nil)
@@ -4606,7 +4626,7 @@ func TestExecSystemHardening(t *testing.T) {
 			{"relative path", []string{"old", "fresh", "old", "fresh"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				err := e.app("").sudo(append([]string{"-mv", "-home", e.home, "-config", cfg, "--"}, tc.args...))
+				err := e.app("").sudo(append(rootArgs("mv", e.home, cfg), tc.args...))
 				if err == nil {
 					t.Fatalf("%s: expected refusal", tc.name)
 				}

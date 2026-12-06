@@ -70,14 +70,20 @@ func TestUserPaths(t *testing.T) {
 	env := map[string]string{}
 	getenv := func(k string) string { return env[k] }
 
-	p := UserPaths("/home/u", "/", getenv)
+	p, err := UserPaths("/home/u", "/", getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if p.Config != "/home/u/.config/arcus" || p.UserState != "/home/u/.local/state/arcus" || p.Cache != "/home/u/.cache/arcus" ||
 		p.SystemState != "/var/lib/arcus" {
 		t.Fatalf("defaults = %+v", p)
 	}
 
 	env["XDG_CONFIG_HOME"], env["XDG_STATE_HOME"] = "/x/config", "relative/ignored"
-	p = UserPaths("/home/u", "/tmp/root", getenv)
+	p, err = UserPaths("/home/u", "/tmp/root", getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if p.Config != "/x/config/arcus" || p.UserState != "/home/u/.local/state/arcus" || p.SystemState != "/tmp/root/var/lib/arcus" {
 		t.Fatalf("xdg = %+v", p)
 	}

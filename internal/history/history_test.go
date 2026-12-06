@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/grunclepug/rig/teststub"
 )
 
 func needGit(t *testing.T) {
@@ -342,7 +344,7 @@ func TestStaleLocks(t *testing.T) {
 			path := filepath.Join(r.Dir, lock)
 			must(t, os.WriteFile(path, nil, 0o644))
 			_, err = r.Commit(map[string][]byte{"host.toml": []byte("y")}, "second", false)
-			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "doctor -fix") {
+			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "doctor --fix") {
 				t.Fatalf("commit error = %v; want one naming %s", err, path)
 			}
 			if got := r.StaleLocks(); !slices.Equal(got, []string{path}) {
@@ -461,9 +463,9 @@ func TestAvailable(t *testing.T) {
 // fakeGit puts a git script first on PATH.
 func fakeGit(t *testing.T, script string) {
 	t.Helper()
-	bin := t.TempDir()
-	must(t, os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\n"+script), 0o755))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	stubs := teststub.New(t)
+	stubs.Write("git", script)
+	stubs.PrependPATH()
 }
 
 // gone waits for a process to be gone or a zombie.

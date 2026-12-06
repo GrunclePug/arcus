@@ -10,11 +10,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/machine"
-	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/rig/flock"
 )
 
 // recorder is one command's entry in the state history.
@@ -24,7 +23,7 @@ type recorder struct {
 
 // lockUser takes the user half's lock. The history's git children inherit
 // an exclusive one, so it stays held while one of them runs.
-func (a *app) lockUser(exclusive bool) (*state.Lock, error) {
+func (a *app) lockUser(exclusive bool) (*flock.Lock, error) {
 	lock, err := a.userHalf().lock(exclusive)
 	if err == nil && exclusive {
 		a.userLock = lock
@@ -210,11 +209,11 @@ func (a *app) historyRepo(cmd string) (*history.Repo, bool, error) {
 		return nil, false, fmt.Errorf("arcus %s needs git: %w", cmd, history.ErrNoGit)
 	}
 	if a.paths.UserState == "" {
-		home := a.getenv("HOME")
-		if !filepath.IsAbs(home) {
-			return nil, false, errors.New("HOME must be set to an absolute path")
+		paths, err := a.resolvePaths()
+		if err != nil {
+			return nil, false, err
 		}
-		a.paths = config.UserPaths(home, a.root, a.getenv)
+		a.paths = paths
 	}
 	repo := a.repo()
 	if _, err := repo.Check(false); err != nil {
@@ -288,7 +287,7 @@ func (a *app) cmdRollback(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: arcus rollback [-f] [-y] [-n] [-json] [-plan-hash <sha256>] [-non-interactive] <entry>")
+		return errors.New("usage: arcus rollback [-f] [-y] [-n] [--json] [--plan-hash <sha256>] [--non-interactive] <entry>")
 	}
 	rev := fs.Arg(0)
 	if !a.history {

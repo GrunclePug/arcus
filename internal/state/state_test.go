@@ -23,7 +23,7 @@ func TestLockExcludesConcurrentWriters(t *testing.T) {
 	if _, err := AcquireLock(path, false); err == nil {
 		t.Fatal("shared lock must wait for the writer")
 	}
-	if err := first.Release(); err != nil {
+	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -35,8 +35,8 @@ func TestLockExcludesConcurrentWriters(t *testing.T) {
 	if err != nil {
 		t.Fatal("readers should share:", err)
 	}
-	r1.Release()
-	r2.Release()
+	r1.Close()
+	r2.Close()
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -54,7 +54,7 @@ func TestLockExcludesConcurrentWriters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tight.Release()
+	tight.Close()
 	info, err = os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func TestSharedLockOnMissingFileIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Release(); err != nil {
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

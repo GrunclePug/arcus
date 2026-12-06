@@ -16,8 +16,8 @@ import (
 	"github.com/grunclepug/arcus/internal/system"
 )
 
-// unlistedHeader opens a module that 'arcus new -unlisted' writes.
-const unlistedHeader = `# Written by 'arcus new -unlisted' from what this machine had that no
+// unlistedHeader opens a module that 'arcus new --unlisted' writes.
+const unlistedHeader = `# Written by 'arcus new --unlisted' from what this machine had that no
 # module that was on listed. Turning this module off removes everything
 # it lists, so split it into real modules. A package in aur that isn't on
 # the AUR (built by hand) needs an own build in pkg/ or deleting from the
@@ -27,7 +27,7 @@ const unlistedHeader = `# Written by 'arcus new -unlisted' from what this machin
 `
 
 // unlisted is what this machine has that no module that's on lists: what
-// 'arcus new -unlisted' writes into a module.
+// 'arcus new --unlisted' writes into a module.
 type unlisted struct {
 	pacman, aur  []string
 	system, user []string // units
@@ -124,7 +124,7 @@ func (u *unlisted) manifest() string {
 		b.WriteString("]")
 		return b.String()
 	}
-	return unlistedHeader + `description = "Taken over by arcus new -unlisted"
+	return unlistedHeader + `description = "Taken over by arcus new --unlisted"
 category  = ""
 
 requires  = []

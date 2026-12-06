@@ -167,7 +167,7 @@ func (r *Repo) Commit(files map[string][]byte, message string, empty bool) (bool
 	made, err := r.commit(files, message, empty)
 	if err != nil {
 		if locks := r.StaleLocks(); len(locks) > 0 {
-			err = fmt.Errorf("%w (%s, left by a killed arcus: remove it when no arcus is running, or run 'arcus doctor -fix')", err, strings.Join(locks, ", "))
+			err = fmt.Errorf("%w (%s, left by a killed arcus: remove it when no arcus is running, or run 'arcus doctor --fix')", err, strings.Join(locks, ", "))
 		}
 	}
 	return made, err
