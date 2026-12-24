@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,7 +77,7 @@ func TestMvCrashPoints(t *testing.T) {
 			}
 			for _, args := range [][]string{
 				{"apply", "-y"}, {"plan"}, {"off", "-y", "top"}, {"clean", "-n"},
-				{"rm", "-y", filepath.Base(dir)}, {"mv", "top", "new"}, {"mv", "old", "other"},
+				{"rm", "-y", filepath.Base(dir)}, {"new", "other"}, {"mv", "top", "new"}, {"mv", "old", "other"},
 			} {
 				if err := e.run(args...); err == nil || !strings.Contains(err.Error(), "'arcus mv old new'") {
 					t.Fatalf("crash %d: %v = %v, want the command that finishes the rename", n, args, err)
@@ -155,6 +156,22 @@ func TestMvFailuresKeepOrDropTheRecord(t *testing.T) {
 		if e.sudos != sudos {
 			t.Error("the finished system half asked for sudo again")
 		}
+		must(t, e.run("doctor"))
+	})
+
+	t.Run("killed sudo leaves root running", func(t *testing.T) {
+		e := setup(t)
+		a := e.app("")
+		run, late := a.sudo, func() error { return nil }
+		a.sudo = func(args []string) error {
+			late = func() error { return run(args) }
+			return exec.Command("sh", "-c", "kill -9 $$").Run()
+		}
+		if err := a.run([]string{"mv", "old", "new"}); err == nil || !strings.Contains(err.Error(), "re-run 'arcus mv old new'") {
+			t.Fatalf("mv = %v", err)
+		}
+		must(t, late())
+		must(t, e.run("mv", "old", "new"))
 		must(t, e.run("doctor"))
 	})
 

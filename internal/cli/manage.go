@@ -6,9 +6,11 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/layer"
@@ -67,6 +69,10 @@ func (a *app) cmdNew(args []string) error {
 		return fmt.Errorf("%q is the machine module's name; 'arcus machine' writes it", name)
 	}
 	if err := a.load(&o); err != nil {
+		return err
+	}
+	// The name may be one that an interrupted rename still needs.
+	if err := a.checkInterrupted(); err != nil {
 		return err
 	}
 	if a.profiles[name] != nil {
@@ -301,6 +307,11 @@ func (a *app) cmdMv(args []string) (err error) {
 		}
 	}
 	resume := len(begun) > 0
+	if resume {
+		// A killed run may have stopped between a change and its fsync. The
+		// steps below skip what is done, so get that onto the disk first.
+		syscall.Sync()
+	}
 
 	var m *module.Module
 	var oldDir, newDir string
@@ -406,8 +417,11 @@ func (a *app) cmdMv(args []string) (err error) {
 	if inSystem {
 		args := rootArgs("mv", a.paths.Home, a.paths.Config, oldName, newName, oldDir, newDir)
 		if err := a.sudo(args); err != nil {
-			// Root records the rename before its first change, too.
-			if unchanged, cerr := unrenamed(sh, oldName); cerr != nil || !unchanged || moved {
+			// Root records the rename before its first change, too. But a
+			// sudo that was killed may have left it running.
+			exit, ok := errors.AsType[*exec.ExitError](err)
+			killed := ok && !exit.Exited()
+			if unchanged, cerr := unrenamed(sh, oldName); cerr != nil || !unchanged || killed || moved {
 				return errors.Join(fmt.Errorf("renaming the system layer (%s): %w", again, err), cerr)
 			}
 			return errors.Join(fmt.Errorf("renaming the system layer (nothing was changed): %w", err), uh.layer.FinishRename())
