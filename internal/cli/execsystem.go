@@ -133,7 +133,10 @@ func (a *app) execSystem(args []string) error {
 		if oldDir != m.Dir {
 			return fmt.Errorf("exec-system mv: old directory %q does not match module %q (%q)", oldDir, oldName, m.Dir)
 		}
-		return a.renameHalf(h, oldName, newName, oldDir, newDir)
+		if err := a.renameHalf(h, oldName, newName, oldDir, newDir); err != nil {
+			return err
+		}
+		return h.layer.FinishRename()
 	case "clean":
 		in, err := a.resolvedRootInput(args[3:])
 		if err != nil {
@@ -246,8 +249,8 @@ func (a *app) execRootStage(args []string) error {
 		NonInteractive: nonInteractive,
 	}
 	// Checked again under the exclusive lock: another run, with its own user
-	// lock, may have left a hold since this one planned.
-	if err := h.layer.CheckHold(); err != nil {
+	// lock, may have been interrupted since this one planned.
+	if err := h.layer.CheckInterrupted(); err != nil {
 		return err
 	}
 	var batch []string
@@ -281,7 +284,9 @@ func (a *app) execRootStage(args []string) error {
 	return a.runSteps(h, sit.State, steps, in, r, force)
 }
 
-// renameHalf moves a module's layer and records in one half.
+// renameHalf moves a module's layer and records in one half, or finishes
+// moving them. The rename stays recorded in the half: the caller ends it with
+// FinishRename once nothing else is left to rename.
 func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error {
 	for _, name := range []string{oldName, newName} {
 		if err := module.ValidateName(name); err != nil {
@@ -303,21 +308,42 @@ func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error
 	if err != nil {
 		return err
 	}
+	begun, err := h.layer.LoadRenaming()
+	if err != nil {
+		return err
+	}
 	if err := h.layer.CheckRename(oldName, newName, oldDir, newDir, st.Modules); err != nil {
 		return err
 	}
-	if st.Has(newName) {
+	if begun == nil && st.Has(newName) {
 		return fmt.Errorf("the %s half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", h.name, newName)
 	}
 	if err := h.layer.Rename(oldName, newName, oldDir, newDir, st.Modules); err != nil {
-		return fmt.Errorf("renaming the %s layer (run 'arcus doctor'): %w", h.name, err)
+		return fmt.Errorf("renaming the %s layer: %w", h.name, err)
 	}
 	st.Rename(oldName, newName)
-	return st.Save(h.statePath())
+	if err := st.Save(h.statePath()); err != nil {
+		return err
+	}
+	a.crashPoint()
+	return nil
 }
 
 // hasRecords reports whether a half still records anything for a module.
 func hasRecords(h *half, st *state.State, name string) (bool, error) {
 	l, err := h.layer.LoadLedger(name)
 	return st.Has(name) || l != nil, err
+}
+
+// unrenamed reports whether a half still records name and no rename has
+// begun in it.
+func unrenamed(h *half, name string) (bool, error) {
+	if r, err := h.layer.LoadRenaming(); err != nil || r != nil {
+		return false, err
+	}
+	st, err := h.loadState()
+	if err != nil {
+		return false, err
+	}
+	return hasRecords(h, st, name)
 }

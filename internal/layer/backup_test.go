@@ -774,14 +774,14 @@ func TestCrashInsideForceDeactivateAndMidLoopObstruction(t *testing.T) {
 			// Obstruct dir2/.arcus right after dir1/f1 is deployed (mid-loop).
 			dir2Arcus := filepath.Join(sb.host, "dir2", BackupDir)
 			obstructed := false
-			sb.s.crashHook = func() {
+			sb.s.CrashHook = func() {
 				if !obstructed && exists(filepath.Join(sb.host, "dir1", BackupDir, "f1", "orig")) {
 					obstructed = true
 					_ = os.WriteFile(dir2Arcus, []byte("mid-loop blocker"), 0o644)
 				}
 			}
 			err := sb.activate("p")
-			sb.s.crashHook = nil
+			sb.s.CrashHook = nil
 			if !obstructed {
 				t.Fatal("mid-loop hook never fired")
 			}

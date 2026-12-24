@@ -83,7 +83,7 @@ arcus rollback 3f2a91c     # put the host file back as of an entry and apply it
 
 Run a subcommand with `--help` for its flags. Both `on` and `off` also accept flags after the module or profile, as in `arcus off editor -f`. Existing scripts can keep using single-dash long flags.
 
-When a module that's on changes, `apply` redeploys it and the modules above it, and keeps the directories their files live in, so programs watching them keep working. If a redeploy is cut short in a way that leaves its bookkeeping behind (a crash or power loss), `plan` and `apply` stop until you run `arcus doctor --fix`, then `arcus apply`.
+When a module that's on changes, `apply` redeploys it and the modules above it, and keeps the directories their files live in, so programs watching them keep working. If a redeploy is cut short in a way that leaves its bookkeeping behind (a crash or power loss), `plan` and `apply` stop until you run `arcus doctor --fix`, then `arcus apply`. An `arcus mv` that is cut short is finished by running the same command again; until then `plan` and `apply` stop and `arcus doctor` shows it.
 
 To start from an Arch system you already have, write its machine module and turn it on, then let arcus list the rest:
 

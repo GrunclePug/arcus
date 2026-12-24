@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -243,6 +244,9 @@ func (a *app) doctorHistory(r *report, unlocked []string) {
 // doesn't match. Making it match is apply's job, not doctor's. Packages no
 // module lists are a note, not a problem: 'arcus clean' handles them.
 func (a *app) doctorHost(o *opts, r *report) {
+	if a.checkInterrupted() != nil {
+		return // reported for its half, and apply refuses until then
+	}
 	in, err := a.hostSelection(o)
 	if err != nil {
 		r.problem("%v", err)
@@ -569,6 +573,13 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		return save()
 	}
 
+	// Ledgers and state in the middle of a rename look orphaned, and the
+	// repairs below would take the module's files off. The user half's record
+	// also covers a system half that is done before the module has moved.
+	if err := cmp.Or(h.layer.CheckRenaming(), a.userHalf().layer.CheckRenaming()); err != nil {
+		r.problem("%v", err)
+		return
+	}
 	ledgers, err := h.layer.ListLedgers()
 	if err != nil {
 		r.problem("%v", err)

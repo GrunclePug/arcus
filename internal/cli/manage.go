@@ -1,19 +1,23 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	iofs "io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 const moduleTemplate = `# Files in home/ are linked into $HOME, except direct files in user systemd
@@ -65,6 +69,10 @@ func (a *app) cmdNew(args []string) error {
 		return fmt.Errorf("%q is the machine module's name; 'arcus machine' writes it", name)
 	}
 	if err := a.load(&o); err != nil {
+		return err
+	}
+	// The name may be one that an interrupted rename still needs.
+	if err := a.checkInterrupted(); err != nil {
 		return err
 	}
 	if a.profiles[name] != nil {
@@ -168,8 +176,12 @@ func (a *app) references(name string) []string {
 }
 
 // inUse fails if the host file wants name on, a profile or another module
-// names it, or either half still records anything for it.
+// names it, or either half still records anything for it, which an
+// interrupted rename may do under another name.
 func (a *app) inUse(o *opts, name string) error {
+	if err := a.checkInterrupted(); err != nil {
+		return err
+	}
 	if refs := a.references(name); len(refs) > 0 {
 		return fmt.Errorf("%s refer to %q; remove those references first", strings.Join(refs, ", "), name)
 	}
@@ -249,7 +261,9 @@ func (a *app) cmdRm(args []string) error {
 }
 
 // cmdMv renames a user module, including its deployed layers, ownership
-// records and its entry in the host file.
+// records and its entry in the host file. Each half records the rename before
+// its first change (layer.Renaming), the user half for the whole command, so
+// running an interrupted mv again finishes it.
 func (a *app) cmdMv(args []string) (err error) {
 	var o opts
 	fs := a.flags("mv", &o, false, false)
@@ -269,7 +283,7 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err := a.load(&o); err != nil {
 		return err
 	}
-	uh := a.userHalf()
+	uh, sh := a.userHalf(), a.systemHalf()
 	lock, err := a.lockUser(true)
 	if err != nil {
 		return err
@@ -277,24 +291,64 @@ func (a *app) cmdMv(args []string) (err error) {
 	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 
-	m, err := a.module(oldName)
-	if err != nil {
-		return err
+	// begun is the record of an interrupted run of this same rename, in
+	// either half; resume says there is one.
+	begun := map[*half]*layer.Renaming{}
+	for _, h := range []*half{uh, sh} {
+		r, err := h.layer.LoadRenaming()
+		if err != nil {
+			return err
+		}
+		if r != nil && (r.Old != oldName || r.New != newName) {
+			return h.layer.CheckRenaming()
+		}
+		if r != nil {
+			begun[h] = r
+		}
 	}
-	if a.modules[newName] != nil || a.profiles[newName] != nil {
-		return fmt.Errorf("a module or profile named %q already exists", newName)
+	resume := len(begun) > 0
+	if resume {
+		// A killed run may have stopped between a change and its fsync. The
+		// steps below skip what is done, so get that onto the disk first.
+		syscall.Sync()
+	}
+
+	var m *module.Module
+	var oldDir, newDir string
+	moved := false // an interrupted run already renamed the module directory
+	if resume {
+		r := begun[uh]
+		if r == nil {
+			r = begun[sh]
+		}
+		oldDir, newDir = r.OldDir, r.NewDir
+		if m = a.modules[oldName]; m == nil || m.Dir != oldDir {
+			m, moved = a.modules[newName], true
+		}
+		if m == nil || moved && m.Dir != newDir {
+			return fmt.Errorf("%w; neither %s nor %s holds the module, so put it back first", cmp.Or(uh.layer.CheckRenaming(), sh.layer.CheckRenaming()), oldDir, newDir)
+		}
+	} else {
+		if m, err = a.module(oldName); err != nil {
+			return err
+		}
+		oldDir, newDir = m.Dir, filepath.Join(filepath.Dir(m.Dir), newName)
 	}
 	if refs := a.references(oldName); len(refs) > 0 {
 		return fmt.Errorf("%s refer to %q; change them to %q first", strings.Join(refs, ", "), oldName, newName)
 	}
-	oldDir, newDir := m.Dir, filepath.Join(filepath.Dir(m.Dir), newName)
-	if _, err := os.Lstat(newDir); err == nil {
-		return fmt.Errorf("%s already exists", newDir)
-	} else if !errors.Is(err, iofs.ErrNotExist) {
-		return err
-	}
-	if err := layer.VerifyWritePrivilege(newDir); err != nil {
-		return err
+	if !moved {
+		if a.modules[newName] != nil || a.profiles[newName] != nil {
+			return fmt.Errorf("a module or profile named %q already exists", newName)
+		}
+		if _, err := os.Lstat(newDir); err == nil {
+			return fmt.Errorf("%s already exists", newDir)
+		} else if !errors.Is(err, iofs.ErrNotExist) {
+			return err
+		}
+		if err := layer.VerifyWritePrivilege(newDir); err != nil {
+			return err
+		}
 	}
 
 	path, err := a.hostPath()
@@ -305,17 +359,9 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
 		return err
 	}
-	if f != nil && slices.Contains(f.Modules, newName) {
+	selected := f != nil && slices.Contains(f.Modules, oldName)
+	if f != nil && slices.Contains(f.Modules, newName) && (selected || !resume) {
 		return fmt.Errorf("host file already lists %q", newName)
-	}
-	sh := a.systemHalf()
-	sst, err := sh.loadState()
-	if err != nil {
-		return err
-	}
-	inSystem, err := hasRecords(sh, sst, oldName)
-	if err != nil {
-		return err
 	}
 	ust, err := uh.loadState()
 	if err != nil {
@@ -328,48 +374,42 @@ func (a *app) cmdMv(args []string) (err error) {
 	if err := uh.layer.CheckRename(oldName, newName, oldDir, newDir, ust.Modules); err != nil {
 		return err
 	}
-	if ust.Has(newName) {
+	if begun[uh] == nil && ust.Has(newName) {
 		return fmt.Errorf("the user half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
 	}
-	if err := sh.layer.CheckRenameLedgers(oldName, newName, oldDir, newDir, sst.Modules, !inSystem); err != nil {
+	sst, err := sh.loadState()
+	if err != nil {
 		return err
 	}
-	if inSystem && sst.Has(newName) {
-		return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
+	inSystem, err := hasRecords(sh, sst, oldName)
+	if err != nil {
+		return err
 	}
-	if !inSystem {
-		// On a retry after the system half was already renamed, old is still
-		// recorded in the user half or host file, and any coherent system
-		// records at newName must match old's manifest and system tree so mv
-		// cannot adopt leftover records of a manually deleted module.
-		newInSystem, err := hasRecords(sh, sst, newName)
-		if err != nil {
+	inSystem = inSystem || begun[sh] != nil
+	if !resume {
+		// An interrupted run may have renamed the system half already; before
+		// the first one, nothing there may have the new name.
+		if sst.Has(newName) {
+			return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
+		}
+		if err := sh.layer.CheckRenameLedgers(oldName, newName, sst.Modules); err != nil {
 			return err
 		}
-		if newInSystem {
-			canRetry := inUser || (f != nil && slices.Contains(f.Modules, oldName))
-			if !canRetry {
-				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
-			}
-			if newL, err := sh.layer.LoadLedger(newName); err != nil {
-				return err
-			} else if newL != nil {
-				if err := verifySystemRetryLedger(sh, newL, oldName, oldDir, newDir); err != nil {
-					return err
-				}
-			}
-			if sst.Has(newName) && !moduleDeclaresSystemState(m, sst, newName) {
-				return fmt.Errorf("the system half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", newName)
-			}
-		}
 	}
+
 	// Renaming a module nothing selects or records changes no state: like
 	// new and rm, it isn't recorded.
-	if inUser || inSystem || f != nil && slices.Contains(f.Modules, oldName) {
+	if resume || inUser || inSystem || selected {
 		if err := a.begin(); err != nil {
 			return err
 		}
+		if _, err := uh.layer.BeginRename(oldName, newName, oldDir, newDir, ust.Modules); err != nil {
+			return err
+		}
 	}
+	// From here on an error leaves the record, and with it everything but
+	// this same command refused, unless nothing has changed yet.
+	again := fmt.Sprintf("fix this and re-run 'arcus mv %s %s' to finish", oldName, newName)
 
 	// Rename the system half first: copy layers never touch the module
 	// directory on disk, so a root refusal or cancelled sudo leaves the
@@ -377,19 +417,34 @@ func (a *app) cmdMv(args []string) (err error) {
 	if inSystem {
 		args := rootArgs("mv", a.paths.Home, a.paths.Config, oldName, newName, oldDir, newDir)
 		if err := a.sudo(args); err != nil {
-			return fmt.Errorf("renaming the system layer (module directory and home files were not changed): %w", err)
+			// Root records the rename before its first change, too. But a
+			// sudo that was killed, now or in the run this one resumes, may
+			// have left it running.
+			exit, ok := errors.AsType[*exec.ExitError](err)
+			killed := ok && !exit.Exited()
+			if unchanged, cerr := unrenamed(sh, oldName); cerr != nil || !unchanged || killed || resume {
+				return errors.Join(fmt.Errorf("renaming the system layer (%s): %w", again, err), cerr)
+			}
+			return errors.Join(fmt.Errorf("renaming the system layer (nothing was changed): %w", err), uh.layer.FinishRename())
 		}
 	}
 	if inUser && inSystem {
 		if err := uh.layer.CheckRename(oldName, newName, oldDir, newDir, ust.Modules); err != nil {
-			return fmt.Errorf("renaming the user layer (the system half was already renamed to %q; do not run 'arcus apply' yet — fix this and re-run 'arcus mv %s %s'): %w", newName, oldName, newName, err)
+			return fmt.Errorf("renaming the user layer (the system half was already renamed; %s): %w", again, err)
 		}
 	}
-	if err := os.Rename(oldDir, newDir); err != nil {
-		if inSystem {
-			return fmt.Errorf("renaming the module directory (the system half was already renamed to %q; do not run 'arcus apply' yet — fix the directory error and re-run 'arcus mv %s %s'): %w", newName, oldName, newName, err)
+	if !moved {
+		if err := os.Rename(oldDir, newDir); err != nil {
+			if inSystem || resume {
+				return fmt.Errorf("renaming the module directory (%s): %w", again, err)
+			}
+			return errors.Join(fmt.Errorf("renaming the module directory: %w", err), uh.layer.FinishRename())
 		}
-		return fmt.Errorf("renaming the module directory: %w", err)
+		a.crashPoint()
+	}
+	// Also after an interrupted run, which may have stopped right before it.
+	if err := atomicfile.SyncDir(filepath.Dir(newDir)); err != nil {
+		return fmt.Errorf("renaming the module directory (%s): %w", again, err)
 	}
 	delete(a.modules, oldName)
 	m.Name, m.Dir = newName, newDir
@@ -397,83 +452,19 @@ func (a *app) cmdMv(args []string) (err error) {
 
 	if inUser {
 		if err := a.renameHalf(a.userHalf(), oldName, newName, oldDir, newDir); err != nil {
-			if inSystem {
-				return fmt.Errorf("renaming the user layer (the system half and module directory were already renamed to %q; run 'arcus doctor'): %w", newName, err)
-			}
-			return fmt.Errorf("renaming the user layer (the module directory was already renamed to %q; run 'arcus doctor'): %w", newName, err)
+			return fmt.Errorf("%w (%s)", err, again)
 		}
 	}
-	if f != nil {
-		if i := slices.Index(f.Modules, oldName); i >= 0 {
-			f.Modules[i] = newName
-			if err := f.Save(); err != nil {
-				return err
-			}
+	if selected {
+		f.Modules[slices.Index(f.Modules, oldName)] = newName
+		if err := f.Save(); err != nil {
+			return fmt.Errorf("%w (%s)", err, again)
 		}
+		a.crashPoint()
+	}
+	if err := uh.layer.FinishRename(); err != nil {
+		return fmt.Errorf("%w (%s)", err, again)
 	}
 	fmt.Fprintf(a.stdout, "Renamed %q to %q.\n", oldName, newName)
 	return nil
-}
-
-func verifySystemRetryLedger(sh *half, newL *layer.Ledger, oldName, oldDir, newDir string) error {
-	newPrefix := filepath.Join(newDir, sh.layer.Subdir) + string(filepath.Separator)
-	if len(newL.Entries) == 0 {
-		hasSys, err := sh.layer.HasTree(oldName)
-		if err != nil {
-			return err
-		}
-		if !hasSys {
-			return fmt.Errorf("the system half already has a ledger for %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module)
-		}
-		empty := true
-		err = filepath.WalkDir(filepath.Join(oldDir, sh.layer.Subdir), func(p string, d iofs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() {
-				empty = false
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if !empty {
-			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module, oldName)
-		}
-		return nil
-	}
-	for _, e := range newL.Entries {
-		rel, ok := strings.CutPrefix(e.Src, newPrefix)
-		if !ok {
-			return fmt.Errorf("the system half already has a ledger for %q from another directory; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module)
-		}
-		if _, err := os.Lstat(filepath.Join(oldDir, sh.layer.Subdir, rel)); err != nil {
-			return fmt.Errorf("the system half already has a ledger for %q that does not match %q; run 'arcus apply' or 'arcus doctor --fix' first", newL.Module, oldName)
-		}
-	}
-	return nil
-}
-
-func moduleDeclaresSystemState(m *module.Module, st *state.State, name string) bool {
-	declared := map[string][]string{
-		state.Pacman:      m.Packages.Pacman,
-		state.Apt:         m.Packages.Apt,
-		state.Local:       m.Packages.Local,
-		state.SystemUnits: m.Units.System,
-		state.Groups:      m.Groups,
-	}
-	for kind, byMod := range st.Owned {
-		items := byMod[name]
-		if len(items) == 0 {
-			continue
-		}
-		want := declared[kind]
-		for _, item := range items {
-			if !slices.Contains(want, item) {
-				return false
-			}
-		}
-	}
-	return true
 }

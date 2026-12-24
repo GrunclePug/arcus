@@ -512,14 +512,8 @@ func (a *app) cmdStatus(args []string) error {
 		out.Modules = append(out.Modules, mj)
 	}
 
-	// Check holds, plan once, and reuse steps inside offline doctor.
-	var holdErr error
-	for _, h := range []*half{a.systemHalf(), a.userHalf()} {
-		if herr := h.layer.CheckHold(); herr != nil {
-			holdErr = herr
-			break
-		}
-	}
+	// Check for interrupted restacks and renames, plan once, and reuse steps inside offline doctor.
+	holdErr := a.checkInterrupted()
 
 	var plannedInput plan.Input
 	var plannedSteps []plan.Step
