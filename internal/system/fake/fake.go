@@ -36,7 +36,8 @@ type System struct {
 // installing it needs). Like pacman, -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
 // -Rns refuses to remove a package that another one still needs and also
-// removes the dependencies nothing needs any more.
+// removes the dependencies nothing needs any more. -Rdd refuses to remove a
+// package that isn't installed.
 // Every call is appended to $dir/log. If $dir/slow exists, a package
 // transaction writes $dir/started, sleeps that many seconds and writes
 // $dir/done when it finishes.
@@ -118,7 +119,9 @@ case $op in
       grep -vx "$p" "$dir/deps" > "$dir/deps.tmp"; mv "$dir/deps.tmp" "$dir/deps"
       [ "$1" = --asdeps ] && echo "$p" >> "$dir/deps"
     done ;;
-  -Rdd) for p in $names; do drop "$p"; done ;;
+  -Rdd)
+    for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
+    for p in $names; do drop "$p"; done ;;
   -Rns)
     for p in $names; do
       while read -r q d; do

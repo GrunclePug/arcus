@@ -464,6 +464,15 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(privDir, 0o755) })
 	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "priv-ext.service"))
+	if got, err := RootOnly(root, dirs, "priv-ext.service"); err != nil || got {
+		t.Errorf("RootOnly = %v, %v; want it left to the caller like a missing unit", got, err)
+	}
+	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "tpl@x.service"))
+	writeTestFile(t, filepath.Join(etcSys, "tpl@.service"), "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
+	writeTestFile(t, filepath.Join(etcSys, "wrap.service"), "[Install]\nAlso=tpl@.service\n", 0o644)
+	if imp, err := DisableClosure(root, dirs, nil, "wrap.service"); err != nil || !slices.Equal(imp.ByEnable, []string{"tpl@x.service"}) {
+		t.Errorf("DisableClosure = %+v, %v", imp, err)
+	}
 
 	got, err := EnabledUnits(root, dirs)
 	if err != nil {
@@ -1125,6 +1134,18 @@ func TestIndirectEnabled(t *testing.T) {
 		if err != nil || len(gotSecretAll) != 0 || len(gotSecretAny) != 0 {
 			t.Errorf("IndirectEnabled(0000) = %v, %v, %v; want empty, empty, nil", gotSecretAll, gotSecretAny, err)
 		}
+		// RootOnly goes by the mode, so root gets the same answer.
+		writeTestFile(t, filepath.Join(etcDir, "to-secret.service"), "[Install]\nWantedBy=multi-user.target\nAlso=a.socket to-secret.service secret-wrap.service\n", 0o644)
+		for unit, want := range map[string]bool{"secret-wrap.service": true, "to-secret.service": true, "deep.service": false, "a.socket": false, "missing.service": false, "masked.socket": false} {
+			for _, mode := range []os.FileMode{0, 0o600} {
+				if err := os.Chmod(secret, mode); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := RootOnly(root, dirs, unit); err != nil || got != want {
+					t.Errorf("RootOnly(%s) with mode %04o = %v, %v; want %v", unit, mode, got, err, want)
+				}
+			}
+		}
 	}
 }
 
@@ -1189,6 +1210,30 @@ func TestIndirectEnabledWithSystemctl(t *testing.T) {
 
 	// Re-enabling wrap.service restores b.socket; disabling wrap.service removes both sockets.
 	run("enable", "wrap.service")
+
+	// A masked default instance: systemctl enables the other targets and
+	// complains, so its unit is enabled once those are. A broken one never is.
+	writeTestFile(t, filepath.Join(libDir, "mtpl@.service"), "[Unit]\n[Install]\nWantedBy=multi-user.target\nDefaultInstance=one\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "wrap-mask.service"), "[Unit]\n[Install]\nAlso=mtpl@.service b.socket\n", 0o644)
+	for _, target := range []string{"/dev/null", "/missing/mtpl@one.service"} {
+		instance := filepath.Join(etcDir, "mtpl@one.service")
+		run("disable", "wrap-mask.service")
+		_ = os.Remove(instance)
+		makeTestLink(t, target, instance)
+		out, err := exec.Command("systemctl", "--root="+root, "enable", "wrap-mask.service").CombinedOutput()
+		if masked := target == "/dev/null"; masked != (err != nil) || masked && !strings.Contains(string(out), "is masked") {
+			t.Fatalf("enable with %s as default instance: %v\n%s", target, err, out)
+		}
+		direct, err := EnabledUnits(root, dirs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, _, err := IndirectEnabled(root, dirs, direct, []string{"wrap-mask.service"})
+		if err != nil || !direct["b.socket"] || !all["wrap-mask.service"] {
+			t.Fatalf("with %s as default instance: all=%v direct=%v err=%v", target, keys(all), keys(direct), err)
+		}
+	}
+
 	run("disable", "wrap.service")
 	direct, err = EnabledUnits(root, dirs)
 	if err != nil {

@@ -160,6 +160,11 @@ type Input struct {
 	Repository string // state.Apt on apt hosts; the default is state.Pacman
 	// Rebuild forces these own builds to be built and installed again.
 	Rebuild []string
+	// Enable, in the root process, lists the system units that the confirmed
+	// plan enables. By now one may count as enabled already: a stage before
+	// installed the unit file that a leftover enablement link points at, or
+	// the user couldn't read it. Root still enables them, as it was shown.
+	Enable []string
 }
 
 // RepositoryKind returns the package ownership kind for this host.
@@ -365,7 +370,9 @@ func System(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, local...)
 	steps = append(steps, layers.on...)
-	steps = append(steps, additions(in, h.State, Enable, SystemSetup, state.SystemUnits, h.Units)...)
+	enabled := maps.Clone(h.Units)
+	maps.DeleteFunc(enabled, func(u string, _ bool) bool { return slices.Contains(in.Enable, u) })
+	steps = append(steps, additions(in, h.State, Enable, SystemSetup, state.SystemUnits, enabled)...)
 	steps = append(steps, additions(in, h.State, Join, SystemSetup, state.Groups, h.Groups)...)
 	return steps, nil
 }
@@ -475,8 +482,9 @@ func checkHomeDirs(h Half, dirs []Step) error {
 }
 
 // checkHomeLinks refuses links being created or adopted when they land inside
-// arcus's own data or collide with a desired module's home/ tree or any ledger
-// not turning off in this run. Only the link path is checked, never its target.
+// arcus's own data or collide with a desired module's home/ tree or what any
+// ledger records once this run has turned layers off. Only the link path is
+// checked, never its target.
 func checkHomeLinks(in Input, h Half, links []Step) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
@@ -509,7 +517,7 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 					return fmt.Errorf("module %s links ~/%s, but module %s deploys files there from its home/; drop the link or the files", s.Module, p, m)
 				}
 			}
-			mods, err := h.Layer.LedgerCollisions(host, off)
+			mods, err := h.Layer.LedgerCollisions(host, h.State.Modules, off)
 			if err != nil {
 				return err
 			}
@@ -704,6 +712,30 @@ func Hash(steps []Step) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// StageHash is the Hash of one root stage that the user and root compare.
+// shown are the units that the user's steps enable or disable and the
+// conflicting packages that they remove. Root may find fewer of them to disable
+// or remove: it reads unit files that the user can't, and an earlier removal can
+// take a package along. So only those that weren't shown count, and what is
+// enabled again after a disable doesn't.
+func StageHash(steps []Step, shown []string) string {
+	var hashed []Step
+	for _, s := range steps {
+		switch s.Op {
+		case ReEnable:
+			continue
+		case Disable, RemoveConflicting:
+			s.Names = slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return slices.Contains(shown, n) })
+			s.Kept, s.Changes = nil, nil
+			if s.Op == RemoveConflicting && len(s.Names) == 0 {
+				continue
+			}
+		}
+		hashed = append(hashed, s)
+	}
+	return Hash(hashed)
+}
+
 // removals plans what reconciling kind removes, one step per owner so units
 // are stopped according to their own module's `now`. When nothing is
 // removed but the record still changes (resources move to another module,
@@ -821,9 +853,6 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 		}
 		s.Names = disable
 		s.Kept = kept
-		if len(s.Names) == 0 {
-			s.Now = false
-		}
 	}
 	if len(disabled) == 0 {
 		return steps, nil

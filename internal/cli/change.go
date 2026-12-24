@@ -585,7 +585,9 @@ func (a *app) presentForRemoval(kind string) (map[string]bool, error) {
 // enabledUnits returns directly enabled units and Also=-only units (among
 // those declared by loaded modules or recorded in state): indirectAll holds
 // those with every installable Also= target enabled, and indirectAny holds
-// those with at least one installable Also= target enabled.
+// those with at least one installable Also= target enabled. A recorded system
+// unit that isn't enabled directly is also in indirectAny if only root can tell
+// (see system.RootOnly), so turning its module off disables it either way.
 func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, indirectAny map[string]bool, err error) {
 	kind := state.SystemUnits
 	if user {
@@ -619,6 +621,19 @@ func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, ind
 	indirectAll, indirectAny, err = system.IndirectEnabled(a.root, dirs, direct, candidates)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if !user {
+		for _, owned := range st.Owned[kind] {
+			for _, u := range owned {
+				hidden, err := system.RootOnly(a.root, dirs, u)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if hidden && !direct[u] {
+					indirectAny[u] = true
+				}
+			}
+		}
 	}
 	return direct, indirectAll, indirectAny, nil
 }
@@ -674,6 +689,19 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 			s.Units = map[string]bool{}
 		}
 		maps.Copy(s.Units, indirectAll)
+		if !user {
+			// What only root can tell counts as not enabled for root too, so
+			// that both plan to enable it. Doing so again is harmless.
+			for u := range indirectAll {
+				hidden, err := system.RootOnly(a.root, a.unitDirs(user), u)
+				if err != nil {
+					return plan.Half{}, err
+				}
+				if hidden {
+					delete(s.Units, u)
+				}
+			}
+		}
 		removalUnits = maps.Clone(directUnits)
 		if removalUnits == nil {
 			removalUnits = map[string]bool{}
@@ -1185,18 +1213,19 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		}
 		stage := group[0].Stage
 		if stage.Root() {
-			var local []string
-			if stage == plan.LocalPackages {
-				for _, s := range group {
-					if s.Op == plan.InstallLocal {
-						local = append(local, s.Names...)
-					}
+			var local, shown []string
+			for _, s := range group {
+				switch s.Op {
+				case plan.InstallLocal:
+					local = append(local, s.Names...)
+				case plan.Enable, plan.Disable, plan.RemoveConflicting:
+					shown = append(shown, s.Names...)
 				}
 			}
-			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.Hash(group),
+			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, shown),
 				a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
 				strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
-				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","))
+				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
 			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
 				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
@@ -1303,8 +1332,17 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			i = j - 1
 		case plan.RemoveConflicting:
 			// Recorded for no module; the root process planned them again
-			// from the system as it is and matched the confirmed hash.
-			if err := r.PacmanRemoveConflicting(s.Names); err != nil {
+			// from the system as it is and matched the confirmed hash. A
+			// removal just before may have taken some of them along.
+			installed, err := a.packages.Installed()
+			if err != nil {
+				return err
+			}
+			names := slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return !installed[n] })
+			if len(names) == 0 {
+				continue
+			}
+			if err := r.PacmanRemoveConflicting(names); err != nil {
 				return err
 			}
 		case plan.Install, plan.Enable, plan.Join, plan.Mkdir, plan.Link:
@@ -1725,7 +1763,7 @@ func (a *app) link(name string) error {
 	if uh.layer.OwnDataOrAncestor(host) {
 		return fmt.Errorf("~/%s: refusing to place a link inside arcus's own data", p)
 	}
-	mods, err := uh.layer.LedgerCollisions(host, nil)
+	mods, err := uh.layer.LedgerCollisions(host, nil, nil)
 	if err != nil {
 		return err
 	}

@@ -1024,7 +1024,8 @@ type DisableImpact struct {
 	Units []string
 	// ByEnable are the concrete units systemctl enable would also enable
 	// through Also= (installable concrete targets and installable template
-	// DefaultInstance= values, excluding the starting unit itself, sorted).
+	// DefaultInstance= values, neither masked nor broken, excluding the
+	// starting unit itself, sorted).
 	ByEnable []string
 	// Templates maps each non-masked bare template reached through Also= to
 	// the currently enabled concrete instances of that template (sorted),
@@ -1090,7 +1091,11 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 					if st == unitFound && inst.defaultInstance != "" {
 						def := instantiate(u, inst.defaultInstance)
 						unitSet[def] = true
-						if inst.installableFor(def) {
+						_, dst, err := unitFile(root, dirs, def)
+						if err != nil && !errors.Is(err, iofs.ErrPermission) {
+							return DisableImpact{}, err
+						}
+						if dst != unitMasked && dst != unitBroken && inst.installableFor(def) {
 							byEnableSet[def] = true
 						}
 					}
@@ -1151,6 +1156,40 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 		return false, err
 	}
 	return inst.installableFor(unit), nil
+}
+
+// RootOnly reports whether only root can read the file of unit or of one that
+// its Also= leads to, so an ordinary user can't tell if unit is enabled.
+func RootOnly(root string, dirs []string, unit string) (bool, error) {
+	root = cleanRoot(root)
+	units := []string{unit}
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		path, st, err := unitFile(root, dirs, u)
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
+			return false, err
+		}
+		if st != unitFound {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return false, err
+		}
+		if info.Mode().Perm()&0o004 == 0 {
+			return true, nil
+		}
+		inst, err := readInstall(path, instanceOf(u), IsTemplate(u))
+		if err != nil {
+			return false, err
+		}
+		for _, also := range inst.also {
+			if !slices.Contains(units, also) {
+				units = append(units, also)
+			}
+		}
+	}
+	return false, nil
 }
 
 func validUnitName(name string) bool {

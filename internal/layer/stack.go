@@ -755,20 +755,41 @@ func (s *Stacker) TreeCollisions(module, host string) (bool, error) {
 	return found, nil
 }
 
+// splices follows the backups of departing layers, going up the stack, the way
+// teardownEntry hands them over: the next layer that stays and deploys the
+// same host takes over what the lowest departing one below it replaced.
+type splices map[string]string
+
+func (c splices) depart(e Entry) {
+	if _, ok := c[e.Host]; !ok {
+		c[e.Host] = e.Backup
+	}
+}
+
+// stay returns the backup that e's layer holds once the ones below are gone.
+func (c splices) stay(e Entry) string {
+	if b, ok := c[e.Host]; ok {
+		delete(c, e.Host)
+		return b
+	}
+	return e.Backup
+}
+
 // LedgerCollisions returns the sorted names of modules whose ledgers (excluding
-// HoldLedger and modules in exclude) record any Host or Backup path at, below,
-// or above host.
-func (s *Stacker) LedgerCollisions(host string, exclude map[string]bool) ([]string, error) {
+// HoldLedger) record any Host or Backup path at, below, or above host, once
+// the layers of stack that are in off are gone.
+func (s *Stacker) LedgerCollisions(host string, stack []string, off map[string]bool) ([]string, error) {
 	names, err := s.ListLedgers()
 	if err != nil {
 		return nil, err
 	}
+	// Bottom to top, as backups go up. The ledgers outside the stack take none
+	// over, so they go first.
+	names = append(slices.DeleteFunc(names, func(n string) bool { return n == HoldLedger || slices.Contains(stack, n) }), stack...)
 	hosts := s.hostAliases(host)
+	carried := splices{}
 	var hits []string
 	for _, name := range names {
-		if name == HoldLedger || exclude[name] {
-			continue
-		}
 		l, err := s.LoadLedger(name)
 		if err != nil {
 			return nil, err
@@ -776,11 +797,19 @@ func (s *Stacker) LedgerCollisions(host string, exclude map[string]bool) ([]stri
 		if l == nil {
 			continue
 		}
-		for _, e := range l.Entries {
-			if collidesAny(s.hostAliases(e.Host), hosts) || (e.Backup != "" && collidesAny(s.hostAliases(e.Backup), hosts)) {
-				hits = append(hits, name)
-				break
+		if off[name] {
+			for _, e := range l.Entries {
+				carried.depart(e)
 			}
+			continue
+		}
+		hit := false
+		for _, e := range l.Entries {
+			backup := carried.stay(e)
+			hit = hit || collidesAny(s.hostAliases(e.Host), hosts) || (backup != "" && collidesAny(s.hostAliases(backup), hosts))
+		}
+		if hit {
+			hits = append(hits, name)
 		}
 	}
 	slices.Sort(hits)
@@ -962,7 +991,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 		}
 	}
 
-	carried := map[string]string{}
+	carried := splices{}
 	for _, name := range currentStack {
 		l := ledgers[name]
 		if l == nil {
@@ -993,27 +1022,18 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 				if returning && s.srcSurvives(e) {
 					inv.returningHosts[e.Host] = true
 				}
-				if _, ok := carried[e.Host]; !ok {
-					carried[e.Host] = e.Backup
-				}
+				carried.depart(e)
 			}
 			continue
 		}
 		for _, e := range l.Entries {
 			if restacked[name] && !s.srcSurvives(e) {
-				if _, ok := carried[e.Host]; !ok {
-					carried[e.Host] = e.Backup
-				}
+				carried.depart(e)
 				continue
 			}
 			inv.survivingHosts[e.Host] = true
 			s.reserveHost(inv.reserved, e.Host)
-			effBackup := e.Backup
-			if b, ok := carried[e.Host]; ok {
-				effBackup = b
-				delete(carried, e.Host)
-			}
-			addKept(name, effBackup)
+			addKept(name, carried.stay(e))
 		}
 	}
 	for h, b := range carried {

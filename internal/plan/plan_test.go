@@ -1578,7 +1578,7 @@ func TestUnitAlsoRemovals(t *testing.T) {
 		return mods, st, layer.NewSystem(t.TempDir(), t.TempDir(), nil)
 	}
 
-	t.Run("leaving unit in S is kept with Now cleared", func(t *testing.T) {
+	t.Run("leaving unit in S is kept", func(t *testing.T) {
 		mods, st, l := newSys(t)
 		mods["stay"].Units.System = []string{"homed.service"}
 		mods["leave"].Units.System = []string{"homed-activate.service"}
@@ -1599,6 +1599,7 @@ func TestUnitAlsoRemovals(t *testing.T) {
 			Stage:   SystemTeardown,
 			Op:      Disable,
 			Module:  "leave",
+			Now:     true,
 			Kept:    []string{"homed-activate.service"},
 			Changes: []string{"= homed-activate.service: enabled with homed.service (stay) through Also="},
 		}}
@@ -1996,5 +1997,41 @@ func TestRestackPreFlightKeptModules(t *testing.T) {
 	wantPlus := "+ " + filepath.Join(home, "foo")
 	if len(steps) != 1 || steps[0].Op != Restack || !slices.Contains(steps[0].Changes, wantPlus) {
 		t.Fatalf("steps = %+v, want %q without backup annotation", steps, wantPlus)
+	}
+}
+
+// Root may find less to disable or remove than the plan showed, never more.
+func TestStageHash(t *testing.T) {
+	disable := func(names, kept []string) Step {
+		return Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: names, Kept: kept, Changes: kept, Now: true}
+	}
+	conflict := func(names ...string) Step {
+		return Step{Stage: Packages, Op: RemoveConflicting, Names: names, Changes: names}
+	}
+	restore := Step{Stage: SystemTeardown, Op: ReEnable, Names: []string{"c.service"}}
+	install := Step{Stage: Packages, Op: Install, Names: []string{"foo"}}
+	for _, tc := range []struct {
+		name       string
+		user, root []Step
+		shown      []string
+		same       bool
+	}{
+		{"unit kept by root", []Step{disable([]string{"a", "b"}, nil)}, []Step{disable([]string{"b"}, []string{"a"})}, []string{"a", "b"}, true},
+		{"unit kept by the plan", []Step{disable([]string{"a"}, []string{"b"})}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
+		{"unit that wasn't shown", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
+		{"unit enabled again", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a"}, nil), restore}, []string{"a"}, true},
+		{"conflict gone", []Step{conflict("lib", "old"), install}, []Step{conflict("old"), install}, []string{"lib", "old"}, true},
+		{"conflicts all gone", []Step{conflict("lib"), install}, []Step{install}, []string{"lib"}, true},
+		{"conflict that wasn't shown", []Step{conflict("lib"), install}, []Step{conflict("lib", "new"), install}, []string{"lib"}, false},
+		{"only a conflict that wasn't shown", []Step{install}, []Step{conflict("new"), install}, nil, false},
+		{"another install", []Step{conflict("lib"), install}, []Step{conflict("lib")}, []string{"lib"}, false},
+	} {
+		root := slices.Clone(tc.root[0].Names)
+		if got := StageHash(tc.user, tc.shown) == StageHash(tc.root, tc.shown); got != tc.same {
+			t.Errorf("%s: same StageHash %v, want %v", tc.name, got, tc.same)
+		}
+		if !slices.Equal(tc.root[0].Names, root) {
+			t.Errorf("%s: StageHash changed its input: %v", tc.name, tc.root[0].Names)
+		}
 	}
 }
