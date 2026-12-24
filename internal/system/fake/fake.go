@@ -86,6 +86,13 @@ case $op in
     [ -f "$dir/corrupt" ] && { echo "error: could not open file /var/lib/pacman/sync/core.db: Unrecognized archive format" >&2; cat "$dir/pkgs"; exit 0; }
     [ -f "$dir/nosync" ] && { echo "warning: database file for 'core' does not exist (use '-Sy' to download)" >&2; cat "$dir/pkgs"; exit 0; }
     out=$(grep -xF -f "$dir/foreign" "$dir/pkgs"); [ -n "$out" ] || exit 1; echo "$out"; exit 0 ;;
+  -Qqo)
+    [ "$LC_ALL" = C ] || { echo "error: -Qqo must run with LC_ALL=C" >&2; exit 2; }
+    echo "warning: database file for 'core' does not exist (use '-Sy' to download)" >&2
+    [ -f "$dir/owners" ] || touch "$dir/owners"
+    awk -v f="${names# }" '$1 == f { print $2; found = 1 } END { exit !found }' "$dir/owners" ||
+      { echo "error: No package owns${names}" >&2; exit 1; }
+    exit 0 ;;
   -Qqt) required > "$dir/req"; out=$(grep -vxF -f "$dir/req" "$dir/pkgs"); [ -n "$out" ] || exit 1; echo "$out"; exit 0 ;;
   -Qi)
     [ -n "$names" ] || names=$(cat "$dir/pkgs")
@@ -576,6 +583,9 @@ func (s *System) SetMeta(lines ...string) { s.set("meta", lines) }
 
 // SetRequires replaces the dependencies: "<package> <dependency>" pairs.
 func (s *System) SetRequires(pairs ...string) { s.set("requires", pairs) }
+
+// SetOwners replaces which package owns a file: "<path> <package>" pairs.
+func (s *System) SetOwners(pairs ...string) { s.set("owners", pairs) }
 
 // SetUnitDirs points fake systemctl, SetUnits and Units at the given sandboxed
 // root and XDG_CONFIG_HOME (read dynamically by fake systemctl).

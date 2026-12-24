@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/arcus/internal/system"
 	"github.com/grunclepug/rig/atomicfile"
 	"github.com/grunclepug/rig/selfupdate"
 )
@@ -29,7 +30,8 @@ func (a *app) updater() (*selfupdate.Updater, error) {
 
 // cmdUpdate replaces the running binary with the latest release, verified
 // against the release's sha256sums.txt. A build from a clone is updated
-// from the clone instead; update only knows releases.
+// from the clone instead; update only knows releases. One that pacman owns
+// is left to the AUR helper: replacing it would overwrite a packaged file.
 func (a *app) cmdUpdate(args []string) error {
 	var o opts
 	fs := a.flags("update", &o, true, false)
@@ -39,8 +41,30 @@ func (a *app) cmdUpdate(args []string) error {
 	if fs.NArg() > 0 {
 		return errors.New("update takes no arguments")
 	}
+	exe, err := a.binaryPath()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+	// Any other distribution, even one arcus doesn't manage, has no AUR.
+	packages, err := system.DetectPackages(a.root)
+	arch := err == nil && packages.Name() == state.Pacman
+	if arch {
+		pkg, err := system.Owner(exe)
+		if err != nil {
+			return err
+		}
+		if pkg != "" {
+			return fmt.Errorf("%s belongs to the package %s; upgrade it with your AUR helper", exe, pkg)
+		}
+	}
 	if _, ok := selfupdate.ParseVersion(a.version); !ok {
 		return fmt.Errorf("this arcus is version %q, not a release; update it from its clone", a.version)
+	}
+	if arch {
+		fmt.Fprintln(a.stdout, "arcus is also on the AUR, as arcus-bin: installed from there, your AUR helper upgrades it.")
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 	defer cancel()
@@ -55,13 +79,6 @@ func (a *app) cmdUpdate(args []string) error {
 	if !check.UpdateAvailable {
 		fmt.Fprintf(a.stdout, "arcus %s is up to date.\n", a.version)
 		return nil
-	}
-	exe, err := a.exe()
-	if err != nil {
-		return fmt.Errorf("locating the arcus binary: %w", err)
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
-		return err
 	}
 	fmt.Fprintf(a.stdout, "Update %s from %s to %s.\n", exe, a.version, check.Latest)
 	if o.dry {

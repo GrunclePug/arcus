@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/grunclepug/arcus/internal/system/fake"
+	"github.com/grunclepug/rig/teststub"
 )
 
 func keys(m map[string]bool) []string {
@@ -117,6 +118,23 @@ func TestFailureIsReported(t *testing.T) {
 	r := &Runner{Stdout: io.Discard, Stderr: io.Discard}
 	if err := r.PacmanInstall([]string{"foot"}); err == nil || !strings.Contains(err.Error(), "pacman -S --needed -- foot") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOwner(t *testing.T) {
+	sys := fake.New(t)
+	sys.SetOwners("/usr/bin/arcus arcus-bin")
+	for path, want := range map[string]string{"/usr/bin/arcus": "arcus-bin", "/usr/local/bin/arcus": ""} {
+		if got, err := Owner(path); err != nil || got != want {
+			t.Errorf("Owner(%s) = %q, %v, want %q", path, got, err, want)
+		}
+	}
+	// A pacman that can't answer is an error, not a file without an owner.
+	stubs := teststub.New(t)
+	stubs.Write("pacman", "#!/bin/sh\necho 'error: failed to initialize alpm library' >&2\nexit 255\n")
+	stubs.PrependPATH()
+	if got, err := Owner("/usr/bin/arcus"); err == nil {
+		t.Errorf("Owner with a broken pacman = %q, want an error", got)
 	}
 }
 

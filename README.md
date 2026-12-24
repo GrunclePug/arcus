@@ -60,7 +60,7 @@ sudo make install   # optional; installs arcus only, arcus-install runs from the
 
 To update, pull and build as yourself, then install: `git pull && make build && sudo make install`. Building under sudo would leave a root-owned `bin/`.
 
-Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`; `arcus doctor` asks GitHub too, and notes when a newer release is out.
+Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`, unless a pacman package owns it; `arcus doctor` asks GitHub too, and notes when a newer release is out.
 
 ## Usage
 

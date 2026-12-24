@@ -127,6 +127,48 @@ func TestUpdateThroughSudo(t *testing.T) {
 	}
 }
 
+// On Arch, update leaves a binary that pacman owns alone, whatever its
+// version, and mentions the AUR for one it doesn't. Elsewhere it never asks
+// pacman, not even on a distribution arcus doesn't manage.
+func TestUpdatePackaged(t *testing.T) {
+	const aur = "also on the AUR"
+	for _, tt := range []struct {
+		name, id, version string
+		owned             bool
+		err, want         string // want: the binary afterwards
+	}{
+		{"packaged", "arch", "0.1.0", true, "belongs to the package arcus-bin", "old"},
+		{"packaged dev build", "arch", "dev", true, "belongs to the package arcus-bin", "old"},
+		{"standalone on Arch", "arch", "0.1.0", false, "", "new"},
+		{"Debian", "debian", "0.1.0", true, "", "new"},
+		{"unmanaged distribution", "fedora", "0.1.0", true, "", "new"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := updateEnv(t, tt.version, releaseServer(t, "v0.2.0", "new", ""))
+			must(t, os.WriteFile(filepath.Join(e.root, "etc/os-release"), []byte("ID="+tt.id+"\n"), 0o644))
+			if tt.owned {
+				e.sys.SetOwners(e.exe + " arcus-bin")
+			}
+			err := e.run("update", "-y")
+			switch {
+			case tt.err == "" && err != nil:
+				t.Fatalf("update: %v\n%s", err, e.out.String())
+			case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
+				t.Fatalf("update: got %v, want %q", err, tt.err)
+			}
+			if got := e.read("usr/local/bin/arcus"); got != tt.want {
+				t.Errorf("binary = %q, want %q", got, tt.want)
+			}
+			if got, want := strings.Contains(e.out.String(), aur), tt.id == "arch" && !tt.owned; got != want {
+				t.Errorf("AUR note = %v, want %v:\n%s", got, want, e.out.String())
+			}
+			if tt.id != "arch" && len(e.sys.Log()) > 0 {
+				t.Errorf("asked pacman on %s: %q", tt.id, e.sys.Log())
+			}
+		})
+	}
+}
+
 // doctor notes a newer release and stays quiet when GitHub can't be reached.
 func TestDoctorVersion(t *testing.T) {
 	srv := releaseServer(t, "v0.2.0", "new", "")

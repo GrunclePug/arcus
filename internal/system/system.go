@@ -371,6 +371,23 @@ func Foreign() (map[string]bool, error) {
 	return set, nil
 }
 
+// Owner returns the installed package that owns the file at path, or "" when
+// none does. pacman runs untranslated so that answer can be told from an
+// error; warnings, such as one about a missing sync database, can precede it.
+func Owner(path string) (string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("pacman", "-Qqo", "--", path)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if strings.Contains("\n"+stderr.String(), "\nerror: No package owns ") {
+			return "", nil
+		}
+		return "", fmt.Errorf("pacman -Qqo %s: %w: %s", path, err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
 // Unrequired returns the installed packages that no installed package
 // depends on.
 func Unrequired() (map[string]bool, error) {
