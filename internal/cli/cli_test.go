@@ -1670,6 +1670,92 @@ func TestHomeLinks(t *testing.T) {
 	}
 }
 
+// Up to 0.23.19 a home path could start with ~/, which made a directory called
+// "~" in $HOME. A machine that has one gets out by fixing the module, then
+// apply or off. In "~" only what arcus recorded goes, and what has the same
+// name in $HOME itself is never touched.
+func TestLeavingTildeHomePaths(t *testing.T) {
+	const manifest = `
+dirs  = ["~/d", "~/full", "~/old/deep"]
+links = { "~/.x" = "~/S/a", "~/.moved" = "S/a" }
+[appimages.app]
+url    = "https://example.org/app"
+sha256 = "%s"
+path   = "~/Apps/app"
+`
+	setup := func(t *testing.T) (e *env, before map[string]string) {
+		e = newEnv(t)
+		r := e.serveAppImages(map[string]string{"/app": "app"})
+		// The user's own, in $HOME and in "~".
+		for _, d := range []string{"d", "full", "old/deep", "S/a", "~/mine"} {
+			must(t, os.MkdirAll(filepath.Join(e.home, d), 0o755))
+		}
+		must(t, os.Symlink(filepath.Join(e.home, "S/a"), filepath.Join(e.home, ".moved")))
+		must(t, os.MkdirAll(filepath.Join(e.home, "~/full"), 0o755))
+		must(t, os.WriteFile(filepath.Join(e.home, "~/full/notes"), []byte("mine"), 0o644))
+		must(t, os.Symlink("/elsewhere", filepath.Join(e.home, "~/.moved")))
+		must(t, os.MkdirAll(filepath.Join(e.home, "~/old"), 0o755))
+		must(t, os.MkdirAll(filepath.Join(e.home, "~/Apps"), 0o755))
+		before = e.snapshot()
+
+		// What arcus made there, and its records.
+		for _, d := range []string{"~/d", "~/old/deep"} {
+			must(t, os.Mkdir(filepath.Join(e.home, d), 0o755))
+		}
+		must(t, os.Symlink(filepath.Join(e.home, "~/S/a"), filepath.Join(e.home, "~/.x")))
+		must(t, os.WriteFile(filepath.Join(e.home, "~/Apps/app"), []byte("app"), 0o755))
+		st := &state.State{Modules: []string{}}
+		st.Own(state.HomeDirs, "m", []string{"~/d", "~/full", "~/old/deep"})
+		st.Own(state.HomeLinks, "m", []string{"~/.moved -> S/a", "~/.x -> ~/S/a"})
+		st.SetAppImage("m", "~/Apps/app", sha("app"))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"m\"]\n"), 0o644))
+		must(t, st.Save(filepath.Join(e.home, ".local/state/arcus/state.json")))
+
+		// Until the module is fixed, every command says what to write and
+		// changes nothing.
+		broken := strings.Replace(fmt.Sprintf(manifest, sha("app")), "https://example.org", r.URL, 1)
+		e.module("m", broken, nil)
+		all := e.snapshot()
+		for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"off", "-y", "-f", "m"}} {
+			if err := e.run(args...); err == nil || !strings.Contains(err.Error(), `dirs: "~/d" must be a relative path inside $HOME; write "d"`) {
+				t.Errorf("%v with ~/ in the module: %v", args, err)
+			}
+		}
+		assertSame(t, all, e.snapshot())
+		e.module("m", strings.ReplaceAll(broken, `"~/`, `"`), nil)
+		return e, before
+	}
+	left := func(t *testing.T, e *env) {
+		t.Helper()
+		for kind, owned := range e.state(false).Owned {
+			for _, n := range owned["m"] {
+				if strings.Contains(n, "~") {
+					t.Errorf("%s still recorded: %s", kind, n)
+				}
+			}
+		}
+		must(t, e.run("doctor"))
+	}
+
+	t.Run("off", func(t *testing.T) {
+		e, before := setup(t)
+		must(t, e.run("off", "-y", "m"))
+		assertSame(t, before, e.snapshot())
+		left(t, e)
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		e, before := setup(t)
+		must(t, e.run("apply", "-y"))
+		before[filepath.Join(e.home, ".x")] = "link:" + filepath.Join(e.home, "S/a")
+		before[filepath.Join(e.home, "Apps")] = "dir"
+		before[filepath.Join(e.home, "Apps/app")] = "file:-rwxr-xr-x:app"
+		assertSame(t, before, e.snapshot())
+		left(t, e)
+		e.plans("Nothing to do.")
+	})
+}
+
 // A link that is already gone when its module stops listing it is
 // forgotten by apply, not left for doctor, also when a home file of the
 // module takes over its path.

@@ -211,8 +211,8 @@ func (m *Module) validate() error {
 		{"units.user", m.Units.User},
 	}
 	for i, d := range m.Dirs {
-		if !homeRelative(d) {
-			return fmt.Errorf("dirs: %q must be a relative path inside $HOME", d)
+		if err := checkHomeRelative(d); err != nil {
+			return fmt.Errorf("dirs: %w", err)
 		}
 		if HasUnsafeChars(d) {
 			return fmt.Errorf("dirs: %q contains non-printable or invalid UTF-8 characters", d)
@@ -226,8 +226,8 @@ func (m *Module) validate() error {
 	}
 	for p, target := range m.Links {
 		for _, s := range []string{p, target} {
-			if !homeRelative(s) {
-				return fmt.Errorf("links: %q must be a relative path inside $HOME", s)
+			if err := checkHomeRelative(s); err != nil {
+				return fmt.Errorf("links: %w", err)
 			}
 			if HasUnsafeChars(s) {
 				return fmt.Errorf("links: %q contains non-printable or invalid UTF-8 characters", s)
@@ -304,8 +304,8 @@ func (m *Module) validateAppImages() error {
 		if ai.Path == "" {
 			ai.Path = path.Join("Applications", name+".AppImage")
 		}
-		if !homeRelative(ai.Path) {
-			return fmt.Errorf("appimages.%s: path %q must be a relative path inside $HOME", name, ai.Path)
+		if err := checkHomeRelative(ai.Path); err != nil {
+			return fmt.Errorf("appimages.%s: path %w", name, err)
 		}
 		if HasUnsafeChars(ai.Path) {
 			return fmt.Errorf("appimages.%s: path %q contains non-printable or invalid UTF-8 characters", name, ai.Path)
@@ -504,8 +504,23 @@ func HasUnsafeChars(s string) bool {
 	return false
 }
 
+// checkHomeRelative refuses a path that isn't relative to $HOME. That includes
+// ~/x, which would name a directory called "~" there.
+func checkHomeRelative(p string) error {
+	if homeRelative(p) {
+		return nil
+	}
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if rest = path.Clean(rest); homeRelative(rest) {
+			return fmt.Errorf("%q must be a relative path inside $HOME; write %q", p, rest)
+		}
+	}
+	return fmt.Errorf("%q must be a relative path inside $HOME", p)
+}
+
 func homeRelative(p string) bool {
-	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && p != "." && !strings.HasPrefix(p, "..")
+	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && p != "." && !strings.HasPrefix(p, "..") &&
+		p != "~" && !strings.HasPrefix(p, "~/")
 }
 
 // LinkNames are the module's links as resource names, "path -> target", in
