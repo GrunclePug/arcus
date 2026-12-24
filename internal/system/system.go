@@ -402,21 +402,48 @@ func Info(op string, names ...string) (map[string]Package, error) {
 		}
 		args = append(append(args, "--"), names...)
 	}
+	return info(args)
+}
+
+// Resolve returns what pacman -S would install now for packages, by name: them
+// and the dependencies that come along. pacman resolves them itself, as with
+// --noconfirm, so it picks the same provider where several would do. A name that
+// it would install something else for, such as a group, is an error, as for Info.
+func Resolve(names []string) (map[string]Package, error) {
+	if err := rejectOptionNames("package", names); err != nil {
+		return nil, err
+	}
+	const format = "Name : %n\nProvides : %P\nConflicts With : %H\nDepends On : %D"
+	out, err := info(append([]string{"-Sp", "--print-format", format, "--"}, names...))
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range names {
+		if _, ok := out[n]; !ok {
+			return nil, fmt.Errorf("pacman -Sp: no package is named %s", n)
+		}
+	}
+	return out, nil
+}
+
+func info(args []string) (map[string]Package, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("pacman", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // the field names, untranslated
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("pacman %s: %w: %s", op, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("pacman %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return parseInfo(stdout.String()), nil
 }
 
 // parseInfo reads the fields that Package has from pacman -Qi or -Si output.
-// A long value may go on over indented lines.
+// A long value may go on over indented lines. -Si prints a package that several
+// repositories have once for each; the first is the one pacman installs.
 func parseInfo(info string) map[string]Package {
 	out := map[string]Package{}
 	var name, field string
+	again := false
 	for line := range strings.Lines(info) {
 		value := line
 		if line != "" && line[0] != ' ' && line[0] != '\t' {
@@ -429,7 +456,12 @@ func parseInfo(info string) map[string]Package {
 		}
 		if field == "Name" {
 			name = strings.TrimSpace(value)
-			out[name] = Package{}
+			if _, again = out[name]; !again {
+				out[name] = Package{}
+			}
+			continue
+		}
+		if again {
 			continue
 		}
 		p := out[name]

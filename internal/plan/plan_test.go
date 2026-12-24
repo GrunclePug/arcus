@@ -425,6 +425,48 @@ func TestLocal(t *testing.T) {
 	}
 }
 
+// What pacman installs along with a repository package is there for the own
+// builds, and so is what an earlier step removed if that needs it again.
+func TestLocalAfterDependencies(t *testing.T) {
+	m := &module.Module{Name: "m"}
+	m.Packages.Local = []string{"own"}
+	in := Input{Desired: []string{"m"}, Modules: module.Set{"m": m}}
+	h := Half{
+		Packages: map[string]system.Package{
+			"back": {Depends: []string{"back2"}}, "back2": {}, "replaced": {}, "unneeded": {},
+			"old": {RequiredBy: []string{"steam"}}, "steam": {},
+		},
+		Incoming: map[string]system.Package{
+			"new":   {Depends: []string{"along>=1", "along<2", "back", "replaced"}},
+			"along": {Depends: []string{"old=2", "virt2"}, Provides: []string{"replaced=3"}},
+			"pick":  {Provides: []string{"virt2"}},
+			"old":   {},
+			"own":   {Conflicts: []string{"along", "back", "back2", "old", "pick", "replaced", "unneeded"}},
+		},
+	}
+	local := localSteps("own")
+	got, err := Local(in, h, append([]Step{
+		{Stage: Packages, Op: Remove, Names: []string{"back", "back2", "replaced", "unneeded"}},
+		{Stage: Packages, Op: Install, Module: "m", Names: []string{"new"}},
+	}, local...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Step{Stage: LocalPackages, Op: RemoveConflicting, Names: []string{"along", "back", "back2", "old", "pick"}, Changes: []string{
+		"x along: conflicts with own; needed by new",
+		"x back: conflicts with own; needed by new",
+		"x back2: conflicts with own; needed by back",
+		"x old: conflicts with own; needed by steam along",
+		"x pick: conflicts with own; needed by along",
+	}}
+	if i := slices.IndexFunc(got, func(s Step) bool { return s.Op == RemoveConflicting }); i < 0 || !reflect.DeepEqual(got[i], want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+	if len(h.Packages["old"].RequiredBy) != 1 {
+		t.Error("Local changed the caller's packages")
+	}
+}
+
 func TestOwnBuilds(t *testing.T) {
 	dir := t.TempDir()
 	recipe := filepath.Join(dir, "pkg", "waylock-arcus")

@@ -33,7 +33,9 @@ type System struct {
 // -Qip and makepkg report: provides and conflicts, and for own builds
 // depends, makedepends and checkdepends (of the PKGBUILD, which makepkg
 // needs to build) and pkgdepends (the package's own depends, which only
-// installing it needs). Like pacman, -U refuses to install a package whose
+// installing it needs). Like pacman, -S also installs the depends that nothing
+// installed meets, always as the package of that name, and -Sp only reports
+// what it would install. -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
 // -Rns also removes the dependencies nothing else needs, then refuses if a
 // package that stays needs one that goes. Neither -Rns nor -Rdd removes a
@@ -70,6 +72,18 @@ satisfied() {
   done
   return 1
 }
+# resolve <package>...: them and the dependencies that come along.
+resolve() {
+  got=$*
+  while [ $# -gt 0 ]; do
+    for d in $(meta "$1" depends | sed 's/[<>=][^ ]*//g'); do
+      satisfied "$d" "$(cat "$dir/pkgs") $got" && continue
+      got="$got $d"; set -- "$@" "$d"
+    done
+    shift
+  done
+  echo "$got"
+}
 required() {
   while read -r p d; do grep -qx "$p" "$dir/pkgs" && echo "$d"; done < "$dir/requires"
 }
@@ -99,6 +113,10 @@ case $op in
     done
     exit 0 ;;
   -Si|-Qip) for p in $names; do info "$p"; echo; done; exit 0 ;;
+  -Sp)
+    if [ -f "$dir/fail" ] && grep -qx -e "pacman -Sp" "$dir/fail"; then echo "error: failed to prepare transaction" >&2; exit 1; fi
+    shift 3 # --print-format, its value and --
+    for p in $(resolve "$@"); do info "$p"; echo; done; exit 0 ;;
 esac
 if [ -f "$dir/fail" ] && grep -qx -e "$(basename "$0")" -e "$(basename "$0") $op" "$dir/fail"; then exit 1; fi
 if [ -f "$dir/slow" ]; then touch "$dir/started"; sleep "$(cat "$dir/slow")"; fi
@@ -112,6 +130,11 @@ if [ "$op" = -U ]; then
 fi
 case $op in
   -S|-U)
+    if [ "$op" = -S ]; then
+      for p in $(resolve $names); do
+        case " $names " in *" $p "*) ;; *) echo "$p" >> "$dir/pkgs"; echo "$p" >> "$dir/deps" ;; esac
+      done
+    fi
     for p in $names; do
       grep -qx "$p" "$dir/pkgs" || echo "$p" >> "$dir/pkgs"
       case " $* " in *" --asexplicit "*) grep -vx "$p" "$dir/deps" > "$dir/deps.tmp"; mv "$dir/deps.tmp" "$dir/deps" ;; esac

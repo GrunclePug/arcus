@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/grunclepug/arcus/internal/system/fake"
+	"github.com/grunclepug/rig/teststub"
 )
 
 func keys(m map[string]bool) []string {
@@ -135,14 +136,43 @@ Provides        : waylock
 Conflicts With  : waylock  swaylock<2
 Required By     : None
 Install Reason  : Explicitly installed
+
+Name : river
+Provides : 
+Conflicts With : 
+Depends On : wlroots0.19 libinput.so=10-64
+
+Name            : river
+Conflicts With  : river-classic
 `
 	got := parseInfo(info)
 	want := map[string]Package{
 		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}},
 		"waylock-arcus": {Provides: []string{"waylock"}, Conflicts: []string{"waylock", "swaylock<2"}, Explicit: true},
+		// As -Sp prints it, then from a second repository, which doesn't count.
+		"river": {Depends: []string{"wlroots0.19", "libinput.so=10-64"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("parseInfo = %v, want %v", got, want)
+	}
+}
+
+// Resolve answers for the names asked for, or not at all: pacman -Sp also
+// takes a group, or what a package only provides, which -Si refuses.
+func TestResolve(t *testing.T) {
+	stubs := teststub.New(t)
+	stubs.Write("pacman", `[ "$1" = -Sp ] || exit 1
+printf 'Name : libevent\nProvides : \nConflicts With : \nDepends On : openssl\n'
+printf 'Name : tmux\nProvides : \nConflicts With : \nDepends On : libevent ncurses\n'
+`)
+	stubs.PrependPATH()
+	got, err := Resolve([]string{"tmux"})
+	want := map[string]Package{"tmux": {Depends: []string{"libevent", "ncurses"}}, "libevent": {Depends: []string{"openssl"}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("Resolve = %v, %v, want %v", got, err, want)
+	}
+	if got, err := Resolve([]string{"tmux", "cron"}); err == nil || !strings.Contains(err.Error(), "no package is named cron") {
+		t.Errorf("Resolve with a provided name = %v, %v", got, err)
 	}
 }
 

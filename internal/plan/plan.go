@@ -326,9 +326,10 @@ type Half struct {
 
 	// Packages is every installed package, when packages are removed (what
 	// needs them, and what goes along) or installed (what conflicts).
-	// Incoming is the packages to install, for the conflicts. An own build
-	// not built yet may be missing from it in the root process; it is only
-	// installed in a later root stage, after the build.
+	// Incoming is the packages to install, for the conflicts, and before own
+	// builds also what pacman installs along with repository packages. An own
+	// build not built yet may be missing from it in the root process; it is
+	// only installed in a later root stage, after the build.
 	Packages, Incoming map[string]system.Package
 
 	// The system half also needs the user half's state on Arch, for the AUR
@@ -1214,8 +1215,9 @@ const (
 // Batches are planned on h as the earlier stages and batches leave it.
 // h.Incoming must hold every own build to install, with BuildDepends for
 // the ones that will be built (from SrcInfo); one already built from its
-// recipe is only installed. It is an error if the builds need each other
-// in a cycle.
+// recipe is only installed. Its other packages are installed before the own
+// builds, whether a step names them or pacman installs them along. It is an
+// error if the builds need each other in a cycle.
 func Local(in Input, h Half, steps []Step) ([]Step, error) {
 	var local []Step
 	build, after := len(steps), len(steps)
@@ -1234,9 +1236,9 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 		return steps, nil
 	}
 
-	packages := map[string]system.Package{}
-	maps.Copy(packages, h.Packages)
-	h.Packages = packages
+	before := h.Packages
+	h.Packages = map[string]system.Package{}
+	maps.Copy(h.Packages, before)
 	apply := func(steps []Step) {
 		for _, s := range steps {
 			switch s.Op {
@@ -1252,6 +1254,38 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 		}
 	}
 	apply(steps[:build])
+	// What the repository packages leave: with them their dependencies, and what
+	// an earlier step removed if one of them needs it. If that was from the AUR,
+	// or only provided the name, pacman may install another package, which isn't
+	// known here; root then stops before an own build that conflicts with it.
+	repo := maps.Clone(h.Incoming)
+	for _, s := range local {
+		delete(repo, s.Names[0])
+	}
+	for n, p := range repo {
+		p.RequiredBy = h.Packages[n].RequiredBy // of an older version
+		h.Packages[n] = p
+	}
+	for queue := slices.Sorted(maps.Keys(repo)); len(queue) > 0; queue = queue[1:] {
+		n := queue[0]
+		for _, dep := range h.Packages[n].Depends {
+			name := depName(dep)
+			meets := []string{name}
+			if _, ok := h.Packages[name]; !ok {
+				meets = providers(repo, name)
+				if p, ok := before[name]; ok && len(providers(h.Packages, name)) == 0 {
+					h.Packages[name], meets = p, []string{name}
+					queue = append(queue, name)
+				}
+			}
+			for _, q := range meets {
+				if p := h.Packages[q]; q != n && !slices.Contains(p.RequiredBy, n) {
+					p.RequiredBy = append(slices.Clone(p.RequiredBy), n)
+					h.Packages[q] = p
+				}
+			}
+		}
+	}
 	var ordered []Step
 	for pending := local; len(pending) > 0; {
 		batch, err := nextBatch(pending, h.Incoming, h.Packages)
@@ -1374,10 +1408,11 @@ func nextBatch(pending []Step, incoming, installed map[string]system.Package) ([
 // It doesn't cover everything a batch boundary can break: a removal in a
 // later batch can break an own build installed in an earlier one, a build
 // can miss a package an earlier batch removed or a removal before it took
-// along, two consumers that block each other's satisfier, or two builds
-// that need each other, can be refused although another order works, and a
-// versioned dependency waits for a pending provider even when the
-// installed one would do.
+// along, a later batch can conflict with a dependency that pacman installed
+// along with an earlier one, which the plan doesn't show, two consumers that
+// block each other's satisfier, or two builds that need each other, can be
+// refused although another order works, and a versioned dependency waits for a
+// pending provider even when the installed one would do.
 func localNeeds(steps []Step, incoming, installed map[string]system.Package) map[string][]need {
 	pending := map[string]bool{}
 	for _, s := range steps {
@@ -1389,10 +1424,8 @@ func localNeeds(steps []Step, incoming, installed map[string]system.Package) map
 		self := incoming[n]
 		add := func(deps []string, build bool) {
 			for _, dep := range deps {
-				name, versioned := dep, false
-				if i := strings.IndexAny(dep, "<>="); i >= 0 {
-					name, versioned = dep[:i], true
-				}
+				name := depName(dep)
+				versioned := name != dep
 				if name == n || !build && !versioned && provides(self, name) {
 					continue
 				}
@@ -1465,6 +1498,14 @@ func removers(steps []Step, incoming map[string]system.Package, consumer, q stri
 	}
 	slices.Sort(out)
 	return out
+}
+
+// depName returns the name in a dependency, without its version constraint.
+func depName(dep string) string {
+	if i := strings.IndexAny(dep, "<>="); i >= 0 {
+		return dep[:i]
+	}
+	return dep
 }
 
 // provides reports whether p provides name, whatever the version.
@@ -1560,10 +1601,7 @@ func CheckBatch(h Half, steps []Step, rebuild []string) error {
 	for _, t := range targets {
 		p := h.Incoming[t]
 		for _, dep := range p.Depends {
-			name := dep
-			if i := strings.IndexAny(dep, "<>="); i >= 0 {
-				name = dep[:i]
-			}
+			name := depName(dep)
 			if len(satisfiers(h.Packages, name, t, p)) == 0 {
 				continue
 			}

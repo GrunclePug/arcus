@@ -907,7 +907,17 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	}
 	sit.Incoming = map[string]system.Package{}
 	if len(repo) > 0 {
-		if sit.Incoming, err = system.Info("-Si", repo...); err != nil {
+		// An own build can also conflict with what pacman installs along. pacman
+		// resolves that on the system as it is, with the packages that this run
+		// removes first: plan.Local adds those that come back, and if one makes
+		// pacman fail, the plan does without, as the install may still work.
+		if len(local) > 0 {
+			sit.Incoming, err = system.Resolve(repo)
+		}
+		if len(local) == 0 || err != nil {
+			sit.Incoming, err = system.Info("-Si", repo...)
+		}
+		if err != nil {
 			return sit, nil, err
 		}
 	}
