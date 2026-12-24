@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1767,13 +1768,28 @@ func TestHomeLinkSwapRestoredSymlink(t *testing.T) {
 				e.module("b", `conflicts = ["a"]`+"\n"+`links = { "foo" = "Sync/foo" }`, nil)
 				must(t, e.run("on", "-y", "a"))
 
-				err := e.run("on", "-y", "b")
-				if err == nil || !strings.Contains(err.Error(), "~/foo already exists and isn't a link to ~/Sync/foo") {
-					t.Fatalf("err = %v", err)
+				before := e.read("home/u/foo")
+				for _, flag := range []string{"-n", "-y"} {
+					err := e.run("on", flag, "b")
+					if err == nil || !strings.Contains(err.Error(), "turning a off puts ~/foo back: move ~/.arcus/foo/orig away") {
+						t.Fatalf("on %s b = %v", flag, err)
+					}
 				}
-				if len(e.state(false).Owned[state.HomeLinks]) != 0 {
-					t.Errorf("unexpected ownership on failure: %v", e.state(false).Owned[state.HomeLinks])
+				// Refused in the plan, so nothing changed.
+				if got := e.state(false).Modules; !slices.Equal(got, []string{"a"}) {
+					t.Errorf("layers = %v, want a left alone", got)
 				}
+				if got := e.hostModules(); !slices.Equal(got, []string{"a"}) {
+					t.Errorf("host modules = %v", got)
+				}
+				if got := e.read("home/u/foo"); got != before {
+					t.Errorf("foo = %q, want %q", got, before)
+				}
+
+				// What the message says to do works.
+				must(t, os.Rename(filepath.Join(e.home, ".arcus/foo/orig"), filepath.Join(e.home, "foo.mine")))
+				must(t, e.run("on", "-y", "b"))
+				contains(t, e.state(false).Owned[state.HomeLinks]["b"], "foo -> Sync/foo")
 			})
 		}
 	})
@@ -1781,16 +1797,17 @@ func TestHomeLinkSwapRestoredSymlink(t *testing.T) {
 	t.Run("partial failure owns only succeeded prefix, not matching links after failure", func(t *testing.T) {
 		e := newEnv(t)
 		must(t, os.Symlink(filepath.Join(e.home, "Sync", "a"), filepath.Join(e.home, "a")))
-		must(t, os.WriteFile(filepath.Join(e.home, "b"), []byte("block"), 0o644))
 		must(t, os.Symlink(filepath.Join(e.home, "Sync", "c"), filepath.Join(e.home, "c")))
 
 		e.module("old", "", map[string]string{
-			"home/a": "layered-a",
-			"home/b": "layered-b",
-			"home/c": "layered-c",
+			"home/a":   "layered-a",
+			"home/b/x": "layered-b",
+			"home/c":   "layered-c",
 		})
 		e.module("new", `conflicts = ["old"]`+"\n"+`links = { "a" = "Sync/a", "b" = "Sync/b", "c" = "Sync/c" }`, nil)
 		must(t, e.run("on", "-y", "old"))
+		// The plan leaves a directory that old created to the run.
+		must(t, os.WriteFile(filepath.Join(e.home, "b/mine"), []byte("block"), 0o644))
 
 		err := e.run("on", "-y", "new")
 		if err == nil || !strings.Contains(err.Error(), "~/b already exists and isn't a link to ~/Sync/b") {
@@ -1801,6 +1818,234 @@ func TestHomeLinkSwapRestoredSymlink(t *testing.T) {
 			t.Errorf("owned = %v, want [a -> Sync/a]", owned)
 		}
 	})
+}
+
+// The plan refuses a link where something is sure to be in its way, and nothing
+// changes. Whatever the same run takes away first is not in the way.
+func TestHomeLinkInTheWay(t *testing.T) {
+	file := func(p string) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) {
+			must(t, os.MkdirAll(filepath.Dir(filepath.Join(e.home, p)), 0o755))
+			must(t, os.WriteFile(filepath.Join(e.home, p), []byte("mine"), 0o644))
+		}
+	}
+	link := func(p, target string) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) { must(t, os.Symlink(target, filepath.Join(e.home, p))) }
+	}
+	// a's foo is itself a link to a directory outside the module; below one
+	// into the module, any link is refused as arcus's own data.
+	aLinksDir := func(t *testing.T, e *env) {
+		must(t, os.MkdirAll(filepath.Join(e.home, "elsewhere"), 0o755))
+		must(t, os.WriteFile(filepath.Join(e.home, "elsewhere/bar"), []byte("mine"), 0o644))
+		tree := filepath.Join(e.home, ".config/arcus/modules/a/home")
+		must(t, os.MkdirAll(tree, 0o755))
+		must(t, os.Symlink(filepath.Join(e.home, "elsewhere"), filepath.Join(tree, "foo")))
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *env) // before a goes on
+		a     string                 // a's module.toml
+		files map[string]string      // a's files
+		then  func(*testing.T, *env) // while a is on
+		links string                 // b's
+		want  string                 // the refusal, or "" if the swap works
+		move  string                 // what to move away then, so that it does
+	}{
+		{name: "a file", setup: file("foo"), links: `"foo" = "Sync/foo"`,
+			want: "module b links ~/foo, which already exists and isn't a link to ~/Sync/foo", move: "foo"},
+		{name: "a directory", setup: file("foo/x"), links: `"foo" = "Sync/foo"`,
+			want: "module b links ~/foo, which already exists", move: "foo"},
+		{name: "a file above", setup: file("foo"), links: `"foo/bar" = "Sync/bar"`,
+			want: "not a directory", move: "foo"},
+		{name: "a user's file in a directory a created", files: map[string]string{"home/app/rc": "a"}, then: file("app/data"), links: `"app/data" = "Sync/data"`,
+			want: "module b links ~/app/data, which already exists", move: "app/data"},
+		{name: "a user's file in a directory a lists", a: `dirs = ["app"]`, then: file("app/data"), links: `"app/data" = "Sync/data"`,
+			want: "module b links ~/app/data, which already exists", move: "app/data"},
+		{name: "a file that comes back below", setup: file("app/rc"), files: map[string]string{"home/app/rc": "a"}, links: `"app" = "Sync/app"`,
+			want: "module b links ~/app, a directory that has files of a in it: apply once without the link (or turn a off), move ~/app away", move: "app"},
+		{name: "a directory with a file of a", setup: file("app/data"), files: map[string]string{"home/app/rc": "a"}, links: `"app" = "Sync/app"`,
+			want: "module b links ~/app, a directory that has files of a in it", move: "app"},
+
+		{name: "a's own file", files: map[string]string{"home/foo": "a"}, links: `"foo" = "Sync/foo"`},
+		{name: "a's own file above", setup: aLinksDir, links: `"foo/bar" = "Sync/bar"`},
+		{name: "a directory a created", files: map[string]string{"home/app/rc": "a"}, links: `"app" = "Sync/app"`},
+		{name: "a directory a lists", a: `dirs = ["app"]`, links: `"app" = "Sync/app"`},
+		{name: "a's link", a: `links = { "foo" = "Sync/old" }`, links: `"foo" = "Sync/foo"`},
+		{name: "a's link above", setup: file("Sync/old/bar"), a: `links = { "foo" = "Sync/old" }`, links: `"foo/bar" = "Sync/bar"`},
+		{name: "a's link through a symlinked parent", setup: func(t *testing.T, e *env) {
+			must(t, os.Mkdir(filepath.Join(e.home, "real"), 0o755))
+			link("alias", "real")(t, e)
+		}, a: `links = { "alias/foo" = "Sync/old" }`, links: `"real/foo" = "Sync/foo"`},
+		{name: "a symlink to a directory that comes back above", setup: func(t *testing.T, e *env) {
+			must(t, os.Mkdir(filepath.Join(e.home, "real"), 0o755))
+			link("foo", "real")(t, e)
+			aLinksDir(t, e)
+		}, links: `"foo/bar" = "Sync/bar"`},
+		{name: "a's link above, into a directory with a file that comes back", setup: file("real/bar"),
+			a: `links = { "foo" = "real" }`, files: map[string]string{"home/real/bar": "a"}, links: `"foo/bar" = "Sync/bar"`},
+		{name: "the link to a's unit, which disabling removes", setup: func(t *testing.T, e *env) {
+			unit := "[Install]\nWantedBy=default.target\n"
+			must(t, os.WriteFile(filepath.Join(e.home, "x.service"), []byte(unit), 0o644))
+			link(".config/systemd/user/x.service", filepath.Join(e.home, "x.service"))(t, e)
+			must(t, os.Mkdir(filepath.Join(e.home, "Sync"), 0o755))
+			must(t, os.WriteFile(filepath.Join(e.home, "Sync/x.service"), []byte(unit), 0o644))
+		}, a: "[units]\nuser = [\"x.service\"]", links: `".config/systemd/user/x.service" = "Sync/x.service"`},
+		{name: "that link under another name of its directory", setup: func(t *testing.T, e *env) {
+			unit := "[Install]\nWantedBy=default.target\n"
+			must(t, os.Rename(filepath.Join(e.home, ".config"), filepath.Join(e.home, "dot")))
+			link(".config", "dot")(t, e)
+			must(t, os.WriteFile(filepath.Join(e.home, "x.service"), []byte(unit), 0o644))
+			link("dot/systemd/user/x.service", filepath.Join(e.home, "x.service"))(t, e)
+			must(t, os.Mkdir(filepath.Join(e.home, "Sync"), 0o755))
+			must(t, os.WriteFile(filepath.Join(e.home, "Sync/x.service"), []byte(unit), 0o644))
+		}, a: "[units]\nuser = [\"x.service\"]", links: `"dot/systemd/user/x.service" = "Sync/x.service"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.module("a", tc.a, tc.files)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+			e.module("b", "conflicts = [\"a\"]\nlinks = { "+tc.links+" }\n", nil)
+			must(t, e.run("on", "-y", "a"))
+			if tc.then != nil {
+				tc.then(t, e)
+			}
+			before := e.snapshot()
+
+			err := e.run("on", "-y", "b")
+			if tc.want == "" {
+				must(t, err)
+				must(t, e.run("plan"))
+				if !strings.Contains(e.out.String(), "Nothing to do.") {
+					t.Errorf("plan after on:\n%s", e.out.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if after := e.snapshot(); !maps.Equal(after, before) {
+				t.Errorf("files changed:\n%v\nwant\n%v", after, before)
+			}
+			if got := e.hostModules(); !slices.Equal(got, []string{"a"}) {
+				t.Errorf("host modules = %v, want a left alone", got)
+			}
+			if strings.Contains(tc.want, "files of a") {
+				must(t, e.run("off", "-y", "a"))
+			}
+			moved := filepath.Join(e.home, "moved")
+			must(t, os.Rename(filepath.Join(e.home, tc.move), moved))
+			must(t, e.run("on", "-y", "b"))
+			// What was moved is the user's own, never a's.
+			must(t, filepath.WalkDir(moved, func(p string, d iofs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				if data, err := os.ReadFile(p); err != nil || string(data) != "mine" {
+					t.Errorf("moved %s = %q, %v", p, data, err)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+// A directory that one departing layer created stays for the file that another
+// puts back into it.
+func TestHomeLinkOverADirectoryAFileComesBackInto(t *testing.T) {
+	e := newEnv(t)
+	e.module("a", "", map[string]string{"home/app/x": "a"})
+	e.module("c", "", map[string]string{"home/app/rc": "c"})
+	e.module("b", "conflicts = [\"a\", \"c\"]\nlinks = { \"app\" = \"Sync/app\" }\n", nil)
+	must(t, e.run("on", "-y", "a"))
+	must(t, os.WriteFile(filepath.Join(e.home, "app/rc"), []byte("mine"), 0o644))
+	must(t, e.run("on", "-y", "c"))
+	if err := e.run("on", "-y", "b"); err == nil || !strings.Contains(err.Error(), "module b links ~/app, a directory that has files of c in it") {
+		t.Fatalf("on b = %v", err)
+	}
+	if got := e.state(false).Modules; !slices.Equal(got, []string{"a", "c"}) {
+		t.Errorf("layers = %v, want them left alone", got)
+	}
+}
+
+// A home directory that moved, with a link left in its place, still holds a's
+// file under the old name.
+func TestHomeLinkAfterTheHomeMoved(t *testing.T) {
+	e := newEnv(t)
+	e.module("a", "", map[string]string{"home/foo": "a"})
+	e.module("b", "conflicts = [\"a\"]\nlinks = { \"foo\" = \"Sync/foo\" }\n", nil)
+	must(t, e.run("on", "-y", "a"))
+	old := e.home
+	e.home = filepath.Join(e.root, "home/new")
+	must(t, os.Rename(old, e.home))
+	must(t, os.Symlink(e.home, old))
+	t.Setenv("HOME", e.home)
+	must(t, e.run("on", "-y", "b"))
+}
+
+// What the refusal says to do works for a module that is on already too, and
+// where a's file is a copy, which stays when its backup is gone.
+func TestHomeLinkInTheWayOfAStayingModule(t *testing.T) {
+	for _, p := range []string{"foo", ".config/systemd/user/x.service"} {
+		t.Run(p, func(t *testing.T) {
+			e := newEnv(t)
+			host := filepath.Join(e.home, p)
+			must(t, os.WriteFile(host, []byte("mine"), 0o644))
+			e.module("a", "", map[string]string{"home/" + p: "a"})
+			e.module("b", "", nil)
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.run("on", "-y", "b"))
+			e.module("b", fmt.Sprintf("links = { %q = \"Sync/x\" }\n", p), nil)
+
+			if err := e.run("off", "-y", "a"); err == nil || !strings.Contains(err.Error(), "turning a off puts ~/"+p+" back") {
+				t.Fatalf("off a = %v", err)
+			}
+			backup := filepath.Join(filepath.Dir(host), ".arcus", filepath.Base(p), "orig")
+			must(t, os.Rename(backup, filepath.Join(e.home, "moved")))
+			err := e.run("off", "-y", "a")
+			if p != "foo" {
+				if err == nil || !strings.Contains(err.Error(), "which already exists") {
+					t.Fatalf("off a with the copy still there = %v", err)
+				}
+				must(t, os.Remove(host))
+				err = e.run("off", "-y", "a")
+			}
+			must(t, err)
+			if got, err := os.Readlink(host); err != nil || got != filepath.Join(e.home, "Sync/x") {
+				t.Errorf("link = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// Of two layers that go, the lowest has the file that comes back, if any.
+func TestHomeLinkUnderTwoLayersGoing(t *testing.T) {
+	for _, replaced := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replaced=%v", replaced), func(t *testing.T) {
+			e := newEnv(t)
+			if replaced {
+				must(t, os.WriteFile(filepath.Join(e.home, "foo"), []byte("mine"), 0o644))
+			}
+			e.module("a", "", map[string]string{"home/foo": "a"})
+			e.module("c", "", map[string]string{"home/foo": "c"})
+			e.module("b", "conflicts = [\"a\", \"c\"]\nlinks = { \"foo\" = \"Sync/foo\" }\n", nil)
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.run("on", "-y", "c"))
+
+			err := e.run("on", "-y", "b")
+			if !replaced {
+				must(t, err)
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "turning a off puts ~/foo back") {
+				t.Fatalf("on b = %v", err)
+			}
+			if got := e.state(false).Modules; !slices.Equal(got, []string{"a", "c"}) {
+				t.Errorf("layers = %v, want them left alone", got)
+			}
+		})
+	}
 }
 
 // Turning on a module that conflicts with one the host file lists swaps

@@ -1785,7 +1785,7 @@ func (a *app) link(name string) error {
 		if dest, rerr := os.Readlink(host); rerr == nil && dest == want {
 			return nil
 		}
-		return fmt.Errorf("~/%s already exists and isn't a link to ~/%s: move it away, then apply again", p, target)
+		return fmt.Errorf("~/%s already exists and isn't a link to ~/%s: move it away, then run the command again", p, target)
 	} else if !errors.Is(err, iofs.ErrNotExist) {
 		return err
 	}

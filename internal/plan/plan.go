@@ -431,8 +431,16 @@ func User(in Input, h Half) ([]Step, error) {
 			}
 		}
 	}
+	images := appImageRemovals(in, h)
+	rmdirs := removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)
+	freed := slices.Clone(unlinked)
+	for _, s := range slices.Concat(images, rmdirs) {
+		for _, n := range s.Names {
+			freed = append(freed, filepath.Join(h.Layer.Target, n))
+		}
+	}
 	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
-	if err := checkHomeLinks(in, h, links); err != nil {
+	if err := checkHomeLinks(in, h, links, freed); err != nil {
 		return nil, err
 	}
 	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)
@@ -446,17 +454,17 @@ func User(in Input, h Half) ([]Step, error) {
 	steps = append(steps, layers.off...)
 	// After the layers, so a directory that held only deployed files is empty.
 	steps = append(steps, unlinks...)
-	steps = append(steps, appImageRemovals(in, h)...)
-	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)...)
+	steps = append(steps, images...)
+	steps = append(steps, rmdirs...)
 	steps = append(steps, packageRemovals(in, h, AURRemove, state.AUR)...)
 	steps = append(steps, additions(in, h.State, Install, AURInstall, state.AUR, h.Installed)...)
 	steps = append(steps, mkdirs...)
 	steps = append(steps, links...)
-	images, err := appImageAdditions(in, h, unlinked)
+	downloads, err := appImageAdditions(in, h, unlinked)
 	if err != nil {
 		return nil, err
 	}
-	steps = append(steps, images...)
+	steps = append(steps, downloads...)
 	steps = append(steps, layers.on...)
 	steps = append(steps, additions(in, h.State, Enable, UserSetup, state.UserUnits, h.Units)...)
 	return steps, nil
@@ -482,12 +490,14 @@ func checkHomeDirs(h Half, dirs []Step) error {
 
 // checkHomeLinks refuses links being created or adopted when they land inside
 // arcus's own data or collide with a desired module's home/ tree or what any
-// ledger records once this run has turned layers off. Only the link path is
-// checked, never its target.
-func checkHomeLinks(in Input, h Half, links []Step) error {
+// ledger records once this run has turned layers off, and links being created
+// where something else is by then. freed lists what the run removes besides
+// layers. Only the link path is checked, never its target.
+func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
 	}
+	h.Layer = h.Layer.Snapshot()
 	off := map[string]bool{}
 	for _, name := range h.State.Modules {
 		if !slices.Contains(in.Desired, name) {
@@ -499,7 +509,7 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 			continue
 		}
 		for _, n := range s.Names {
-			p, _, ok := module.SplitLink(n)
+			p, target, ok := module.SplitLink(n)
 			if !ok {
 				continue
 			}
@@ -529,6 +539,21 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 					verb, pronoun = "have", "them"
 				}
 				return fmt.Errorf("module %s links ~/%s, but %s still %s files deployed there; apply once without the link (or turn %s off), then add it back", s.Module, p, strings.Join(mods, ", "), verb, pronoun)
+			}
+			if s.Op == Adopt {
+				continue
+			}
+			e, by, err := h.Layer.InTheWay(host, filepath.Join(h.Layer.Target, target), h.State.Modules, off, freed)
+			switch {
+			case err != nil:
+				return fmt.Errorf("module %s links ~/%s: %w", s.Module, p, err)
+			case e.Backup != "":
+				rel := func(path string) string { return strings.TrimPrefix(path, h.Layer.Target+"/") }
+				return fmt.Errorf("module %s links ~/%s, but turning %s off puts ~/%s back: move ~/%s away, then run the command again", s.Module, p, by, rel(e.Host), rel(e.Backup))
+			case by != "":
+				return fmt.Errorf("module %s links ~/%s, a directory that has files of %s in it: apply once without the link (or turn %s off), move ~/%s away, then add it back", s.Module, p, by, by, p)
+			case e.Host != "":
+				return fmt.Errorf("module %s links ~/%s, which already exists and isn't a link to ~/%s: move it away, then run the command again", s.Module, p, target)
 			}
 		}
 	}

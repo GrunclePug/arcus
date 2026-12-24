@@ -316,6 +316,19 @@ func TestAppImageReplacesAHomeLink(t *testing.T) {
 	}
 }
 
+// And the other way round: the AppImage goes before the link is made.
+func TestHomeLinkReplacesAnAppImage(t *testing.T) {
+	e := newEnv(t)
+	r := e.serveAppImages(map[string]string{"/app": "app"})
+	e.appImageModule(r, "/app", "app", "")
+	must(t, e.run("on", "-y", "desk"))
+	e.module("desk", "links = { \"Applications/app.AppImage\" = \"Sync/app\" }\n", nil)
+	must(t, e.run("apply", "-y"))
+	if got, err := os.Readlink(filepath.Join(e.home, appRel)); err != nil || got != filepath.Join(e.home, "Sync/app") {
+		t.Errorf("after apply: %q, %v", got, err)
+	}
+}
+
 // Off never stops on a file it can't remove: it says so, keeps the file,
 // and forgets the record.
 func TestAppImageOffWhenTheRemoveFails(t *testing.T) {
