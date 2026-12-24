@@ -453,12 +453,9 @@ func User(in Input, h Half) ([]Step, error) {
 			freed = append(freed, filepath.Join(h.Layer.Target, n))
 		}
 	}
-	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
-	if err := checkHomeLinks(in, h, links, freed); err != nil {
-		return nil, err
-	}
 	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)
-	if err := checkHomeDirs(h, mkdirs); err != nil {
+	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
+	if err := checkHomeSteps(in, h, mkdirs, links, freed); err != nil {
 		return nil, err
 	}
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
@@ -504,42 +501,20 @@ func unitsLeft(h Half, layers layerPlan, packagesGo bool) map[string]bool {
 	return left
 }
 
-// checkHomeDirs refuses directories being created or adopted inside arcus's own data.
-func checkHomeDirs(h Half, dirs []Step) error {
-	if len(dirs) == 0 || h.Layer == nil {
-		return nil
-	}
-	for _, s := range dirs {
-		if s.Op != Mkdir && s.Op != Adopt {
-			continue
-		}
-		for _, d := range s.Names {
-			if h.Layer.OwnData(filepath.Join(h.Layer.Target, d)) {
-				return fmt.Errorf("module %s dir ~/%s: refusing to place a directory inside arcus's own data", s.Module, d)
-			}
-		}
-	}
-	return nil
-}
-
-// checkHomeLinks refuses links being created or adopted when they land inside
-// arcus's own data or collide with another desired module's link or home/ tree
-// or with what any ledger records once this run has turned layers off, and
-// links being created where something else is by then. freed lists what the run
-// removes besides layers. Only link paths can collide, never their targets.
-func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
-	if len(links) == 0 || h.Layer == nil {
+// checkHomeSteps checks the directories and links being created or adopted, in
+// the order they are made. freed lists what the run removes besides layers.
+func checkHomeSteps(in Input, h Half, mkdirs, links []Step, freed []string) error {
+	if len(mkdirs)+len(links) == 0 || h.Layer == nil {
 		return nil
 	}
 	h.Layer = h.Layer.Snapshot()
 	off := map[string]bool{}
-	for _, name := range h.State.Modules {
-		if !slices.Contains(in.Desired, name) {
-			off[name] = true
-		}
-	}
 	gone := slices.Clone(freed)
-	for name := range off {
+	for _, name := range h.State.Modules {
+		if slices.Contains(in.Desired, name) {
+			continue
+		}
+		off[name] = true
 		l, err := h.Layer.LoadLedger(name)
 		if err != nil {
 			return err
@@ -550,7 +525,96 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			}
 		}
 	}
+	later := h.Layer.Later(gone)
 	declares := in.Declares(state.HomeLinks)
+	for _, m := range in.Desired {
+		for _, n := range declares[m] {
+			if p, target, ok := module.SplitLink(n); ok && h.Links[n] {
+				later.Link(filepath.Join(h.Layer.Target, p), filepath.Join(h.Layer.Target, target), linkOf(m, p, target))
+			}
+		}
+	}
+	if err := checkHomeDirs(in, h, mkdirs, off, later); err != nil {
+		return err
+	}
+	return checkHomeLinks(in, h, links, freed, gone, off, later)
+}
+
+func dirOf(mod, dir string) string { return fmt.Sprintf("module %s lists ~/%s in dirs", mod, dir) }
+
+func linkOf(mod, p, target string) string {
+	return fmt.Sprintf("module %s links ~/%s to ~/%s", mod, p, target)
+}
+
+// makeDir makes a directory in later for what by describes, or says why the run
+// couldn't and what to change.
+func makeDir(h Half, dir, by string, off map[string]bool, later *layer.Later) error {
+	at, what := later.Mkdir(dir, by)
+	switch {
+	case at == "":
+		return nil
+	case what != "":
+		return fmt.Errorf("%s, but %s, which isn't a directory: make it one, or drop one of the two", by, what)
+	}
+	// Only a directory gets here with a file of a module that stays, which has
+	// dropped it: checkHomeLinks refuses a link there first.
+	mods, err := h.Layer.LedgerCollisions(at, h.State.Modules, off)
+	if err != nil {
+		return err
+	}
+	if len(mods) > 0 {
+		return fmt.Errorf("%s, but %s is still deployed by %s: apply once without the directory, then add it back", by, tilde(h, at), strings.Join(mods, ", "))
+	}
+	return fmt.Errorf("%s, but %s is neither a directory nor a link to one: move it away, then run the command again", by, tilde(h, at))
+}
+
+// tilde writes a path in $HOME with ~.
+func tilde(h Half, path string) string {
+	if rest, ok := strings.CutPrefix(path, h.Layer.Target+"/"); ok {
+		return "~/" + rest
+	}
+	return path
+}
+
+// checkHomeDirs refuses directories being created or adopted inside arcus's own
+// data, and those being created that can't be, or that would be in the way of a
+// desired module's file. It makes them in later.
+func checkHomeDirs(in Input, h Half, dirs []Step, off map[string]bool, later *layer.Later) error {
+	for _, s := range dirs {
+		if s.Op != Mkdir && s.Op != Adopt {
+			continue
+		}
+		for _, d := range s.Names {
+			host := filepath.Join(h.Layer.Target, d)
+			if h.Layer.OwnData(host) {
+				return fmt.Errorf("module %s dir ~/%s: refusing to place a directory inside arcus's own data", s.Module, d)
+			}
+			if s.Op == Adopt {
+				continue
+			}
+			for _, m := range in.Desired {
+				for p := d; p != "."; p = filepath.Dir(p) {
+					if info, err := os.Stat(filepath.Join(in.Modules[m].Dir, "home", p)); err == nil && !info.IsDir() {
+						return fmt.Errorf("%s, but module %s deploys the file ~/%s from its home/; drop one of the two", dirOf(s.Module, d), m, p)
+					}
+				}
+			}
+			if err := makeDir(h, host, dirOf(s.Module, d), off, later); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkHomeLinks refuses links being created or adopted when they land inside
+// arcus's own data or collide with another desired module's link or home/ tree
+// or with what any ledger records once the layers in off are gone, and links
+// being created where something else is by then, or below something that isn't a
+// directory. It makes them in later. Only link paths can collide, never their
+// targets.
+func checkHomeLinks(in Input, h Half, links []Step, freed, gone []string, off map[string]bool, later *layer.Later) error {
+	declares, dirs := in.Declares(state.HomeLinks), in.Declares(state.HomeDirs)
 	for _, s := range links {
 		if s.Op != Link && s.Op != Adopt {
 			continue
@@ -604,15 +668,34 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			if s.Op == Adopt {
 				continue
 			}
-			e, by, err := h.Layer.InTheWay(host, filepath.Join(h.Layer.Target, target), h.State.Modules, off, freed)
-			switch {
-			case err != nil:
+			by, to := linkOf(s.Module, p, target), filepath.Join(h.Layer.Target, target)
+			if err := makeDir(h, filepath.Dir(host), by, off, later); err != nil {
+				return err
+			}
+			if at, what := later.Link(host, to, by); what != "" {
+				return fmt.Errorf("%s, but %s; drop one of the two", by, what)
+			} else if at != "" {
+				return fmt.Errorf("%s, but there is something at %s already: move it away, then run the command again", by, tilde(h, at))
+			}
+			e, of, err := h.Layer.InTheWay(host, to, h.State.Modules, off, freed)
+			if err != nil {
 				return fmt.Errorf("module %s links ~/%s: %w", s.Module, p, err)
+			}
+			if e.Host != "" {
+				// Moving away a directory that a module lists would only bring it back.
+				for _, m := range in.Desired {
+					for _, d := range dirs[m] {
+						if h.Layer.Inside(filepath.Join(h.Layer.Target, d), host, gone) {
+							return fmt.Errorf("%s, but %s; drop one of the two", by, dirOf(m, d))
+						}
+					}
+				}
+			}
+			switch {
 			case e.Backup != "":
-				rel := func(path string) string { return strings.TrimPrefix(path, h.Layer.Target+"/") }
-				return fmt.Errorf("module %s links ~/%s, but turning %s off puts ~/%s back: move ~/%s away, then run the command again", s.Module, p, by, rel(e.Host), rel(e.Backup))
-			case by != "":
-				return fmt.Errorf("module %s links ~/%s, a directory that has files of %s in it: apply once without the link (or turn %s off), move ~/%s away, then add it back", s.Module, p, by, by, p)
+				return fmt.Errorf("module %s links ~/%s, but turning %s off puts %s back: move %s away, then run the command again", s.Module, p, of, tilde(h, e.Host), tilde(h, e.Backup))
+			case of != "":
+				return fmt.Errorf("module %s links ~/%s, a directory that has files of %s in it: apply once without the link (or turn %s off), move ~/%s away, then add it back", s.Module, p, of, of, p)
 			case e.Host != "":
 				return fmt.Errorf("module %s links ~/%s, which already exists and isn't a link to ~/%s: move it away, then run the command again", s.Module, p, target)
 			}

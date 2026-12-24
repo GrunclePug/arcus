@@ -1956,7 +1956,7 @@ func TestHomeLinkInTheWay(t *testing.T) {
 		{name: "a directory", setup: file("foo/x"), links: `"foo" = "Sync/foo"`,
 			want: "module b links ~/foo, which already exists", move: "foo"},
 		{name: "a file above", setup: file("foo"), links: `"foo/bar" = "Sync/bar"`,
-			want: "not a directory", move: "foo"},
+			want: "module b links ~/foo/bar to ~/Sync/bar, but ~/foo is neither a directory nor a link to one: move it away", move: "foo"},
 		{name: "a user's file in a directory a created", files: map[string]string{"home/app/rc": "a"}, then: file("app/data"), links: `"app/data" = "Sync/data"`,
 			want: "module b links ~/app/data, which already exists", move: "app/data"},
 		{name: "a user's file in a directory a lists", a: `dirs = ["app"]`, then: file("app/data"), links: `"app/data" = "Sync/data"`,
@@ -2110,6 +2110,138 @@ func TestHomeLinksOfTwoModules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// arcus makes the directories of all modules first, then the links one by one. The
+// plan refuses what can't be made in that order, and leaves alone what can.
+func TestHomeDirsAndLinks(t *testing.T) {
+	mkdir := func(p string) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) { must(t, os.MkdirAll(filepath.Join(e.home, p), 0o755)) }
+	}
+	link := func(p, target string) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) {
+			must(t, os.Symlink(filepath.Join(e.home, target), filepath.Join(e.home, p)))
+		}
+	}
+	file := func(p string) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) {
+			must(t, os.WriteFile(filepath.Join(e.home, p), []byte("mine"), 0o644))
+		}
+	}
+	both := func(a, b func(*testing.T, *env)) func(*testing.T, *env) {
+		return func(t *testing.T, e *env) { a(t, e); b(t, e) }
+	}
+	alias := both(mkdir("real"), link("alias", "real"))
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *env)
+		old   string            // a module that b swaps out
+		a, b  string            // b requires a
+		files map[string]string // b's files
+		want  string            // the refusal, or "" if they go together
+	}{
+		{name: "a directory at a link", a: `dirs = [".x"]`, b: `links = { ".x" = "S/b" }`,
+			want: "module b links ~/.x to ~/S/b, but module a lists ~/.x in dirs; drop one of the two"},
+		{name: "a directory in a link", setup: mkdir("S/b"), a: `dirs = [".x/y"]`, b: `links = { ".x" = "S/b" }`,
+			want: "module b links ~/.x to ~/S/b, but module a lists ~/.x/y in dirs; drop one of the two"},
+		{name: "a directory at a link of its module", b: "dirs = [\".x\"]\nlinks = { \".x\" = \"S/b\" }",
+			want: "module b links ~/.x to ~/S/b, but module b lists ~/.x in dirs; drop one of the two"},
+		{name: "a directory that is there, at a link", setup: mkdir(".x"), a: `dirs = [".x"]`, b: `links = { ".x" = "S/b" }`,
+			want: "module b links ~/.x to ~/S/b, but module a lists ~/.x in dirs; drop one of the two"},
+		{name: "a directory in a link that leads nowhere", setup: link(".x", "S/b"), a: `dirs = [".x/y"]`, b: `links = { ".x" = "S/b" }`,
+			want: "module a lists ~/.x/y in dirs, but module b links ~/.x to ~/S/b, which isn't a directory: make it one, or drop one of the two"},
+		{name: "a directory that is there, in a link", setup: mkdir(".x/y"), a: `dirs = [".x/y"]`, b: `links = { ".x" = "S/b" }`,
+			want: "module b links ~/.x to ~/S/b, but module a lists ~/.x/y in dirs; drop one of the two"},
+		{name: "a directory at a file in a directory that would go if empty", setup: both(mkdir(".x"), file(".x/y")), old: `dirs = [".x"]`, b: `dirs = [".x/y"]`,
+			want: "module b lists ~/.x/y in dirs, but ~/.x/y is neither a directory nor a link to one: move it away"},
+		{name: "a directory at a file", setup: file(".x"), b: `dirs = [".x"]`,
+			want: "module b lists ~/.x in dirs, but ~/.x is neither a directory nor a link to one: move it away"},
+		{name: "a directory in a link of the user's that leads nowhere", setup: link("Pictures", "nowhere"), b: `dirs = ["Pictures/Shots"]`,
+			want: "module b lists ~/Pictures/Shots in dirs, but ~/Pictures is neither a directory nor a link to one: move it away"},
+		{name: "a link in a link of the user's that leads nowhere", setup: link("Pictures", "nowhere"), b: `links = { "Pictures/Shots" = "S/b" }`,
+			want: "module b links ~/Pictures/Shots to ~/S/b, but ~/Pictures is neither a directory nor a link to one: move it away"},
+		{name: "a directory below a module's file", a: `dirs = [".x/y"]`, files: map[string]string{"home/.x": "b"},
+			want: "module a lists ~/.x/y in dirs, but module b deploys the file ~/.x from its home/; drop one of the two"},
+		{name: "a link in a link", b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`,
+			want: "module b links ~/.x/y to ~/S/b, but module b links ~/.x to ~/S/a, which isn't a directory: make it one, or drop one of the two"},
+		{name: "a link in a link that is there", setup: link(".x", "S/a"), b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`,
+			want: "module b links ~/.x/y to ~/S/b, but module b links ~/.x to ~/S/a, which isn't a directory"},
+		{name: "a link in a link made after it", setup: both(alias, mkdir("S/b")), b: `links = { "alias/x/y" = "S/a", "real/x" = "S/b" }`,
+			want: "module b links ~/real/x to ~/S/b, but module b links ~/alias/x/y to ~/S/a; drop one of the two"},
+		{name: "a link in a link to a directory that has something there", setup: mkdir("S/a/y"), b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`,
+			want: "module b links ~/.x/y to ~/S/b, but there is something at ~/S/a/y already: move it away"},
+		{name: "a link in a link that replaces another, to a directory that has something there", setup: both(mkdir("S/old/y"), mkdir("S/a/y")), old: `links = { ".x" = "S/old" }`, b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`,
+			want: "module b links ~/.x/y to ~/S/b, but there is something at ~/S/a/y already: move it away"},
+		{name: "two names of a path", setup: alias, b: `links = { "alias/x" = "S/a", "real/x" = "S/b" }`,
+			want: "module b links ~/real/x to ~/S/b, but module b links ~/alias/x to ~/S/a; drop one of the two"},
+
+		{name: "a directory above a link", a: `dirs = [".x"]`, b: `links = { ".x/y" = "S/b" }`},
+		{name: "a directory at a link that is there", setup: both(mkdir("S/b"), link(".x", "S/b")), a: `dirs = [".x"]`, b: `links = { ".x" = "S/b" }`},
+		{name: "a directory in a link that is there", setup: both(mkdir("S/b"), link(".x", "S/b")), a: `dirs = [".x/y"]`, b: `links = { ".x" = "S/b" }`},
+		{name: "a directory in a link whose target is listed", setup: link(".x", "S/b"), a: `dirs = ["S/b", ".x/y"]`, b: `links = { ".x" = "S/b" }`},
+		{name: "a directory at a link that goes", old: `links = { ".x" = "S/old" }`, b: `dirs = [".x"]`},
+		{name: "a directory below a file in a link that goes", setup: both(mkdir("S/old"), file("S/old/y")), old: `links = { ".x" = "S/old" }`, b: `dirs = [".x/y/z"]`},
+		{name: "a link in a link to a directory", setup: mkdir("S/a"), b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`},
+		{name: "a directory at a link that goes, in another that goes", setup: mkdir("S/a"), old: `links = { ".x" = "S/a", ".x/y" = "S/b" }`, b: `dirs = [".x/y"]`},
+		{name: "a directory at a link that another replaces", setup: both(mkdir("S/old"), mkdir("S/b")), old: `links = { ".x" = "S/old" }`, a: `dirs = [".x"]`, b: `links = { ".x" = "S/b" }`},
+		{name: "a link in a link to a directory with a link that goes", setup: mkdir("S/a"), old: `links = { "S/a/y" = "S/old" }`, b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`},
+		{name: "a link in a link to a directory that has it", setup: both(mkdir("S/a"), link("S/a/y", "S/b")), b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`},
+		{name: "a link in a link to a listed directory", a: `dirs = ["S/a/z"]`, b: `links = { ".x" = "S/a", ".x/y" = "S/b" }`},
+		{name: "a link in a link to one of its links", setup: mkdir("S/a/z"), b: `links = { ".w" = "S/a", ".x" = ".w/z", ".x/y" = "S/b" }`},
+		{name: "a link in a link to a directory made for another", b: `links = { ".w/z" = "S/a", ".x" = ".w", ".x/y" = "S/b" }`},
+		{name: "two names of a path, one target", setup: alias, b: `links = { "alias/x" = "S/a", "real/x" = "S/a" }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+			e.module("old", tc.old, nil)
+			e.module("a", tc.a, map[string]string{"system/etc/a.conf": "a"})
+			e.module("b", "requires = [\"a\"]\nconflicts = [\"old\"]\n"+tc.b, tc.files)
+			must(t, e.run("on", "-y", "old"))
+			before := e.snapshot()
+
+			err := e.run("on", "-y", "b")
+			if tc.want == "" {
+				must(t, err)
+				// A listed directory that a new link leads to is recorded only now.
+				must(t, e.run("apply", "-y"))
+				must(t, e.run("plan"))
+				if !strings.Contains(e.out.String(), "Nothing to do.") {
+					t.Errorf("plan after on:\n%s", e.out.String())
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("on b = %v, want %q", err, tc.want)
+			}
+			if after := e.snapshot(); !maps.Equal(after, before) {
+				t.Errorf("files changed:\n%v\nwant\n%v", after, before)
+			}
+		})
+	}
+}
+
+// A module that drops a file for a directory at its path takes two applies, as for
+// a link.
+func TestHomeDirForDroppedFile(t *testing.T) {
+	e := newEnv(t)
+	dir := e.module("a", "", map[string]string{"home/.x": "a", "home/.y": "a"})
+	must(t, e.run("on", "-y", "a"))
+	must(t, os.Remove(filepath.Join(dir, "home/.x")))
+	e.module("a", `dirs = [".x/z"]`, nil)
+	before := e.snapshot()
+	if err := e.run("apply", "-y"); err == nil || err.Error() != "module a lists ~/.x/z in dirs, but ~/.x is still deployed by a: apply once without the directory, then add it back" {
+		t.Fatalf("apply = %v", err)
+	}
+	if after := e.snapshot(); !maps.Equal(after, before) {
+		t.Errorf("files changed:\n%v\nwant\n%v", after, before)
+	}
+	e.module("a", "", nil)
+	must(t, e.run("apply", "-y"))
+	e.module("a", `dirs = [".x/z"]`, nil)
+	must(t, e.run("apply", "-y"))
 }
 
 // A symlink that goes in the same run no longer leads its path elsewhere, so what
