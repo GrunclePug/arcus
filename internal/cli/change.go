@@ -308,7 +308,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		return err
 	}
 	var notes []string
-	steps, err := a.plan(in, func(n string) { notes = append(notes, n) })
+	steps, err := a.plan(in, o.force, func(n string) { notes = append(notes, n) })
 	if err != nil {
 		return err
 	}
@@ -639,33 +639,37 @@ func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, ind
 	return direct, indirectAll, indirectAny, nil
 }
 
-// situation loads a half's state and queries what its plan depends on. When
-// aurRemoved is set (system half during planning before AURRemove runs), those
-// direct AUR removals are projected out of Installed and RequiredBy so the
-// planned Packages steps match what root sees after AURRemove.
-func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (plan.Half, error) {
+// situation loads a half's state and queries what its plan depends on.
+func (a *app) situation(in plan.Input, h *half) (plan.Half, error) {
 	st, err := h.loadState()
 	if err != nil {
 		return plan.Half{}, err
 	}
 	s := plan.Half{State: st, Layer: h.layer}
+	records := []*state.State{st}
+	if h.name == "system" && in.Supports(state.AUR) {
+		if s.User, err = a.userHalf().loadState(); err != nil {
+			return plan.Half{}, err
+		}
+		records = append(records, s.User)
+	}
 	// Each query runs only if one of its kinds is declared or owned.
-	// System includes AUR so adoptInfo sees installed AUR packages even
-	// when no pacman or own-build packages are declared or owned.
+	// System includes AUR, whose packages root marks before the user half
+	// takes them over or removes others.
 	type query struct {
 		kinds []string
 		into  *map[string]bool
 	}
 	queries := []query{{[]string{state.AUR}, &s.Installed},
 		{[]string{state.HomeDirs}, &s.Dirs}, {[]string{state.HomeLinks}, &s.Links}}
-	leavingKinds := []string{state.AUR}
 	if h.name == "system" {
-		leavingKinds = []string{state.Pacman, state.Local}
 		queries = []query{{[]string{in.RepositoryKind(), state.Local, state.AUR}, &s.Installed},
 			{[]string{state.Groups}, &s.Groups}}
 	}
 	for _, q := range queries {
-		if !slices.ContainsFunc(q.kinds, func(k string) bool { return needs(in, st, k) }) {
+		if !slices.ContainsFunc(q.kinds, func(k string) bool {
+			return slices.ContainsFunc(records, func(st *state.State) bool { return needs(in, st, k) })
+		}) {
 			continue
 		}
 		m, err := a.present(q.kinds[0])
@@ -709,23 +713,14 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 		}
 		maps.Copy(removalUnits, s.UnitIndirect)
 	}
-	for n := range aurRemoved {
-		delete(s.Installed, n)
-	}
-	// What depends on the packages this plan would remove, so those that
-	// other packages still need can stay.
-	var leaving []string
-	for _, k := range leavingKinds {
-		leaving = append(leaving, in.Removals(st, k, s.Installed)...)
-	}
-	if len(leaving) > 0 {
-		if s.RequiredBy, err = system.RequiredBy(leaving); err != nil {
+	// What needs the packages this plan removes, and what goes along.
+	if slices.ContainsFunc(records, func(st *state.State) bool {
+		return slices.ContainsFunc([]string{state.Pacman, state.AUR, state.Local}, func(k string) bool {
+			return len(in.Removals(st, k, s.Installed)) > 0
+		})
+	}) {
+		if s.Packages, err = system.Info("-Qi"); err != nil {
 			return plan.Half{}, err
-		}
-		if len(aurRemoved) > 0 {
-			for pkg, by := range s.RequiredBy {
-				s.RequiredBy[pkg] = slices.DeleteFunc(by, func(n string) bool { return aurRemoved[n] })
-			}
 		}
 	}
 	if h.name == "system" {
@@ -831,24 +826,9 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, direc
 	return nil
 }
 
-// adoptInfo reads what marking the packages to take over needs: the user
-// half's state, when a module lists an AUR or own-build package that is
-// installed, then which packages are explicitly installed, when anything is
+// adoptInfo queries which packages are explicitly installed, when anything is
 // taken over or moving across own builds.
 func (a *app) adoptInfo(in plan.Input, s *plan.Half) error {
-loadUser:
-	for _, kind := range []string{state.AUR, state.Local} {
-		for _, names := range in.Declares(kind) {
-			if slices.ContainsFunc(names, func(n string) bool { return s.Installed[n] }) {
-				st, err := a.userHalf().loadState()
-				if err != nil {
-					return err
-				}
-				s.User = st
-				break loadUser
-			}
-		}
-	}
 	if len(plan.Adopted(in, *s)) == 0 {
 		return nil
 	}
@@ -862,9 +842,10 @@ loadUser:
 // SystemTeardown or SystemSetup, conflict queries are skipped because those
 // stages never emit RemoveConflicting. Own-build conflict checks are deferred
 // to per-batch planning (plan.Local, and LocalPackages replans when batch
-// names the batch to install).
-func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []string, aurRemoved map[string]bool) (plan.Half, []plan.Step, error) {
-	sit, err := a.situation(in, h, aurRemoved)
+// names the batch to install). usr are the user half's steps, while planning
+// both: the AUR packages they remove are gone by the time others conflict.
+func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []string, usr []plan.Step) (plan.Half, []plan.Step, error) {
+	sit, err := a.situation(in, h)
 	if err != nil {
 		return sit, nil, err
 	}
@@ -912,23 +893,31 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	if len(repo) == 0 && len(local) == 0 {
 		return sit, steps, nil
 	}
-	if sit.Packages, err = system.Info("-Qi"); err != nil {
-		return sit, nil, err
-	}
-	if len(aurRemoved) > 0 {
-		for n := range aurRemoved {
-			delete(sit.Packages, n)
+	if sit.Packages == nil {
+		if sit.Packages, err = system.Info("-Qi"); err != nil {
+			return sit, nil, err
 		}
-		for q, p := range sit.Packages {
-			if len(p.RequiredBy) > 0 {
-				p.RequiredBy = slices.DeleteFunc(p.RequiredBy, func(n string) bool { return aurRemoved[n] })
-				sit.Packages[q] = p
+	}
+	for _, s := range usr {
+		if s.Stage == plan.AURRemove && s.Op == plan.Remove {
+			for _, n := range s.Names {
+				delete(sit.Packages, n)
 			}
 		}
 	}
 	sit.Incoming = map[string]system.Package{}
 	if len(repo) > 0 {
-		if sit.Incoming, err = system.Info("-Si", repo...); err != nil {
+		// An own build can also conflict with what pacman installs along. pacman
+		// resolves that on the system as it is, with the packages that this run
+		// removes first: plan.Local adds those that come back, and if one makes
+		// pacman fail, the plan does without, as the install may still work.
+		if len(local) > 0 {
+			sit.Incoming, err = system.Resolve(repo)
+		}
+		if len(local) == 0 || err != nil {
+			sit.Incoming, err = system.Info("-Si", repo...)
+		}
+		if err != nil {
 			return sit, nil, err
 		}
 	}
@@ -999,13 +988,14 @@ func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 }
 
 // plan computes the steps of both halves. The system half is read without a
-// lock; root re-plans under the exclusive system lock before acting. note, if
-// not nil, receives what the user plan leaves alone that is worth saying,
-// as plan.Half.Note describes.
-func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
-	sh := a.systemHalf()
+// lock; root re-plans under the exclusive system lock before acting. It refuses
+// if a layer can't go off, which files edited since only do without force. note,
+// if not nil, receives what the user plan leaves alone that is worth saying, as
+// plan.Half.Note describes.
+func (a *app) plan(in plan.Input, force bool, note func(string)) ([]plan.Step, error) {
+	uh, sh := a.userHalf(), a.systemHalf()
 
-	us, err := a.situation(in, a.userHalf(), nil)
+	us, err := a.situation(in, uh)
 	if err != nil {
 		return nil, err
 	}
@@ -1014,12 +1004,38 @@ func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	sit, sys, err := a.systemPlan(in, sh, 0, nil, aurRemovedFrom(usr))
+	sit, sys, err := a.systemPlan(in, sh, 0, nil, usr)
 	if err != nil {
+		return nil, err
+	}
+	// Both halves at once, as -f is for both.
+	if err := errors.Join(
+		uh.layer.PreviewTeardown(layersOff(usr, us.State.Modules), us.State.Modules, force),
+		sh.layer.PreviewTeardown(layersOff(sys, sit.State.Modules), sit.State.Modules, force),
+	); err != nil {
 		return nil, err
 	}
 	steps := plan.Merge(sys, usr)
 	return plan.Local(in, sit, steps)
+}
+
+// layersOff returns the layers of stack that steps of one half take off, in
+// that order.
+func layersOff(steps []plan.Step, stack []string) []string {
+	var off []string
+	for _, s := range steps {
+		switch s.Op {
+		case plan.LayerOff:
+			off = append(off, s.Module)
+		case plan.Restack:
+			for _, name := range slices.Backward(stack[max(slices.Index(stack, s.Module), 0):]) {
+				if !slices.Contains(off, name) {
+					off = append(off, name)
+				}
+			}
+		}
+	}
+	return off
 }
 
 // missingHostPackagesNote returns a compact one-line note when a module lists
@@ -1054,23 +1070,6 @@ func missingHostPackagesNote(m *module.Module, kind string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s: no Arch packages (lists %s)", m.Name, strings.Join(other, ", "))
-}
-
-// aurRemovedFrom returns the AUR packages the user plan will uninstall
-// (excluding Kept), so systemPlan sees the system as AURRemove leaves it.
-func aurRemovedFrom(steps []plan.Step) map[string]bool {
-	var removed map[string]bool
-	for _, s := range steps {
-		if s.Stage == plan.AURRemove && s.Op == plan.Remove && len(s.Names) > 0 {
-			if removed == nil {
-				removed = make(map[string]bool, len(s.Names))
-			}
-			for _, n := range s.Names {
-				removed[n] = true
-			}
-		}
-	}
-	return removed
 }
 
 func (a *app) printPlan(steps []plan.Step) {
@@ -1192,6 +1191,9 @@ func describe(s plan.Step) string {
 	case plan.MarkAdopted:
 		return fmt.Sprintf("mark the packages to take over as explicitly installed: %s", names)
 	case plan.MarkExplicit:
+		if s.Stage == plan.SystemTeardown {
+			return fmt.Sprintf("mark as explicitly installed, so that no removal takes them along: %s", names)
+		}
 		return fmt.Sprintf("mark as explicitly installed (a module lists them or they are protected): %s", names)
 	case plan.MarkDeps:
 		return fmt.Sprintf("mark as dependencies (no module lists them; other packages need them): %s", names)
@@ -1205,9 +1207,17 @@ func describe(s plan.Step) string {
 }
 
 // execute runs the steps stage by stage: user stages in this process, root
-// stages through one sudo call each.
+// stages through one sudo call each. An error names the stages before it, whose
+// changes stay.
 func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 	uh := a.userHalf()
+	var done []string
+	failed := func(stage plan.Stage, err error) error {
+		if len(done) == 0 {
+			return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+		}
+		return fmt.Errorf("%s steps failed (already done: %s): %w", stage.Name(), strings.Join(done, ", "), err)
+	}
 	for _, group := range plan.ByStage(steps) {
 		if err := a.ctx.Err(); err != nil {
 			return fmt.Errorf("interrupted before %s steps: %w", group[0].Stage.Name(), err)
@@ -1229,8 +1239,9 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
 			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
-				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+				return failed(stage, err)
 			}
+			done = append(done, stage.Name())
 			continue
 		}
 
@@ -1248,15 +1259,20 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		if o.nonInteractive {
 			r.Stdin = nil
 		}
-		if err := a.runSteps(uh, st, group, in, r, o.force); err != nil {
-			return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+		// Files may have changed since the plan checked them.
+		if err := uh.layer.CheckTeardown(layersOff(group, st.Modules), st.Modules, o.force); err != nil {
+			return failed(stage, err)
 		}
+		if err := a.runSteps(uh, st, group, in, r, o.force); err != nil {
+			return failed(stage, err)
+		}
+		done = append(done, stage.Name())
 	}
 	return nil
 }
 
 // runSteps carries out the steps of one stage in one half, saving the state
-// after every change.
+// after every change. CheckTeardown must have passed the layers they take off.
 func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Input, r *system.Runner, force bool) error {
 	save := func() error { return st.Save(h.statePath()) }
 	off := func(name string) error {
@@ -1302,9 +1318,6 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return fmt.Errorf("module %q has no %s layer to redeploy", s.Module, h.name)
 			}
 			upper := slices.Clone(st.Modules[pos:])
-			if err := h.layer.CheckTeardown(s.Module, st.Modules, force); err != nil {
-				return err
-			}
 			if err := h.layer.Hold(); err != nil {
 				return err
 			}
@@ -1406,7 +1419,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			if err := save(); err != nil {
 				return err
 			}
-		case plan.MarkAdopted:
+		case plan.MarkAdopted, plan.MarkExplicit:
 			if err := a.packages.Mark(r, true, s.Names); err != nil {
 				return err
 			}
@@ -1619,16 +1632,10 @@ func (a *app) remove(st *state.State, steps, installs []plan.Step, in plan.Input
 
 	switch steps[0].Op {
 	case plan.Remove, plan.RemoveLocal:
+		// Marked last: if the removal fails, the module that lists them is
+		// still on.
 		repo := steps[0].Kind() != state.AUR
-		if len(kept) > 0 {
-			if repo {
-				err = a.packages.Mark(r, false, kept)
-			} else {
-				err = r.AURMarkDeps(a.cfg.AURHelper, kept)
-			}
-		}
 		switch {
-		case err != nil:
 		case len(installs) > 0:
 			err = a.add(st, installs, remove, r, save)
 		case len(remove) == 0:
@@ -1636,6 +1643,13 @@ func (a *app) remove(st *state.State, steps, installs []plan.Step, in plan.Input
 			err = a.packages.Remove(r, remove)
 		default:
 			err = r.AURRemove(a.cfg.AURHelper, remove)
+		}
+		if err == nil && len(kept) > 0 {
+			if repo {
+				err = a.packages.Mark(r, false, kept)
+			} else {
+				err = r.AURMarkDeps(a.cfg.AURHelper, kept)
+			}
 		}
 	case plan.Leave:
 		for _, g := range remove {

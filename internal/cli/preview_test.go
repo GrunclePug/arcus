@@ -67,7 +67,7 @@ func TestPreviewProjectsDepartingLayers(t *testing.T) {
 		must(t, e.run("on", "-y", "a"))
 		e.module("b", "conflicts = [\"a\"]\n", map[string]string{"system/etc/foo/rc": "b"})
 		for _, flag := range []string{"-n", "-y"} {
-			if err := e.run("on", flag, "b"); err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+			if err := e.run("on", flag, "b"); err == nil || !strings.Contains(err.Error(), "were deployed") {
 				t.Fatalf("on %s b = %v", flag, err)
 			}
 		}
@@ -194,6 +194,76 @@ func TestConflictThatARemovalTakesAlong(t *testing.T) {
 			})
 		}
 	}
+}
+
+// pacman installs a package with its dependencies. An own build that conflicts
+// with one of them replaces it in the same run, as the plan says.
+func TestConflictWithANewDependency(t *testing.T) {
+	setup := func(t *testing.T, before, b string, meta ...string) *env {
+		e := newEnv(t)
+		e.sys.SetMeta(append(meta, "lib-git conflicts lib", "lib-git provides lib")...)
+		e.sys.SetRequires("new lib", "new mid", "mid lib")
+		e.module("a", "[packages]\n"+before+"\n", nil)
+		must(t, e.run("on", "-y", "a"))
+		e.module("b", "conflicts = [\"a\"]\n[packages]\nlocal = [\"lib-git\"]\n"+b+"\n", map[string]string{
+			"pkg/lib-git/PKGBUILD": "pkgname=lib-git\npkgver=1\npkgrel=1\n",
+		})
+		return e
+	}
+	for _, tc := range []struct {
+		name, before, b string
+		meta            []string
+		line            string
+		packages        []string
+	}{
+		{"direct", "", `pacman = ["new"]`, []string{"new depends lib>=1"},
+			"x lib: conflicts with lib-git; needed by new", []string{"lib-git", "new"}},
+		{"behind another", "", `pacman = ["new"]`, []string{"new depends mid", "mid depends lib"},
+			"x lib: conflicts with lib-git; needed by mid", []string{"lib-git", "mid", "new"}},
+		{"removed first", `pacman = ["lib"]`, `pacman = ["new"]`, []string{"new depends lib"},
+			"x lib: conflicts with lib-git; needed by new", []string{"lib-git", "new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t, tc.before, tc.b, tc.meta...)
+			must(t, e.run("on", "-y", "b"))
+			out := e.out.String()
+			if want := "root  remove packages that conflict with what is installed next: lib\n        " + tc.line + "\n"; !strings.Contains(out, want) {
+				t.Errorf("plan lacks\n%s\ngot\n%s", want, out)
+			}
+			if got := e.sys.Packages(); !slices.Equal(got, tc.packages) {
+				t.Errorf("packages = %v, want %v", got, tc.packages)
+			}
+			e.nothingToDo()
+		})
+	}
+
+	t.Run("protected", func(t *testing.T) {
+		e := setup(t, "", `pacman = ["new"]`, "new depends lib")
+		must(t, os.WriteFile(filepath.Join(e.home, ".config/arcus/config.toml"), []byte("protected = [\"lib\"]\n"), 0o644))
+		sudos := e.sudos
+		err := e.run("on", "-y", "b")
+		if err == nil || !strings.Contains(err.Error(), "lib-git conflicts with lib, which is protected") || e.sudos != sudos {
+			t.Errorf("on = %v, after %d sudo calls", err, e.sudos-sudos)
+		}
+	})
+
+	// What pacman can't resolve now it may once this run has removed something.
+	t.Run("not resolvable yet", func(t *testing.T) {
+		e := setup(t, "", `pacman = ["new"]`)
+		e.sys.Fail("pacman -Sp")
+		must(t, e.run("on", "-y", "b"))
+		contains(t, e.sys.Packages(), "new", "lib-git")
+	})
+
+	t.Run("read only when it matters", func(t *testing.T) {
+		e := setup(t, "", "", "new depends lib")
+		e.module("c", "[packages]\npacman = [\"new\"]\n", nil)
+		must(t, e.run("on", "-y", "b"))
+		must(t, e.run("on", "-y", "c"))
+		if n := e.count("pacman -Sp"); n != 0 {
+			t.Errorf("resolved %d times without repository packages and own builds in one plan", n)
+		}
+	})
 }
 
 func (e *env) systemUnit(name, content string, mode os.FileMode) string {

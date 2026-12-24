@@ -41,7 +41,7 @@ func (a *app) cmdClean(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	pending, err := a.plan(in, nil)
+	pending, err := a.plan(in, false, nil)
 	if err != nil {
 		return err
 	}

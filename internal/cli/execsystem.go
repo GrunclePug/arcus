@@ -270,11 +270,13 @@ func (a *app) execRootStage(args []string) error {
 		}
 		defer os.RemoveAll(stageDir)
 	}
-	// Root never projects unexecuted AUR removals: SystemTeardown only inspects
-	// Adopted (packages being taken over or moving to/from local, all disjoint
-	// from AURRemove), and later stages verify the live system.
 	sit, steps, err := a.systemPlan(in, h, stage, batch, nil)
 	if err != nil {
+		return err
+	}
+	// The user may not have seen every file. This covers the layers of later
+	// stages too, so that the first root stage already refuses.
+	if err := h.layer.CheckTeardown(layersOff(steps, sit.State.Modules), sit.State.Modules, force); err != nil {
 		return err
 	}
 	steps = plan.Filter(steps, stage)
@@ -284,7 +286,7 @@ func (a *app) execRootStage(args []string) error {
 		}
 	}
 	if plan.StageHash(steps, shown) != hash {
-		return errors.New("the root steps changed since the plan was shown; nothing was done, run the command again")
+		return errors.New("the root steps changed since the plan was shown; this stage did not run, run the command again")
 	}
 	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil {
 		return err

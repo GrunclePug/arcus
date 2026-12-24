@@ -33,10 +33,12 @@ type System struct {
 // -Qip and makepkg report: provides and conflicts, and for own builds
 // depends, makedepends and checkdepends (of the PKGBUILD, which makepkg
 // needs to build) and pkgdepends (the package's own depends, which only
-// installing it needs). Like pacman, -U refuses to install a package whose
+// installing it needs). Like pacman, -S also installs the depends that nothing
+// installed meets, always as the package of that name, and -Sp only reports
+// what it would install. -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
-// -Rns refuses to remove a package that another one still needs and also
-// removes the dependencies nothing needs any more. -Rdd refuses to remove a
+// -Rns also removes the dependencies nothing else needs, then refuses if a
+// package that stays needs one that goes. Neither -Rns nor -Rdd removes a
 // package that isn't installed.
 // Every call is appended to $dir/log. If $dir/slow exists, a package
 // transaction writes $dir/started, sleeps that many seconds and writes
@@ -70,6 +72,18 @@ satisfied() {
   done
   return 1
 }
+# resolve <package>...: them and the dependencies that come along.
+resolve() {
+  got=$*
+  while [ $# -gt 0 ]; do
+    for d in $(meta "$1" depends | sed 's/[<>=][^ ]*//g'); do
+      satisfied "$d" "$(cat "$dir/pkgs") $got" && continue
+      got="$got $d"; set -- "$@" "$d"
+    done
+    shift
+  done
+  echo "$got"
+}
 required() {
   while read -r p d; do grep -qx "$p" "$dir/pkgs" && echo "$d"; done < "$dir/requires"
 }
@@ -93,12 +107,18 @@ case $op in
       grep -qx "$p" "$dir/pkgs" || { echo "error: package '$p' was not found" >&2; exit 1; }
       by=$(while read -r q d; do [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" && printf '%s  ' "$q"; done < "$dir/requires")
       info "$p"
-      printf 'Required By     : %s\n\n' "${by:-None}"
+      reason='Explicitly installed'
+      grep -qx "$p" "$dir/deps" && reason='Installed as a dependency for another package'
+      printf 'Required By     : %s\nInstall Reason  : %s\n\n' "${by:-None}" "$reason"
     done
     exit 0 ;;
   -Si|-Qip) for p in $names; do info "$p"; echo; done; exit 0 ;;
+  -Sp)
+    if [ -f "$dir/fail" ] && grep -qx -e "pacman -Sp" "$dir/fail"; then echo "error: failed to prepare transaction" >&2; exit 1; fi
+    shift 3 # --print-format, its value and --
+    for p in $(resolve "$@"); do info "$p"; echo; done; exit 0 ;;
 esac
-if [ -f "$dir/fail" ] && grep -qx "$(basename "$0")" "$dir/fail"; then exit 1; fi
+if [ -f "$dir/fail" ] && grep -qx -e "$(basename "$0")" -e "$(basename "$0") $op" "$dir/fail"; then exit 1; fi
 if [ -f "$dir/slow" ]; then touch "$dir/started"; sleep "$(cat "$dir/slow")"; fi
 if [ "$op" = -U ]; then
   for p in $names; do
@@ -110,6 +130,11 @@ if [ "$op" = -U ]; then
 fi
 case $op in
   -S|-U)
+    if [ "$op" = -S ]; then
+      for p in $(resolve $names); do
+        case " $names " in *" $p "*) ;; *) echo "$p" >> "$dir/pkgs"; echo "$p" >> "$dir/deps" ;; esac
+      done
+    fi
     for p in $names; do
       grep -qx "$p" "$dir/pkgs" || echo "$p" >> "$dir/pkgs"
       case " $* " in *" --asexplicit "*) grep -vx "$p" "$dir/deps" > "$dir/deps.tmp"; mv "$dir/deps.tmp" "$dir/deps" ;; esac
@@ -123,23 +148,32 @@ case $op in
     for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
     for p in $names; do drop "$p"; done ;;
   -Rns)
-    for p in $names; do
-      while read -r q d; do
-        [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" || continue
-        case " $names " in *" $q "*) ;; *) echo "error: $q requires $p" >&2; exit 1 ;; esac
-      done < "$dir/requires"
-    done
-    removed=" $names "
-    for p in $names; do drop "$p"; done
+    for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
+    # As libalpm does: take every dependency along that isn't explicitly
+    # installed, then leave those that a package that stays needs.
+    gone=" $names "
     changed=1
     while [ -n "$changed" ]; do
       changed=
       while read -r q d; do
-        case $removed in *" $q "*) ;; *) continue ;; esac
-        grep -qx "$d" "$dir/deps" && ! required | grep -qx "$d" || continue
-        drop "$d"; removed="$removed$d "; changed=1
+        case $gone in *" $q "*) ;; *) continue ;; esac
+        case $gone in *" $d "*) continue ;; esac
+        grep -qx "$d" "$dir/deps" && grep -qx "$d" "$dir/pkgs" || continue
+        gone="$gone$d "; changed=1
       done < "$dir/requires"
-    done ;;
+    done
+    changed=1
+    while [ -n "$changed" ]; do
+      changed=
+      while read -r q d; do
+        case $gone in *" $d "*) ;; *) continue ;; esac
+        case $gone in *" $q "*) continue ;; esac
+        grep -qx "$q" "$dir/pkgs" || continue
+        case " $names " in *" $d "*) echo "error: $q requires $d" >&2; exit 1 ;; esac
+        gone=$(echo "$gone" | sed "s/ $d / /"); changed=1
+      done < "$dir/requires"
+    done
+    for p in $gone; do drop "$p"; done ;;
 esac
 if [ -f "$dir/slow" ]; then touch "$dir/done"; fi
 `
@@ -725,7 +759,8 @@ func (s *System) SetPrimaryGroup(group string) { s.set("primary", []string{group
 // Log returns every changing or querying call made so far, in order.
 func (s *System) Log() []string { return s.lines("log") }
 
-// Fail makes the named tool (pacman, yay, ...) fail its next transactions.
+// Fail makes the named tool (pacman, yay, ...) fail its next transactions, or
+// only those of one operation ("pacman -Rns").
 func (s *System) Fail(tool string) { s.set("fail", []string{tool}) }
 
 // FailDisable makes fake systemctl disable fail when invoked on any of units.

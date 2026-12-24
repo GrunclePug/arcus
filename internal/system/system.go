@@ -382,6 +382,7 @@ func Unrequired() (map[string]bool, error) {
 // constraints ("foo=1.2", "bar<2").
 type Package struct {
 	Provides, Conflicts, RequiredBy []string
+	Explicit                        bool     // installed explicitly, not as a dependency
 	Depends                         []string // what it needs installed
 	// BuildDepends, only from a PKGBUILD, is what makepkg --syncdeps
 	// needs installed to build it: see SrcInfo.
@@ -401,38 +402,48 @@ func Info(op string, names ...string) (map[string]Package, error) {
 		}
 		args = append(append(args, "--"), names...)
 	}
+	return info(args)
+}
+
+// Resolve returns what pacman -S would install now for packages, by name: them
+// and the dependencies that come along. pacman resolves them itself, as with
+// --noconfirm, so it picks the same provider where several would do. A name that
+// it would install something else for, such as a group, is an error, as for Info.
+func Resolve(names []string) (map[string]Package, error) {
+	if err := rejectOptionNames("package", names); err != nil {
+		return nil, err
+	}
+	const format = "Name : %n\nProvides : %P\nConflicts With : %H\nDepends On : %D"
+	out, err := info(append([]string{"-Sp", "--print-format", format, "--"}, names...))
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range names {
+		if _, ok := out[n]; !ok {
+			return nil, fmt.Errorf("pacman -Sp: no package is named %s", n)
+		}
+	}
+	return out, nil
+}
+
+func info(args []string) (map[string]Package, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("pacman", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // the field names, untranslated
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("pacman %s: %w: %s", op, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("pacman %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return parseInfo(stdout.String()), nil
 }
 
-// RequiredBy returns, for each of the installed packages named, the
-// installed packages that depend on it, as pacman -Qi lists them.
-func RequiredBy(names []string) (map[string][]string, error) {
-	out := map[string][]string{}
-	if len(names) == 0 {
-		return out, nil
-	}
-	info, err := Info("-Qi", names...)
-	if err != nil {
-		return nil, err
-	}
-	for name, p := range info {
-		out[name] = p.RequiredBy
-	}
-	return out, nil
-}
-
-// parseInfo reads the Name, Provides, Conflicts With and Required By fields
-// of pacman -Qi or -Si output. A long value may go on over indented lines.
+// parseInfo reads the fields that Package has from pacman -Qi or -Si output.
+// A long value may go on over indented lines. -Si prints a package that several
+// repositories have once for each; the first is the one pacman installs.
 func parseInfo(info string) map[string]Package {
 	out := map[string]Package{}
 	var name, field string
+	again := false
 	for line := range strings.Lines(info) {
 		value := line
 		if line != "" && line[0] != ' ' && line[0] != '\t' {
@@ -445,10 +456,18 @@ func parseInfo(info string) map[string]Package {
 		}
 		if field == "Name" {
 			name = strings.TrimSpace(value)
-			out[name] = Package{}
+			if _, again = out[name]; !again {
+				out[name] = Package{}
+			}
+			continue
+		}
+		if again {
 			continue
 		}
 		p := out[name]
+		if field == "Install Reason" {
+			p.Explicit = strings.TrimSpace(value) == "Explicitly installed"
+		}
 		for _, f := range strings.Fields(value) {
 			if f == "None" {
 				continue

@@ -360,6 +360,43 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestRecheckDisk(t *testing.T) {
+	disk := strings.Replace(freeDisk, `"model": "QEMU HARDDISK"`, `"model": "SSD", "serial": "S1", "wwn": "0x1"`, 1)
+	for _, tc := range []struct {
+		name, now string
+		want      string // "" when the install may go on
+	}{
+		{"same disk", disk, ""},
+		{"other serial", strings.Replace(disk, "S1", "S2", 1), "not the disk that was checked"},
+		{"other WWN", strings.Replace(disk, "0x1", "0x2", 1), "not the disk that was checked"},
+		{"other size", strings.Replace(disk, "42949672960", "42949672961", 1), "not the disk that was checked"},
+		{"mounted since", strings.Replace(disk, `"mountpoints": [null]}]`, `"mountpoints": ["/mnt"]}]`, 1), "in use: /dev/vda1 (/mnt)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live(t, disk)
+			checked, err := inspectDisk("/dev/vda", "")
+			if err != nil || checked.Serial != "S1" || checked.WWN != "0x1" {
+				t.Fatalf("checked = %+v, %v", checked, err)
+			}
+			live(t, tc.now)
+			err = recheckDisk("/dev/vda", checked, "")
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	// A disk without a serial number, as in the VM tests.
+	live(t, freeDisk)
+	checked, err := inspectDisk("/dev/vda", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recheckDisk("/dev/vda", checked, ""); err != nil {
+		t.Error(err)
+	}
+}
+
 // With a dotfiles repository, its modules and profiles are what resolves,
 // and the installer's packages that none of them lists are a warning.
 func TestCheckDotfiles(t *testing.T) {

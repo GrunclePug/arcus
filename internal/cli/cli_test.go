@@ -1529,6 +1529,12 @@ func TestMachine(t *testing.T) {
 	if !strings.Contains(e.out.String(), "up to date") {
 		t.Errorf("machine again:\n%s", e.out.String())
 	}
+	// The EFI partition is unmounted, as systemd does with an idle automount.
+	must(t, os.WriteFile(filepath.Join(e.root, "proc/self/mounts"), []byte("/dev/sda2 / ext4 rw 0 0\n"), 0o644))
+	must(t, e.run("machine"))
+	if !strings.Contains(e.out.String(), "up to date") {
+		t.Errorf("machine with the EFI partition unmounted:\n%s", e.out.String())
+	}
 
 	must(t, e.run("on", "-y", "machine"))
 	contains(t, e.sys.Packages(), "intel-ucode", "dosfstools", "e2fsprogs")
@@ -2511,8 +2517,9 @@ func TestRemovalCascadeKeepsAdopted(t *testing.T) {
 	})
 }
 
-// AURRemove runs before Packages, so planning projects direct AUR removals out
-// of Conflicts and RequiredBy while SystemTeardown skips conflict queries.
+// AURRemove runs before Packages, so the plan counts what it removes as gone for
+// conflicts and for what still needs a package. SystemTeardown skips conflict
+// queries.
 func TestAURRemoveProjectedInPackages(t *testing.T) {
 	t.Run("conflicts and SystemTeardown skips conflict queries", func(t *testing.T) {
 		e := newEnv(t)
@@ -2551,7 +2558,7 @@ func TestAURRemoveProjectedInPackages(t *testing.T) {
 		}
 		must(t, a.run([]string{"on", "-y", "b"}))
 		for _, line := range teardownLog {
-			if line == "pacman -Qi" || strings.HasPrefix(line, "pacman -Si ") {
+			if strings.HasPrefix(line, "pacman -Si ") {
 				t.Errorf("SystemTeardown ran conflict query %q", line)
 			}
 		}
@@ -3127,7 +3134,7 @@ func TestExecSystemPackagesRefusesWithoutAURRemove(t *testing.T) {
 	must(t, a.load(&opts{}))
 	in, err := a.input([]string{"b"})
 	must(t, err)
-	steps, err := a.plan(in, nil)
+	steps, err := a.plan(in, false, nil)
 	must(t, err)
 	pkgSteps := plan.Filter(steps, plan.Packages)
 	for _, s := range pkgSteps {

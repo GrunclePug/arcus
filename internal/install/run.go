@@ -185,9 +185,12 @@ func Run(ctx context.Context, p *Plan, m Machine, o Options) error {
 	}
 	if !o.Yes {
 		fmt.Fprintf(o.Stdout, "Everything on %s (%s) will be erased. Type the device name to continue: ", r.Disk.Path, r.Disk.Model)
-		if answer, _ := x.in.ReadString('\n'); strings.TrimSpace(answer) != p.Disk.Device {
+		if answer, _ := x.in.ReadString('\n'); strings.TrimSpace(answer) != r.Disk.Path {
 			return errors.New("cancelled, nothing was changed")
 		}
+	}
+	if err := recheckDisk(p.Disk.Device, r.Disk, liveMedium(filepath.Join(m.Root, "proc/cmdline"))); err != nil {
+		return err
 	}
 
 	for _, step := range []struct {

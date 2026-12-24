@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,6 +82,48 @@ func TestDetect(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "system")); !os.IsNotExist(err) {
 		t.Error("rewriting without zram must drop its files")
+	}
+}
+
+// The filesystems don't depend on what happens to be mounted at the moment.
+func TestFilesystems(t *testing.T) {
+	const (
+		disk = "/dev/vda3 / btrfs rw 0 0\nproc /proc proc rw 0 0\n"
+		auto = "systemd-1 /efi autofs rw,timeout=120 0 0\n"
+		esp  = "/dev/vda2 /efi vfat rw 0 0\n"
+		efi  = "run/systemd/generator.late/efi.mount"
+		unit = "[Unit]\nDescription=x\n\n[Mount]\nWhat=/dev/disk/by-diskseq/1-part2\nWhere=/efi\nType=vfat\n"
+	)
+	for _, tc := range []struct {
+		name, mounts string
+		uefi         bool
+		units        map[string]string
+		want         []string
+	}{
+		{"bios", disk, false, nil, []string{"btrfs-progs"}},
+		{"uefi, no unit mounts the EFI partition", disk, true, nil, []string{"btrfs-progs", "dosfstools"}},
+		{"bios, automounted EFI partition, idle", disk + auto, false, map[string]string{efi: unit}, []string{"btrfs-progs", "dosfstools"}},
+		{"bios, automounted EFI partition, mounted", disk + auto + esp, false, map[string]string{efi: unit}, []string{"btrfs-progs", "dosfstools"}},
+		{"noauto in fstab", disk, false, map[string]string{`run/systemd/generator/mnt-old\x2ddisk.mount`: "[Mount]\nWhere=/mnt/old-disk\nType=xfs\n"}, []string{"btrfs-progs", "xfsprogs"}},
+		{"type auto in fstab, mounted", disk + "/dev/sda1 /srv xfs rw 0 0\n", false, map[string]string{"run/systemd/generator/srv.mount": "[Mount]\nWhere=/srv\n"}, []string{"btrfs-progs", "xfsprogs"}},
+		{"a unit written by hand", disk, false, map[string]string{"etc/systemd/system/srv.mount": "[Mount]\nWhere = /srv\nType = ext4\n"}, []string{"btrfs-progs", "e2fsprogs"}},
+		{"a USB stick", disk + "/dev/sdb1 /run/media/u/STICK exfat rw 0 0\n", false, nil, []string{"btrfs-progs"}},
+	} {
+		root := t.TempDir()
+		files := map[string]string{"proc/self/mounts": tc.mounts}
+		maps.Copy(files, tc.units)
+		for path, content := range files {
+			file := filepath.Join(root, path)
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := (Facts{Filesystems: filesystems(root, tc.uefi)}).Packages(); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

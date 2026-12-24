@@ -425,6 +425,48 @@ func TestLocal(t *testing.T) {
 	}
 }
 
+// What pacman installs along with a repository package is there for the own
+// builds, and so is what an earlier step removed if that needs it again.
+func TestLocalAfterDependencies(t *testing.T) {
+	m := &module.Module{Name: "m"}
+	m.Packages.Local = []string{"own"}
+	in := Input{Desired: []string{"m"}, Modules: module.Set{"m": m}}
+	h := Half{
+		Packages: map[string]system.Package{
+			"back": {Depends: []string{"back2"}}, "back2": {}, "replaced": {}, "unneeded": {},
+			"old": {RequiredBy: []string{"steam"}}, "steam": {},
+		},
+		Incoming: map[string]system.Package{
+			"new":   {Depends: []string{"along>=1", "along<2", "back", "replaced"}},
+			"along": {Depends: []string{"old=2", "virt2"}, Provides: []string{"replaced=3"}},
+			"pick":  {Provides: []string{"virt2"}},
+			"old":   {},
+			"own":   {Conflicts: []string{"along", "back", "back2", "old", "pick", "replaced", "unneeded"}},
+		},
+	}
+	local := localSteps("own")
+	got, err := Local(in, h, append([]Step{
+		{Stage: Packages, Op: Remove, Names: []string{"back", "back2", "replaced", "unneeded"}},
+		{Stage: Packages, Op: Install, Module: "m", Names: []string{"new"}},
+	}, local...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Step{Stage: LocalPackages, Op: RemoveConflicting, Names: []string{"along", "back", "back2", "old", "pick"}, Changes: []string{
+		"x along: conflicts with own; needed by new",
+		"x back: conflicts with own; needed by new",
+		"x back2: conflicts with own; needed by back",
+		"x old: conflicts with own; needed by steam along",
+		"x pick: conflicts with own; needed by along",
+	}}
+	if i := slices.IndexFunc(got, func(s Step) bool { return s.Op == RemoveConflicting }); i < 0 || !reflect.DeepEqual(got[i], want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+	if len(h.Packages["old"].RequiredBy) != 1 {
+		t.Error("Local changed the caller's packages")
+	}
+}
+
 func TestOwnBuilds(t *testing.T) {
 	dir := t.TempDir()
 	recipe := filepath.Join(dir, "pkg", "waylock-arcus")
@@ -504,23 +546,46 @@ func TestOwnBuilds(t *testing.T) {
 	}
 }
 
-func TestNeeded(t *testing.T) {
-	tests := []struct {
-		remove     []string
-		requiredBy map[string][]string
-		want       []string
+// What stays installed decides what goes with the packages to remove, as with
+// pacman -Rns: "a b" means that a needs b.
+func TestCascade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		remove   []string
+		requires []string
+		explicit []string
+		keep     []string
+		want     []string
 	}{
-		{[]string{"a", "b"}, nil, []string{}},
-		{[]string{"a", "b"}, map[string][]string{"a": {"steam"}}, []string{"a"}},
-		// b needs a, and both go: nothing outside needs either.
-		{[]string{"a", "b"}, map[string][]string{"a": {"b"}}, []string{}},
-		// steam needs b, which needs a: both stay.
-		{[]string{"a", "b"}, map[string][]string{"a": {"b"}, "b": {"steam"}}, []string{"a", "b"}},
-	}
-	for _, tt := range tests {
-		if got := Needed(tt.remove, tt.requiredBy); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("Needed(%v, %v) = %v, want %v", tt.remove, tt.requiredBy, got, tt.want)
-		}
+		{"nothing needs them", []string{"a", "b"}, nil, nil, nil, []string{"a", "b"}},
+		{"needed by one that stays", []string{"a", "b"}, []string{"steam a"}, nil, nil, []string{"b"}},
+		{"needed by one that goes", []string{"a", "b"}, []string{"b a"}, nil, nil, []string{"a", "b"}},
+		{"needed through one that stays", []string{"a", "b"}, []string{"b a", "steam b"}, nil, nil, nil},
+		{"dependency", []string{"a"}, []string{"a x", "x y"}, nil, nil, []string{"a", "x", "y"}},
+		{"explicit dependency", []string{"a"}, []string{"a x", "x y"}, []string{"x"}, nil, []string{"a"}},
+		{"kept dependency", []string{"a"}, []string{"a x", "x y"}, nil, []string{"x"}, []string{"a"}},
+		{"dependency needed elsewhere", []string{"a"}, []string{"a x", "x y", "steam y"}, nil, nil, []string{"a", "x"}},
+		{"needed by a dependency that goes along", []string{"a", "b"}, []string{"a x", "x b"}, []string{"b"}, nil, []string{"a", "b", "x"}},
+		{"needed by a dependency that stays", []string{"a", "b"}, []string{"a x", "x b", "steam x"}, nil, nil, []string{"a"}},
+		{"dependencies that need each other", []string{"a"}, []string{"a x", "x y", "y x"}, nil, nil, []string{"a", "x", "y"}},
+		{"orphan of something else", []string{"a"}, []string{"y x"}, nil, nil, []string{"a"}},
+		{"dependency of one that stays", []string{"a", "b"}, []string{"steam a", "a x"}, nil, nil, []string{"b"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			installed := map[string]system.Package{}
+			for _, n := range []string{"a", "b", "x", "y", "steam"} {
+				installed[n] = system.Package{Explicit: n == "steam" || slices.Contains(tt.explicit, n)}
+			}
+			for _, r := range tt.requires {
+				by, n, _ := strings.Cut(r, " ")
+				p := installed[n]
+				p.RequiredBy = append(p.RequiredBy, by)
+				installed[n] = p
+			}
+			if got := slices.Sorted(maps.Keys(cascade(tt.remove, installed, set(tt.keep...)))); !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

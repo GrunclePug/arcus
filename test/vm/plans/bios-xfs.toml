@@ -1,8 +1,9 @@
-# VM smoke plan: BIOS, xfs, a swap partition.
+# VM smoke plan: BIOS, xfs, a swap partition, the disk named by its serial
+# number.
 version = 1
 
 [disk]
-device     = "/dev/vda"
+device     = "/dev/disk/by-id/virtio-arcusvm"
 filesystem = "xfs"
 swap       = "partition"
 swap_size  = "1G"

@@ -1,0 +1,58 @@
+# Configuration
+
+## Flags
+
+Run a command with `--help` for its flags. Flags go before arguments; `on` and `off` also accept them after the module or profile, as in `arcus off editor -f`. Existing scripts can keep using single-dash long flags.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-y` | off | Don't ask for confirmation |
+| `-n` | off | Only show the plan |
+| `-f` | off | `off`: also turn off modules that require it; `off`, `apply`, `rollback`: move files edited since deployment aside to `<dir>/.arcus/<file>/foreign` |
+| `--json` | off | `status` emits JSON. `apply`, `on`, `off` and `rollback` emit a JSON plan when used with `-n`. |
+| `--probe-sudo` | off | `status` checks passwordless sudo access to root stages |
+| `--plan-hash <sha256>` | | Refuse execution if the live plan differs from the reviewed JSON plan |
+| `--non-interactive` | off | Run unattended with a reviewed plan hash or, for `apply`, an approved dotfiles commit |
+| `--safe-dot-rev <sha1>` | | `apply`: allow routine unattended changes from this clean dotfiles commit |
+| `--fix` | off | `doctor`: apply the safe repairs |
+| `--unlisted` | off | `new` (Arch only): list what this machine has that no module that's on lists |
+| `--yes` | off | `arcus-install run`: don't ask to type the device name |
+| `--version` | | Print the version (both binaries) |
+
+## config.toml
+
+`~/.config/arcus/config.toml` is optional, and so is every key in it:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `aur_helper` | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer builds yay or paru from the AUR; aurlock has to come from a module's own build. |
+| `protected` | none | Extra packages arcus never removes, besides the ones it always protects. On Arch those are base, base-devel, linux, linux-firmware, sudo, pacman, systemd and the AUR helper; with APT they are apt, dpkg, sudo, sudo-rs and systemd. |
+| `module_dirs` | none | Extra directories of user modules |
+
+## Directories
+
+| Variable | Default | Holds |
+|----------|---------|-------|
+| `XDG_CONFIG_HOME` | `~/.config` | `arcus/config.toml`, `arcus/profiles/` and `arcus/modules/` |
+| `XDG_STATE_HOME` | `~/.local/state` | The host file (`arcus/host.toml`), and the user half's state, ledgers and [history](state.md) in `arcus/` |
+| `XDG_CACHE_HOME` | `~/.cache` | Own builds, their packages and sources in `arcus/` |
+
+The system half's state is in `/var/lib/arcus`, and the [machine module](existing-system.md#the-machine-module) in `/etc/arcus/modules/machine`.
+
+## Root access
+
+arcus runs as you and asks sudo only for root steps. The root side refuses unless it recomputes exactly the steps you confirmed.
+
+Modules and `sudo` access to `arcus` are both equivalent to root: only turn on modules you trust, and treat the user who runs `arcus` as an administrator.
+
+### Passwordless sudo
+
+Unattended runs need a sudoers rule. Edit it with `visudo`, and use the actual installed binary path and login name:
+
+```sudoers
+<user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *
+```
+
+This rule allows passwordless execution of root stages, including changes from user-controlled modules. Grant it only to a trusted administrator. Confirm access with `arcus status --json --probe-sudo` and check that `sudo_ready` is true.
+
+A rule from before 0.23.0, matching `arcus exec-system -stage *`, no longer works: replace it with this one.

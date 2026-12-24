@@ -64,7 +64,7 @@ func ReviewReasons(steps []Step, in Input, home, root string) []string {
 			if s.Stage != Packages {
 				add(fmt.Sprintf("%s in %s requires review", s.Op, s.Stage.Name()))
 			}
-		case BuildLocal, InstallLocal, Adopt, HandOver, MarkAdopted, Enable, ReEnable, Join, InstallAppImage:
+		case BuildLocal, InstallLocal, Adopt, HandOver, MarkAdopted, MarkExplicit, Enable, ReEnable, Join, InstallAppImage:
 			// Routine additive/update operations.
 		case Mkdir:
 			for _, name := range s.Names {

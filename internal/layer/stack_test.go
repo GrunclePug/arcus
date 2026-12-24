@@ -93,6 +93,13 @@ func (sb *sandbox) deactivate(module string, force bool) error {
 	return err
 }
 
+// topDown returns the whole stack in the order it goes off.
+func (sb *sandbox) topDown() []string {
+	off := slices.Clone(sb.stack)
+	slices.Reverse(off)
+	return off
+}
+
 func (sb *sandbox) read(rel string) string {
 	data, err := os.ReadFile(filepath.Join(sb.host, rel))
 	if err != nil {
@@ -1783,7 +1790,7 @@ func TestCheckTeardownLooksPastTheLayersAbove(t *testing.T) {
 				tc.prepare(sb)
 				refuses := slices.Contains(tc.refuses, sb.s.Subdir)
 				before := sb.snapshot()
-				if err := sb.s.CheckTeardown("a", sb.stack, tc.force); (err != nil) != refuses {
+				if err := sb.s.CheckTeardown(sb.topDown(), sb.stack, tc.force); (err != nil) != refuses {
 					t.Errorf("check = %v, want a refusal: %v", err, refuses)
 				}
 				assertSame(t, before, sb.snapshot())
@@ -1816,7 +1823,7 @@ func TestCheckTeardownLooksPastTheLayersAbove(t *testing.T) {
 					must(t, err)
 					continue // b was off, only the caller didn't hear of it
 				}
-				check := sb.s.CheckTeardown("a", sb.stack, false)
+				check := sb.s.CheckTeardown(sb.topDown(), sb.stack, false)
 				for _, m := range []string{"c", "b", "a"} {
 					if err = sb.deactivate(m, false); err != nil {
 						break
@@ -1838,13 +1845,131 @@ func TestCheckTeardownLooksPastTheLayersAbove(t *testing.T) {
 				must(t, sb.activate(m))
 			}
 			sb.moveAndLink(".arcus", filepath.Join(sb.root, "moved"))
-			err := sb.s.CheckTeardown("a", sb.stack, false)
+			err := sb.s.CheckTeardown(sb.topDown(), sb.stack, false)
 			wantSymlinkRefusal(t, err)
 			if strings.Contains(err.Error(), `"a"`) {
 				t.Errorf("check = %v, want only b's problem", err)
 			}
 		})
 	})
+}
+
+// Layers can go off from anywhere in the stack, in any order. The check says
+// beforehand how that ends, whichever file was replaced or is gone.
+func TestCheckTeardownInAnyOrder(t *testing.T) {
+	orders := [][]string{{"a"}, {"b"}, {"c"}, {"a", "b"}, {"a", "c"}, {"b", "a"}, {"b", "c"}, {"c", "a"}, {"c", "b"},
+		{"a", "b", "c"}, {"a", "c", "b"}, {"b", "a", "c"}, {"b", "c", "a"}, {"c", "a", "b"}, {"c", "b", "a"}}
+	run := func(t *testing.T, h half, order []string, file string, gone, force bool) {
+		sb := newSandbox(t, h)
+		sb.hostFile("f", "ORIGINAL")
+		for _, m := range []string{"a", "b", "c"} {
+			sb.moduleFile(m, "f", m)
+			sb.moduleFile(m, "only-"+m, m)
+			must(t, sb.activate(m))
+		}
+		if file != "" {
+			must(t, os.Remove(filepath.Join(sb.host, file)))
+			if !gone {
+				sb.hostFile(file, "mine")
+			}
+		}
+		before := sb.snapshot()
+		check := sb.s.CheckTeardown(order, sb.stack, force)
+		preview := sb.s.PreviewTeardown(order, sb.stack, force)
+		assertSame(t, before, sb.snapshot())
+
+		var err error
+		for _, m := range order {
+			if err = sb.deactivate(m, force); err != nil {
+				break
+			}
+		}
+		if (check != nil) != (err != nil) || errors.Is(check, ErrForeign) != errors.Is(err, ErrForeign) {
+			t.Errorf("%q gone=%v force=%v: check = %v, teardown = %v", file, gone, force, check, err)
+		}
+		if fmt.Sprint(preview) != fmt.Sprint(check) {
+			t.Errorf("%q gone=%v force=%v: preview = %v, check = %v", file, gone, force, preview, check)
+		}
+		if check != nil && !gone && !strings.Contains(check.Error(), filepath.Join(sb.host, file)) {
+			t.Errorf("%q force=%v: check = %v, want it to name the file", file, force, check)
+		}
+	}
+	for _, h := range halves {
+		for _, order := range orders {
+			t.Run(h.name+"/"+strings.Join(order, ""), func(t *testing.T) {
+				for _, force := range []bool{false, true} {
+					run(t, h, order, "", false, force)
+					for _, file := range []string{"f", ".arcus/f/a", ".arcus/f/b", ".arcus/f/orig", "only-b"} {
+						run(t, h, order, file, false, force)
+						run(t, h, order, file, true, force)
+					}
+				}
+			})
+		}
+	}
+}
+
+// -f moves aside what was changed in every layer, so the refusal names it all.
+func TestCheckTeardownNamesTheChangedFilesOfEveryLayer(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, "only-"+m, m)
+			must(t, sb.activate(m))
+			must(t, os.Remove(filepath.Join(sb.host, "only-"+m)))
+			sb.hostFile("only-"+m, "mine")
+		}
+		err := sb.s.CheckTeardown(sb.topDown(), sb.stack, false)
+		if !errors.Is(err, ErrForeign) || !strings.Contains(err.Error(), "only-a") || !strings.Contains(err.Error(), "only-b") {
+			t.Errorf("check = %v, want both files", err)
+		}
+	})
+}
+
+// A user who isn't root can't look everywhere in the system half, nor write
+// there. A plan passes over that and still finds what they can see.
+func TestPreviewTeardownWithoutRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file mode bits")
+	}
+	for _, h := range halves {
+		t.Run(h.name, func(t *testing.T) {
+			sb := newSandbox(t, h)
+			sb.hostFile("private/f", "ORIGINAL")
+			sb.hostFile("g", "ORIGINAL")
+			sb.moduleFile("a", "private/f", "a")
+			sb.moduleFile("a", "g", "a")
+			must(t, sb.activate("a"))
+			// Group-writable, .arcus is refused like one that someone else owns:
+			// to the user, root's looks like that.
+			for dir, mode := range map[string]os.FileMode{"private": 0, ".arcus/g": 0o555, ".arcus": 0o575, ".": 0o555} {
+				p := filepath.Join(sb.host, dir)
+				must(t, os.Chmod(p, mode))
+				t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
+			}
+			for _, force := range []bool{false, true} {
+				if err := sb.s.CheckTeardown([]string{"a"}, sb.stack, force); err == nil || errors.Is(err, ErrForeign) {
+					t.Errorf("check(force=%v) = %v, want a lookup error", force, err)
+				}
+				err := sb.s.PreviewTeardown([]string{"a"}, sb.stack, force)
+				if h.name == "home" && err == nil {
+					t.Errorf("preview(force=%v) succeeded, but the home half is the user's own", force)
+				}
+				if h.name == "system" && err != nil {
+					t.Errorf("preview(force=%v) = %v, want what only root sees passed over", force, err)
+				}
+			}
+			if h.name == "home" {
+				return
+			}
+
+			must(t, os.WriteFile(filepath.Join(sb.host, "g"), []byte("mine"), 0o644))
+			err := sb.s.PreviewTeardown([]string{"a"}, sb.stack, false)
+			if !errors.Is(err, ErrForeign) || !strings.Contains(err.Error(), filepath.Join(sb.host, "g")) || strings.Contains(err.Error(), "private") {
+				t.Errorf("preview = %v, want only g", err)
+			}
+			must(t, sb.s.PreviewTeardown([]string{"a"}, sb.stack, true))
+		})
+	}
 }
 
 func TestTeardownRefusesLookupError(t *testing.T) {
