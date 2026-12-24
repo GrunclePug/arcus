@@ -18,7 +18,7 @@ The project is in early development: until 1.0, commands and file formats may st
 * **AppImages**: a module can pin a vendor AppImage by URL and sha256; arcus downloads it into `$HOME` as you, updates it when the pin moves, and leaves it alone once the app updates itself.
 * **Package conflicts on Arch**: an installed package that a package to install conflicts with is listed in the plan and removed right before its replacement goes in, unless a module wants it.
 * **Clean on request**: `apply` never touches packages arcus didn't install; `arcus clean` removes the ones no module lists, after showing its plan.
-* **Updates**: from a clone with `make install`, or `arcus update` for the latest release, checksum-verified.
+* **Updates**: from the AUR on Arch, with `arcus update` for the latest release, checksum-verified, or from a clone with `make install`.
 * **Plan, then act**: every change is shown before it runs, including diffs of changed copied files.
 * **Least privilege**: arcus runs as you and asks sudo only for root steps; the root side refuses unless it recomputes exactly the steps you confirmed. Modules (which copy files into `/etc` and `/usr/local` and supply packages) and `sudo` access to `arcus` are root-equivalent: only enable modules you trust, and treat the user who runs `arcus` as an administrator.
 * **State history**: every command that changes the machine is recorded in a private git repository, and `arcus rollback` puts the host file back as of any entry and applies it.
@@ -36,9 +36,21 @@ The project is in early development: until 1.0, commands and file formats may st
 * git for the state history (without it, arcus works and records nothing)
 * To build from source: Go 1.27.5 or newer and Make
 
+### Arch Linux
+
+Install `arcus-bin` (the release binary) or `arcus` (built from source) from the AUR:
+
+```sh
+yay -S arcus-bin
+```
+
+Your AUR helper then upgrades it. aurlock upgrades only what it installed itself, so with aurlock run `aurlock install arcus-bin` once, also on a system `arcus-install` set up.
+
+An arcus installed by hand in `/usr/local/bin` hides the packaged one, so remove it: `sudo rm /usr/local/bin/arcus`. `arcus doctor` reports one that is still in the way.
+
 ### Download
 
-Each release on GitHub has both binaries, static and ready to run, plus `sha256sums.txt`. To install `arcus` on an existing system:
+On Debian and Ubuntu, or on Arch without the AUR, install the release binary. Each release on GitHub has both binaries, static and ready to run, plus `sha256sums.txt`:
 
 ```sh
 curl -fsSLO https://github.com/grunclepug/arcus/releases/latest/download/arcus
@@ -60,7 +72,7 @@ sudo make install   # optional; installs arcus only, arcus-install runs from the
 
 To update, pull and build as yourself, then install: `git pull && make build && sudo make install`. Building under sudo would leave a root-owned `bin/`.
 
-Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`, unless a pacman package owns it; `arcus doctor` asks GitHub too, and notes when a newer release is out.
+Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`; `arcus doctor` asks GitHub too, and notes when a newer release is out. An arcus that a pacman package owns is left to your AUR helper: `update` refuses to replace it, and `doctor` doesn't ask.
 
 ## Usage
 
@@ -189,7 +201,7 @@ modules  = ["aurora"]
 
 ### Passwordless sudo
 
-If you configured unattended runs with a sudoers rule matching `arcus exec-system -stage *`, update that rule when upgrading to 0.23.0. Edit it with `visudo` and use the actual installed binary path and login name.
+If you configured unattended runs with a sudoers rule matching `arcus exec-system -stage *`, update that rule when upgrading to 0.23.0. Edit it with `visudo` and use the actual installed binary path (`/usr/bin/arcus` for the package) and login name.
 
 ```sudoers
 <user> ALL=(root) NOPASSWD: /usr/local/bin/arcus exec-system --proto 1 --op stage -- *
