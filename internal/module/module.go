@@ -504,23 +504,26 @@ func HasUnsafeChars(s string) bool {
 	return false
 }
 
-// checkHomeRelative refuses a path that isn't relative to $HOME. That includes
-// ~/x, which would name a directory called "~" there.
+// homeNames are the ways to write the home directory. arcus expands none of
+// them in a path relative to it, where they would name a directory.
+var homeNames = []string{"~", "$HOME", "${HOME}"}
+
+// checkHomeRelative refuses a path that isn't relative to $HOME, or that names
+// $HOME itself, as ~/x does.
 func checkHomeRelative(p string) error {
-	if homeRelative(p) {
-		return nil
-	}
-	if rest, ok := strings.CutPrefix(p, "~/"); ok {
-		if rest = path.Clean(rest); homeRelative(rest) {
+	first, rest, _ := strings.Cut(p, "/")
+	if slices.Contains(homeNames, first) {
+		if rest = path.Clean(rest); checkHomeRelative(rest) == nil {
 			return fmt.Errorf("%q must be a relative path inside $HOME; write %q", p, rest)
 		}
+	} else if homeRelative(p) {
+		return nil
 	}
 	return fmt.Errorf("%q must be a relative path inside $HOME", p)
 }
 
 func homeRelative(p string) bool {
-	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && p != "." && !strings.HasPrefix(p, "..") &&
-		p != "~" && !strings.HasPrefix(p, "~/")
+	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && p != "." && !strings.HasPrefix(p, "..")
 }
 
 // LinkNames are the module's links as resource names, "path -> target", in

@@ -1670,44 +1670,52 @@ func TestHomeLinks(t *testing.T) {
 	}
 }
 
-// Up to 0.23.19 a home path could start with ~/, which made a directory called
-// "~" in $HOME. A machine that has one gets out by fixing the module, then
-// apply or off. In "~" only what arcus recorded goes, and what has the same
-// name in $HOME itself is never touched.
-func TestLeavingTildeHomePaths(t *testing.T) {
-	const manifest = `
+// A home path could once start with ~/, or $HOME/, which made a directory of
+// that name in $HOME. A machine that has one gets out by fixing the module,
+// then apply or off. In that directory only what arcus recorded goes, and what
+// has the same name in $HOME itself is never touched.
+func TestLeavingLiteralHomeDirs(t *testing.T) {
+	for _, name := range []string{"~", "$HOME", "${HOME}"} {
+		t.Run(name, func(t *testing.T) { testLeavingLiteralHomeDir(t, name) })
+	}
+}
+
+func testLeavingLiteralHomeDir(t *testing.T, name string) {
+	// in puts name in place of ~ at the start of paths.
+	in := func(s string) string { return strings.ReplaceAll(s, "~/", name+"/") }
+	manifest := in(`
 dirs  = ["~/d", "~/full", "~/old/deep"]
 links = { "~/.x" = "~/S/a", "~/.moved" = "S/a" }
 [appimages.app]
 url    = "https://example.org/app"
 sha256 = "%s"
 path   = "~/Apps/app"
-`
+`)
 	setup := func(t *testing.T) (e *env, before map[string]string) {
 		e = newEnv(t)
 		r := e.serveAppImages(map[string]string{"/app": "app"})
-		// The user's own, in $HOME and in "~".
-		for _, d := range []string{"d", "full", "old/deep", "S/a", "~/mine"} {
+		// The user's own, in $HOME and in the directory.
+		for _, d := range []string{"d", "full", "old/deep", "S/a", in("~/mine")} {
 			must(t, os.MkdirAll(filepath.Join(e.home, d), 0o755))
 		}
 		must(t, os.Symlink(filepath.Join(e.home, "S/a"), filepath.Join(e.home, ".moved")))
-		must(t, os.MkdirAll(filepath.Join(e.home, "~/full"), 0o755))
-		must(t, os.WriteFile(filepath.Join(e.home, "~/full/notes"), []byte("mine"), 0o644))
-		must(t, os.Symlink("/elsewhere", filepath.Join(e.home, "~/.moved")))
-		must(t, os.MkdirAll(filepath.Join(e.home, "~/old"), 0o755))
-		must(t, os.MkdirAll(filepath.Join(e.home, "~/Apps"), 0o755))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/full")), 0o755))
+		must(t, os.WriteFile(filepath.Join(e.home, in("~/full/notes")), []byte("mine"), 0o644))
+		must(t, os.Symlink("/elsewhere", filepath.Join(e.home, in("~/.moved"))))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/old")), 0o755))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/Apps")), 0o755))
 		before = e.snapshot()
 
 		// What arcus made there, and its records.
-		for _, d := range []string{"~/d", "~/old/deep"} {
+		for _, d := range []string{in("~/d"), in("~/old/deep")} {
 			must(t, os.Mkdir(filepath.Join(e.home, d), 0o755))
 		}
-		must(t, os.Symlink(filepath.Join(e.home, "~/S/a"), filepath.Join(e.home, "~/.x")))
-		must(t, os.WriteFile(filepath.Join(e.home, "~/Apps/app"), []byte("app"), 0o755))
+		must(t, os.Symlink(filepath.Join(e.home, in("~/S/a")), filepath.Join(e.home, in("~/.x"))))
+		must(t, os.WriteFile(filepath.Join(e.home, in("~/Apps/app")), []byte("app"), 0o755))
 		st := &state.State{Modules: []string{}}
-		st.Own(state.HomeDirs, "m", []string{"~/d", "~/full", "~/old/deep"})
-		st.Own(state.HomeLinks, "m", []string{"~/.moved -> S/a", "~/.x -> ~/S/a"})
-		st.SetAppImage("m", "~/Apps/app", sha("app"))
+		st.Own(state.HomeDirs, "m", []string{in("~/d"), in("~/full"), in("~/old/deep")})
+		st.Own(state.HomeLinks, "m", []string{in("~/.moved -> S/a"), in("~/.x -> ~/S/a")})
+		st.SetAppImage("m", in("~/Apps/app"), sha("app"))
 		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"m\"]\n"), 0o644))
 		must(t, st.Save(filepath.Join(e.home, ".local/state/arcus/state.json")))
 
@@ -1717,19 +1725,19 @@ path   = "~/Apps/app"
 		e.module("m", broken, nil)
 		all := e.snapshot()
 		for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"off", "-y", "-f", "m"}} {
-			if err := e.run(args...); err == nil || !strings.Contains(err.Error(), `dirs: "~/d" must be a relative path inside $HOME; write "d"`) {
-				t.Errorf("%v with ~/ in the module: %v", args, err)
+			if err := e.run(args...); err == nil || !strings.Contains(err.Error(), in(`dirs: "~/d" must be a relative path inside $HOME; write "d"`)) {
+				t.Errorf("%v with %s/ in the module: %v", args, name, err)
 			}
 		}
 		assertSame(t, all, e.snapshot())
-		e.module("m", strings.ReplaceAll(broken, `"~/`, `"`), nil)
+		e.module("m", strings.ReplaceAll(broken, `"`+name+`/`, `"`), nil)
 		return e, before
 	}
 	left := func(t *testing.T, e *env) {
 		t.Helper()
 		for kind, owned := range e.state(false).Owned {
 			for _, n := range owned["m"] {
-				if strings.Contains(n, "~") {
+				if strings.Contains(n, name) {
 					t.Errorf("%s still recorded: %s", kind, n)
 				}
 			}
