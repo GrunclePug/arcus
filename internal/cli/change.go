@@ -1352,7 +1352,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return err
 			}
 		case plan.Install, plan.Enable, plan.Join, plan.Mkdir, plan.Link:
-			if err := a.add(st, steps[i:j], r, save); err != nil {
+			if err := a.add(st, steps[i:j], nil, r, save); err != nil {
 				return err
 			}
 			i = j - 1
@@ -1374,7 +1374,20 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				i = j - 1
 			}
 		case plan.Remove, plan.RemoveLocal, plan.Leave, plan.Rmdir, plan.Unlink, plan.RemoveAppImage:
-			if err := a.remove(st, steps[i:j], in, r, save); err != nil {
+			var installs []plan.Step
+			if s.Kind() == state.Apt {
+				// What is installed goes in the transaction that removes.
+				rest := steps[j:]
+				steps = slices.Clone(steps[:j])
+				for _, t := range rest {
+					if t.Op == plan.Install {
+						installs = append(installs, t)
+					} else {
+						steps = append(steps, t)
+					}
+				}
+			}
+			if err := a.remove(st, steps[i:j], installs, in, r, save); err != nil {
 				return err
 			}
 			i = j - 1
@@ -1424,8 +1437,9 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 // is still recorded so nothing arcus enabled is lost track of. For Link steps,
 // every link that succeeded and matches afterwards is recorded so a matching
 // symlink restored by UserTeardown is owned without claiming unattempted links
-// after a failure. Packages go in one transaction.
-func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save func() error) error {
+// after a failure. Packages go in one transaction, on APT hosts together with
+// the packages to remove.
+func (a *app) add(st *state.State, steps []plan.Step, remove []string, r *system.Runner, save func() error) error {
 	kind := steps[0].Kind()
 	var before, beforeAny, beforeDirect map[string]bool
 	var err error
@@ -1461,9 +1475,12 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	var linked map[string]bool
 	switch steps[0].Op {
 	case plan.Install:
-		if kind == state.AUR {
+		switch {
+		case kind == state.AUR:
 			runErr = r.AURInstall(a.cfg.AURHelper, all)
-		} else {
+		case len(remove) > 0:
+			runErr = system.Apt{}.Exchange(r, all, remove)
+		default:
 			runErr = a.packages.Install(r, all)
 		}
 	case plan.Enable:
@@ -1583,8 +1600,9 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 }
 
 // remove uninstalls or leaves what reconciling ownership releases, each step
-// one kind. It refuses if that is no longer exactly what the plan showed.
-func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *system.Runner, save func() error) error {
+// one kind. It refuses if that is no longer exactly what the plan showed. The
+// packages of installs, on APT hosts, are installed in the same transaction.
+func (a *app) remove(st *state.State, steps, installs []plan.Step, in plan.Input, r *system.Runner, save func() error) error {
 	present, err := a.present(steps[0].Kind()) // all package kinds share one set
 	if err != nil {
 		return err
@@ -1609,12 +1627,15 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 				err = r.AURMarkDeps(a.cfg.AURHelper, kept)
 			}
 		}
-		if err == nil && len(remove) > 0 {
-			if repo {
-				err = a.packages.Remove(r, remove)
-			} else {
-				err = r.AURRemove(a.cfg.AURHelper, remove)
-			}
+		switch {
+		case err != nil:
+		case len(installs) > 0:
+			err = a.add(st, installs, remove, r, save)
+		case len(remove) == 0:
+		case repo:
+			err = a.packages.Remove(r, remove)
+		default:
+			err = r.AURRemove(a.cfg.AURHelper, remove)
 		}
 	case plan.Leave:
 		for _, g := range remove {

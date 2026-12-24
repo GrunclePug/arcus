@@ -319,6 +319,139 @@ func TestAptHeldRemovalRefusesBeforeTeardown(t *testing.T) {
 	}
 }
 
+// swapSetup turns on module old, which owns mawk, the only awk that the
+// unowned base-files needs, and then selects module new with gawk instead.
+func swapSetup(e *env, conflicts ...string) {
+	e.t.Helper()
+	useApt(e)
+	e.sys.SetPackages("base-files", "mawk")
+	e.sys.SetRequires("base-files awk")
+	e.sys.SetMeta(append([]string{"mawk provides awk", "gawk provides awk"}, conflicts...)...)
+	e.module("old", "[packages]\napt = ['mawk', 'tool']\n", map[string]string{"home/.old": "old"})
+	e.module("new", "[packages]\napt = ['gawk']\n", map[string]string{"home/.new": "new"})
+	must(e.t, e.run("on", "-y", "old"))
+	must(e.t, os.WriteFile(e.hostPath(), []byte("modules = ['new']\n"), 0o644))
+}
+
+// aptChanges returns the transactions that apt-get ran, without simulations.
+func (e *env) aptChanges() []string {
+	return slices.DeleteFunc(e.sys.Log(), func(l string) bool {
+		return !strings.HasPrefix(l, "apt-get ") || strings.Contains(l, " -s ")
+	})
+}
+
+func TestAptSwapsProviders(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		conflicts []string
+	}{
+		{"side by side", nil},
+		{"conflicting", []string{"mawk conflicts awk", "gawk conflicts awk"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			swapSetup(e, tc.conflicts...)
+			before := len(e.aptChanges())
+			must(t, e.run("apply", "-y"))
+			for _, line := range []string{"remove apt packages: mawk tool", "install apt packages for new: gawk"} {
+				if !strings.Contains(e.out.String(), line) {
+					t.Errorf("missing %q in:\n%s", line, e.out.String())
+				}
+			}
+			if got, want := e.sys.Packages(), []string{"base-files", "gawk"}; !slices.Equal(got, want) {
+				t.Errorf("installed = %v, want %v", got, want)
+			}
+			changes := e.aptChanges()[before:]
+			if len(changes) != 1 || !strings.HasSuffix(changes[0], " install -- gawk:native mawk:native- tool:native-") {
+				t.Errorf("transactions = %q, want one", changes)
+			}
+			owned := e.state(true).Owned[state.Apt]
+			if len(owned) != 1 || !slices.Equal(owned["new"], []string{"gawk"}) {
+				t.Errorf("ownership = %v, want gawk for new only", owned)
+			}
+			must(t, e.run("plan"))
+			if !strings.Contains(e.out.String(), "Nothing to do.") {
+				t.Errorf("second plan:\n%s", e.out.String())
+			}
+		})
+	}
+}
+
+func TestAptSwapKeepsWhatIsNeeded(t *testing.T) {
+	e := newEnv(t)
+	swapSetup(e)
+	// gawk stands in for mawk, but nothing does for tool.
+	e.sys.SetRequires("base-files awk", "base-files tool")
+	must(t, e.run("apply", "-y"))
+	if line := "remove apt packages: mawk; keep tool, which other packages need, as dependencies"; !strings.Contains(e.out.String(), line) {
+		t.Errorf("missing %q in:\n%s", line, e.out.String())
+	}
+	if got, want := e.sys.Packages(), []string{"base-files", "gawk", "tool"}; !slices.Equal(got, want) {
+		t.Errorf("installed = %v, want %v", got, want)
+	}
+	if got := e.sys.Deps(); !slices.Equal(got, []string{"tool"}) {
+		t.Errorf("automatic = %v, want tool", got)
+	}
+}
+
+func TestAptSwapRefusesUnplannedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		setup      func(*env)
+	}{
+		{"conflict with an unowned package", "remove is disabled", func(e *env) {
+			e.sys.SetPackages("base-files", "mawk", "tool", "rival")
+			e.sys.SetMeta("mawk provides awk", "gawk provides awk", "gawk conflicts rival")
+		}},
+		{"conflict with a package that has to stay", "remove is disabled", func(e *env) {
+			e.sys.SetRequires("base-files mawk")
+			e.sys.SetMeta("gawk conflicts mawk")
+		}},
+		{"held", "Held packages were changed", func(e *env) {
+			must(e.t, os.WriteFile(filepath.Join(e.sys.Dir, "held"), []byte("mawk\n"), 0o644))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			swapSetup(e)
+			tc.setup(e)
+			packages, sudos := e.sys.Packages(), e.sudos
+			for _, args := range [][]string{{"plan"}, {"apply", "-y"}} {
+				if err := e.run(args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%v: %v, want %q", args, err, tc.want)
+				}
+			}
+			if got := e.sys.Packages(); !slices.Equal(got, packages) || e.sudos != sudos {
+				t.Errorf("installed = %v after %d sudo calls, want %v and none", got, e.sudos-sudos, packages)
+			}
+			if _, err := os.Stat(filepath.Join(e.home, ".old")); err != nil {
+				t.Error("home teardown ran:", err)
+			}
+		})
+	}
+}
+
+func TestAptSwapFailsHalfway(t *testing.T) {
+	e := newEnv(t)
+	swapSetup(e)
+	e.sys.Fail("apt-get-midway")
+	if err := e.run("apply", "-y"); err == nil {
+		t.Fatal("apply succeeded")
+	}
+	owned := e.state(true).Owned[state.Apt]
+	if !slices.Equal(owned["new"], []string{"gawk"}) || !slices.Equal(owned["old"], []string{"mawk", "tool"}) {
+		t.Fatalf("ownership = %v, want what was installed and what is left to remove", owned)
+	}
+	e.sys.Fail("")
+	must(t, e.run("apply", "-y"))
+	if got, want := e.sys.Packages(), []string{"base-files", "gawk"}; !slices.Equal(got, want) {
+		t.Errorf("installed = %v, want %v", got, want)
+	}
+	if owned := e.state(true).Owned[state.Apt]; len(owned) != 1 || !slices.Equal(owned["new"], []string{"gawk"}) {
+		t.Errorf("ownership = %v, want gawk for new only", owned)
+	}
+}
+
 func TestAptUsesSharedModuleValidation(t *testing.T) {
 	e := newEnv(t)
 	useApt(e)

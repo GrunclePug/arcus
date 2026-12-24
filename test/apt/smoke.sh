@@ -343,6 +343,34 @@ test "$(cat /etc/arcus-conftest.conf)" = "$(printf '# dist v1\nmode = v1\n')"
 rm -f /etc/apt/sources.list.d/arcus-conftest.list /etc/arcus-conftest.conf.dpkg-dist
 rm -rf "$deb_work"
 echo "PASS: --non-interactive --plan-hash preserved layered conffile across v1->v2 dpkg conflict, wrote .dpkg-dist, and tore down cleanly"
+
+# One apply replaces the only provider of what an installed package needs:
+# awk for base-files, then a mail server for bsd-mailx. All mail servers
+# conflict with each other.
+mkdir -p "$modules/provider"
+touch "$modules/provider/module.toml"
+chown -R "$test_user" "$modules/provider"
+arcus on -y provider
+provider() {
+	printf '[packages]\napt = ["%s"]\n' "$1" > "$modules/provider/module.toml"
+	arcus apply -y
+	test "$(status "$1")" = "ii "
+	arcus plan | grep -Fx 'Nothing to do.'
+}
+provider gawk
+provider mawk
+test "$(status gawk 2>/dev/null || :)" != "ii "
+provider gawk
+test "$(status mawk 2>/dev/null || :)" != "ii "
+test "$(status base-files)" = "ii "
+provider dma
+apt-get -qy install --no-install-recommends bsd-mailx
+{ apt-mark showmanual | grep -Fvx dma; echo nullmailer; } | sort > "$test_home/manual"
+provider nullmailer
+test "$(status dma 2>/dev/null || :)" != "ii "
+test "$(status bsd-mailx)" = "ii "
+apt-mark showmanual | sort | cmp - "$test_home/manual"
+echo "PASS: one apply swapped gawk, mawk and conflicting mail servers under the packages that need them, and marked only the listed ones manual"
 GUEST
 	rm -f "$work/cid"
 done

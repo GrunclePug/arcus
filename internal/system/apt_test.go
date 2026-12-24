@@ -165,11 +165,14 @@ func TestAptCheckSimulatesInstall(t *testing.T) {
 	for name, script := range map[string]string{
 		"apt-cache": "printf 'Package: incoming\\n'",
 		"dpkg":      "echo amd64",
-		"apt-get": `case "$*" in *' remove -- outgoing:native') exit 0 ;; esac
-printf '%s\n' "$*" >> "$APT_TEST_LOG"
+		"apt-get": `printf '%s\n' "$*" >> "$APT_TEST_LOG"
 case "$*" in
   *' --no-remove '*':native') echo 'E: Packages need to be removed but remove is disabled.' >&2; exit 100 ;;
-  *' install -- incoming:native outgoing:native-') printf '%s' "$APT_TEST_RESULT" ;;
+  # While outgoing stays, APT upgrades it and installs what only it needs.
+  *' install -- incoming:native') printf 'Inst dependency (1)\nInst incoming (1)\nInst outgoing [1] (2)\nInst substitute (1)\n' ;;
+  *' install -- incoming:native outgoing:native-') printf 'Remv outgoing [1]\nInst dependency (1)\nInst incoming (1)\n' ;;
+  *' APT::Get::CallResolver=false '*' install -- dependency:native incoming:native substitute:native outgoing:native-'|\
+  *' APT::Get::CallResolver=false '*' install -- dependency:native incoming:native outgoing:native-') printf '%s' "$APT_TEST_RESULT" ;;
   *) echo 'unexpected APT transaction' >&2; exit 1 ;;
 esac`,
 	} {
@@ -194,6 +197,10 @@ esac`,
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove extra:i386") {
 		t.Errorf("install with unplanned removal: %v", err)
 	}
+	t.Setenv("APT_TEST_RESULT", "Inst outgoing [1] (2)\nInst incoming (1)\n")
+	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would not remove outgoing") {
+		t.Errorf("install that skipped planned removal: %v", err)
+	}
 	t.Setenv("APT_TEST_RESULT", "Remv outgoing [1]\n")
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would not install incoming") {
 		t.Errorf("install that skipped requested package: %v", err)
@@ -203,8 +210,8 @@ esac`,
 		t.Fatal(err)
 	}
 	calls := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(calls) != 4 {
-		t.Fatalf("expected one install simulation per check, got %q", calls)
+	if len(calls) != 11 || !strings.HasSuffix(calls[4], " install -- dependency:native incoming:native outgoing:native-") {
+		t.Fatalf("expected the exchange simulated last as it will run, got %q", calls)
 	}
 	for _, call := range calls {
 		if !strings.HasPrefix(call, "-s -y -c ") || !strings.Contains(call, "APT::Get::Mark-Auto=false") || !strings.Contains(call, "APT::Get::Only-Upgrade=false") {
@@ -221,7 +228,6 @@ func TestAptCheckKeepsIncomingDependencies(t *testing.T) {
 		"apt-mark": `test "$1" = -f && test "$*" = "-f $2 -o APT::Cmd::Pattern-Only=true auto -- library:native other:native protected:native" || exit 1
 printf 'temporary marks\n' > "$2"`,
 		"apt-get": `case "$*" in
-  *' remove -- library:native other:native protected:native'|*' remove -- other:native'|*' remove -- other:native protected:native') ;;
   *' install -- incoming:native library:native- other:native- protected:native-'|*' install -- incoming:native other:native- library:native-'|*' install -- incoming:native other:native- protected:native- library:native-')
     printf 'The following packages have unmet dependencies:\n incoming : Depends: library\n'
     exit 100 ;;
@@ -232,6 +238,8 @@ printf 'temporary marks\n' > "$2"`,
     done
     grep -qx 'temporary marks' "$marks" || exit 1
     printf 'Remv other [1]\nInst incoming (1)\n' ;;
+  *' install -- incoming:native')
+    printf 'Inst incoming (1)\n' ;;
   *' install -- incoming:native other:native-')
     printf 'Remv other [1]\nInst incoming (1)\n' ;;
   *' install -- incoming:native other:native- protected:native-')
@@ -254,6 +262,55 @@ esac`,
 	t.Setenv("APT_TEST_EXTRA", "Remv extra [1]\n")
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove extra") {
 		t.Fatalf("install retry with unplanned removal: %v", err)
+	}
+}
+
+func TestAptExchange(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	for name, script := range map[string]string{
+		"dpkg": "echo amd64",
+		"dpkg-query": `for p in incoming dependency libraries tool; do printf '%s\tamd64\tii \n' "$p"; done
+printf 'missing\tamd64\tun \n'`,
+		"apt-mark": `case "$*" in showmanual) echo tool; exit 0 ;; esac
+printf 'apt-mark %s\n' "$*" >> "$APT_TEST_LOG"`,
+		"apt-get": `case "$*" in *'-s '*' install -- incoming:native outgoing:native-')
+  printf 'Inst dependency (1)\nInst incoming (1)\nInst libraries [1] (2)\nInst missing (1)\nInst tool [1] (2)\nRemv unplanned [1]\n'
+  exit 0 ;;
+esac
+printf 'apt-get %s\n' "$*" >> "$APT_TEST_LOG"
+exit "$APT_TEST_EXIT"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("APT_TEST_LOG", log)
+
+	// The marks follow the transaction even if it fails: packages that it
+	// installed or upgraded for another keep or get the auto mark, the
+	// requested one and those marked manual before don't.
+	want := "apt-get -o APT::Cmd::Pattern-Only=true -o APT::Get::AutomaticRemove::Kernels=false -y" +
+		" --no-auto-remove --no-purge -o APT::Get::CallResolver=false -o APT::Get::Mark-Auto=false -o APT::Get::Only-Upgrade=false" +
+		" install -- dependency:native incoming:native libraries:native missing:native tool:native outgoing:native-\n" +
+		"apt-mark -o APT::Cmd::Pattern-Only=true auto -- dependency:native libraries:native\n"
+	for _, exit := range []string{"0", "100"} {
+		t.Setenv("APT_TEST_EXIT", exit)
+		err := (Apt{}).Exchange(&Runner{NoConfirm: true}, []string{"incoming"}, []string{"outgoing"})
+		if (err != nil) != (exit != "0") {
+			t.Errorf("exit %s: error %v", exit, err)
+		}
+		got, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("exit %s ran:\n%swant:\n%s", exit, got, want)
+		}
+		if err := os.Remove(log); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

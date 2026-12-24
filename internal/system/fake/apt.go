@@ -2,12 +2,15 @@ package fake
 
 // The apt fakes share the test package files with pacman. Names ending in
 // :native are unqualified in those files; foreign instances keep their suffix.
+// apt-get judges a transaction by the packages it leaves, with what they
+// provide and conflict with ("meta"), and doesn't resolve dependencies: a
+// simulated install without --no-remove only lists what it would install.
 const aptScript = `#!/bin/sh
 set -eu
 dir=%DIR%
 tool=$(basename "$0")
 printf '%s %s\n' "$tool" "$*" >> "$dir/log"
-touch "$dir/pkgs" "$dir/deps" "$dir/requires"
+touch "$dir/pkgs" "$dir/deps" "$dir/requires" "$dir/meta"
 case $tool in
   apt-config)
     printf "EXT='%s/deps'\n" "$dir"
@@ -29,6 +32,8 @@ esac
 if [ -f "$dir/fail" ] && grep -qx "$tool" "$dir/fail"; then exit 1; fi
 simulate=0
 yes=0
+exact=0
+noremove=0
 marks=
 while [ "$#" -gt 0 ]; do
   case $1 in
@@ -37,8 +42,12 @@ while [ "$#" -gt 0 ]; do
     -c) shift 2 ;;
     -f) marks=$2; shift 2 ;;
     -o)
-      case $2 in Dir::State::extended_states=*) marks=${2#*=} ;; esac
+      case $2 in
+        Dir::State::extended_states=*) marks=${2#*=} ;;
+        APT::Get::CallResolver=false) exact=1 ;;
+      esac
       shift 2 ;;
+    --no-remove) noremove=1; shift ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -49,6 +58,27 @@ if [ "${1:-}" = -- ]; then shift; fi
 drop() {
   awk -v name="$1" '$0 != name' "$dir/$2" > "$dir/$2.tmp"
   mv "$dir/$2.tmp" "$dir/$2"
+}
+# problems leaving arriving: unmet dependencies and conflicts afterwards
+problems() {
+  awk -v leaving=" $1 " -v arriving="$2" '
+    BEGIN { n = split(arriving, a, " "); for (i = 1; i <= n; i++) after[a[i]] = before[a[i]] = 1 }
+    FILENAME == ARGV[1] { before[$1] = 1; if (!index(leaving, " " $1 " ")) after[$1] = 1; next }
+    FILENAME == ARGV[2] { who[++m] = $1; field[m] = $2; what[m] = $3; next }
+    { from[++d] = $1; to[d] = $2 }
+    function has(set, name, but,    i) {
+      if (name in set && name != but) return 1
+      for (i = 1; i <= m; i++)
+        if (field[i] == "provides" && what[i] == name && who[i] in set && who[i] != but) return 1
+      return 0
+    }
+    END {
+      for (i = 1; i <= d; i++)
+        if (from[i] in after && has(before, to[i]) && !has(after, to[i])) print " " from[i] " : Depends: " to[i]
+      for (i = 1; i <= m; i++)
+        if (field[i] == "conflicts" && who[i] in after && has(after, what[i], who[i])) print " " who[i] " : Conflicts: " what[i]
+    }
+  ' "$dir/pkgs" "$dir/meta" "$dir/requires"
 }
 required() {
   while read -r p d; do
@@ -77,25 +107,32 @@ case $op in
       done
       exit 0
     fi
-    if [ "$op" = remove ]; then
-      leaving=" "
-      for p in "$@"; do leaving="$leaving${p%:native} "; done
-      while read -r p d; do
-        case $leaving in *" $d "*) ;; *) continue ;; esac
-        case $leaving in *" $p "*) continue ;; esac
-        if grep -qxF "$p" "$dir/pkgs"; then
-          printf 'The following packages have unmet dependencies:\n %s requires %s\n' "$p" "$d"
+    leaving=
+    arriving=
+    for p in "$@"; do
+      case $op:$p in
+        install:*-) p=${p%-}; leaving="$leaving ${p%:native}" ;;
+        install:*) arriving="$arriving ${p%:native}" ;;
+        remove:*) leaving="$leaving ${p%:native}" ;;
+      esac
+    done
+    if [ "$exact$noremove" != 00 ]; then
+      bad=$(problems "$leaving" "$arriving")
+      if [ -n "$bad" ] && [ "$noremove" = 1 ]; then
+        echo 'E: Packages need to be removed but remove is disabled.' >&2
+        exit 100
+      elif [ -n "$bad" ]; then
+        printf 'The following packages have unmet dependencies:\n%s\n' "$bad"
+        exit 100
+      fi
+    fi
+    if [ "$yes" = 1 ] && [ -f "$dir/held" ]; then
+      for p in $leaving; do
+        if grep -qxF "$p" "$dir/held"; then
+          echo 'E: Held packages were changed' >&2
           exit 100
         fi
-      done < "$dir/requires"
-      if [ "$yes" = 1 ] && [ -f "$dir/held" ]; then
-        for p in "$@"; do
-          if grep -qxF "${p%:native}" "$dir/held"; then
-            echo 'E: Held packages were changed' >&2
-            exit 100
-          fi
-        done
-      fi
+      done
     fi
     for p in "$@"; do
       if [ "$simulate" = 1 ]; then
@@ -106,9 +143,15 @@ case $op in
         esac
         continue
       fi
+      act=$op
+      case $op:$p in install:*-)
+        act=remove
+        p=${p%-}
+        if [ -f "$dir/fail" ] && grep -qx "$tool-midway" "$dir/fail"; then exit 100; fi ;;
+      esac
       p=${p%:native}
       drop "$p" deps
-      case $op in
+      case $act in
         auto) echo "$p" >> "$dir/deps" ;;
         install) grep -qxF "$p" "$dir/pkgs" || echo "$p" >> "$dir/pkgs" ;;
         remove) drop "$p" pkgs ;;

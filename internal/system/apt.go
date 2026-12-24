@@ -282,58 +282,70 @@ func aptNames(names []string) []string {
 }
 
 func (a Apt) Check(install, release []string) ([]string, error) {
-	remove, kept, err := a.release(release)
-	if err != nil {
-		return nil, fmt.Errorf("checking removal of %s: %w", strings.Join(release, " "), err)
-	}
 	if len(install) == 0 {
+		kept, err := aptKept(release, nil, a.checkRemove)
+		if err != nil {
+			return nil, fmt.Errorf("checking removal of %s: %w", strings.Join(release, " "), err)
+		}
 		return kept, nil
 	}
 	if err := a.checkCandidates(install); err != nil {
 		return nil, err
 	}
-
-	err = a.checkInstall(install, remove)
-	if err != nil && len(remove) > 0 && aptBrokenDependencies(err) {
-		remove, kept, err = a.keepForInstall(install, remove, kept)
+	var kept []string
+	if len(release) > 0 {
+		closure, removed, err := aptClosure(install, nil)
 		if err == nil {
-			err = a.checkInstall(install, remove)
+			kept, err = aptKept(release, install, func(remove []string) error {
+				return checkInstall(install, closure, remove)
+			})
+		}
+		if remove := aptWithout(release, kept); err == nil && len(remove) > 0 {
+			// Again as Exchange does it, without what only these needed.
+			if closure, _, err = aptClosure(install, remove); err == nil {
+				err = checkInstall(install, closure, remove)
+			}
+		}
+		if err != nil {
+			for _, name := range release {
+				delete(removed, name)
+			}
+			if aptBrokenDependencies(err) && len(removed) > 0 {
+				err = fmt.Errorf("APT would also remove %s", strings.Join(slices.Sorted(maps.Keys(removed)), " "))
+			}
+			return nil, fmt.Errorf("checking installation of %s with removal of %s: %w",
+				strings.Join(install, " "), strings.Join(release, " "), err)
 		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("checking installation of %s: %w", strings.Join(install, " "), err)
+	if len(kept) == len(release) {
+		if err := checkInstall(install, nil, nil); err != nil {
+			return nil, fmt.Errorf("checking installation of %s: %w", strings.Join(install, " "), err)
+		}
 	}
 	return kept, nil
 }
 
-// keepForInstall rechecks releases with the incoming packages in the simulation.
-func (a Apt) keepForInstall(install, remove, kept []string) ([]string, []string, error) {
-	unrequired, err := aptReleasedRemovals(remove, install)
+// aptClosure returns the packages that APT installs or upgrades for install
+// when remove goes, themselves included, and all that it would remove.
+func aptClosure(install, remove []string) ([]string, map[string]bool, error) {
+	out, err := aptSimulate(append([]string{"--no-auto-remove", "--no-purge"}, aptInstall...), aptExchangeNames(install, remove))
 	if err != nil {
 		return nil, nil, err
 	}
-	retry, needed, err := aptSplitRelease(remove, unrequired, func(names []string) error {
-		return a.checkInstall(install, names)
-	})
+	native, err := aptArchitecture()
 	if err != nil {
 		return nil, nil, err
 	}
-	kept = append(kept, needed...)
-	// The remaining removals must still work before the install runs.
-	remove, needed, err = a.release(retry)
-	return remove, append(kept, needed...), err
+	return slices.Sorted(maps.Keys(aptSimulatedInstalls(out, native))), aptSimulatedRemovals(out, native), nil
 }
 
-func (Apt) checkInstall(install, remove []string) error {
-	op := []string{"--no-remove"}
-	names := aptNames(install)
+// checkInstall simulates Install, or Exchange if there is something to remove.
+func checkInstall(install, closure, remove []string) error {
+	op, names := aptInstallOnly, aptNames(install)
 	if len(remove) > 0 {
-		op = []string{"--no-auto-remove", "--no-purge"}
-		for _, name := range aptNames(remove) {
-			names = append(names, name+"-")
-		}
+		op, names = aptExchange, aptExchangeNames(closure, remove)
 	}
-	out, err := aptSimulate(append(op, aptInstall...), names)
+	out, err := aptSimulate(op, names)
 	if err != nil {
 		return err
 	}
@@ -341,17 +353,21 @@ func (Apt) checkInstall(install, remove []string) error {
 	if err != nil {
 		return err
 	}
-	if len(remove) > 0 {
-		removed := aptSimulatedRemovals(out, native)
-		for _, name := range remove {
-			delete(removed, aptQueryName(name, native))
+	removed := aptSimulatedRemovals(out, native)
+	var skipped []string
+	for _, name := range remove {
+		if !removed[aptQueryName(name, native)] {
+			skipped = append(skipped, name)
 		}
-		if len(removed) > 0 {
-			return fmt.Errorf("APT would also remove %s", strings.Join(slices.Sorted(maps.Keys(removed)), " "))
-		}
+		delete(removed, aptQueryName(name, native))
+	}
+	if len(skipped) > 0 {
+		return fmt.Errorf("APT would not remove %s", strings.Join(skipped, " "))
+	}
+	if len(removed) > 0 {
+		return fmt.Errorf("APT would also remove %s", strings.Join(slices.Sorted(maps.Keys(removed)), " "))
 	}
 	installed := aptSimulatedInstalls(out, native)
-	var skipped []string
 	for _, name := range install {
 		if !installed[aptQueryName(name, native)] {
 			skipped = append(skipped, name)
@@ -395,15 +411,60 @@ func (Apt) checkCandidates(names []string) error {
 	return nil
 }
 
-var aptInstall = []string{"-o", "APT::Get::Mark-Auto=false", "-o", "APT::Get::Only-Upgrade=false", "install"}
+var (
+	aptInstall     = []string{"-o", "APT::Get::Mark-Auto=false", "-o", "APT::Get::Only-Upgrade=false", "install"}
+	aptInstallOnly = append([]string{"--no-remove"}, aptInstall...)
+
+	// Without its resolver, APT can't add reverse dependencies to a removal or
+	// install substitutes. It still checks dependencies under its lock.
+	aptNoResolver = []string{"--no-auto-remove", "--no-purge", "-o", "APT::Get::CallResolver=false"}
+	aptRemoval    = slices.Concat(aptNoResolver, []string{"remove"})
+	aptExchange   = slices.Concat(aptNoResolver, aptInstall)
+)
 
 func (Apt) Install(r *Runner, names []string) error {
-	return aptChange(r, append([]string{"--no-remove"}, aptInstall...), names)
+	return aptChange(r, aptInstallOnly, aptNames(names))
 }
 
-// aptRemoval prevents APT from adding reverse dependencies to the removal
-// or installing substitutes. It still checks dependencies under its lock.
-var aptRemoval = []string{"--no-auto-remove", "--no-purge", "-o", "APT::Get::CallResolver=false", "remove"}
+// aptWithout returns the names that aren't in drop.
+func aptWithout(names, drop []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(drop, n) })
+}
+
+// aptExchangeNames names no package both ways: APT would keep it and succeed.
+func aptExchangeNames(install, remove []string) []string {
+	names := aptNames(aptWithout(install, remove))
+	for _, name := range aptNames(remove) {
+		names = append(names, name+"-")
+	}
+	return names
+}
+
+// Exchange installs and removes packages in one transaction, so that what
+// needs a provider they replace never goes without one. It names every
+// package that changes, and APT does exactly that or refuses.
+func (a Apt) Exchange(r *Runner, install, remove []string) error {
+	closure, _, err := aptClosure(install, remove)
+	if err != nil {
+		return err
+	}
+	manual, err := a.Explicit()
+	if err != nil {
+		return err
+	}
+	runErr := aptChange(r, aptExchange, aptExchangeNames(closure, remove))
+	// Being named marked the dependencies manual, also if APT failed halfway.
+	// Mark-Auto=true would drop the new packages that nothing needs instead.
+	installed, err := a.Installed()
+	if err != nil {
+		return errors.Join(runErr, err)
+	}
+	auto := slices.DeleteFunc(aptWithout(closure, install), func(n string) bool { return !installed[n] || manual[n] })
+	if len(auto) == 0 {
+		return runErr
+	}
+	return errors.Join(runErr, a.Mark(r, false, auto))
+}
 
 func (Apt) checkRemove(names []string) error {
 	out, err := aptSimulate(aptRemoval, aptNames(names))
@@ -450,23 +511,25 @@ func aptBrokenDependencies(err error) bool {
 		strings.Contains(msg, "Unsatisfied dependencies:\n")
 }
 
-// release asks APT which released packages can leave without breaking installed
-// dependencies. On a dependency refusal, a temporary set of install marks
-// lets autoremove find groups that can leave together, including cycles.
-func (a Apt) release(names []string) ([]string, []string, error) {
+// aptKept returns the packages of names that must stay because something
+// installed, or about to be, needs them. check simulates removing packages.
+// On a dependency refusal, a temporary set of install marks lets autoremove
+// find groups that can leave together, including cycles.
+func aptKept(names, install []string, check func([]string) error) ([]string, error) {
 	if len(names) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
-	if err := a.checkRemove(names); err == nil {
-		return names, nil, nil
+	if err := check(names); err == nil {
+		return nil, nil
 	} else if !aptBrokenDependencies(err) {
-		return nil, nil, err
+		return nil, err
 	}
-	unrequired, err := aptReleasedRemovals(names, nil)
+	unrequired, err := aptReleasedRemovals(names, install)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return aptSplitRelease(names, unrequired, a.checkRemove)
+	_, kept, err := aptSplitRelease(names, unrequired, check)
+	return kept, err
 }
 
 func aptSplitRelease(names []string, unrequired map[string]bool, check func([]string) error) ([]string, []string, error) {
@@ -538,7 +601,7 @@ func aptReleasedRemovals(names, install []string) (map[string]bool, error) {
 }
 
 func (Apt) Remove(r *Runner, names []string) error {
-	return aptChange(r, aptRemoval, names)
+	return aptChange(r, aptRemoval, aptNames(names))
 }
 
 func aptChange(r *Runner, op, names []string) error {
@@ -553,7 +616,7 @@ func aptChange(r *Runner, op, names []string) error {
 		env = append(env, "UCF_FORCE_CONFFOLD=1")
 	}
 	args = append(args, op...)
-	args = append(append(args, "--"), aptNames(names)...)
+	args = append(append(args, "--"), names...)
 	return r.runIn("", env, "apt-get", args...)
 }
 
