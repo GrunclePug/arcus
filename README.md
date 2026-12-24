@@ -216,7 +216,7 @@ When `~/.config/arcus` is in a git repository, as with a dotfiles repository, ea
 * `make vuln`: check the code against the Go vulnerability database with govulncheck (needs network access).
 * `make build`: build `bin/arcus` and `bin/arcus-install`.
 * `make release`: build both and write `bin/sha256sums.txt`. Pushing a `v*` tag that matches `VERSION` in `config.mk` makes CI publish them as a GitHub release.
-* `make aur`: build the AUR packages `arcus` and `arcus-bin` of the published release `VERSION` in `bin/aur`, from the recipes in [aur/](aur/) (needs Arch and `pacman-contrib`).
+* `make aur`: build the AUR packages `arcus` and `arcus-bin` of the published release `VERSION` in `bin/aur`, from the recipes in [aur/](aur/) (needs Arch and `pacman-contrib`). `aur/push.sh` pushes them to the AUR. After a release, CI does both once the repository variable `AUR_PUBLISH` is `true` and the environment `aur`, limited to `v*` tags, has the AUR account's key in the secret `AUR_SSH_KEY`.
 * `make apt-test`: run the manager in Ubuntu 24.04, Ubuntu 26.04 and Debian 13 containers (needs Docker and network access for the images and packages; set `IMAGES` to override).
 * `make vm-test`: boot the Arch ISO in QEMU and run `arcus-install` there (needs `qemu-base` and `edk2-ovmf`; slow).
 * `make vm-try`: run the installer TUI by hand in a QEMU window; `make vm-try BOOT=1` boots what it installed (needs `qemu-ui-gtk`).
