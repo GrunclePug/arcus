@@ -776,15 +776,6 @@ func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 	return out
 }
 
-// Inside reports whether host is at link or below it, also under another name
-// that a symlink gives it, once what is at the paths in gone is gone.
-func (s *Stacker) Inside(host, link string, gone []string) bool {
-	l := s.Later(gone)
-	at := l.place(link)
-	l.now[at] = "" // what is below link is inside, wherever link leads
-	return isWithin(l.place(host), at)
-}
-
 func collidesAny(a, b []string) bool {
 	for _, x := range a {
 		for _, y := range b {
@@ -888,45 +879,49 @@ func (s *Stacker) LedgerCollisions(host string, stack []string, off map[string]b
 }
 
 // InTheWay returns what is sure to keep a link to target from being made at
-// host once the layers of stack in off are gone and the paths in freed are too:
+// host in later, once the layers of stack that go are off:
 //   - the entry whose replaced file comes back there, and its module;
 //   - or, as an entry with only a Host, what is at host now and stays. A module
 //     with it has files in that directory, so it has to go off before the
 //     directory is moved.
 //
-// LedgerCollisions must have ruled out the layers that stay. What isn't sure
-// shows when the link is made: whether a directory that arcus may remove is
-// empty by then, where host is once a symlink above it goes, and which symlinks
-// to a unit go when it is disabled.
-func (s *Stacker) InTheWay(host, target string, stack []string, off map[string]bool, freed []string) (e Entry, by string, err error) {
+// LedgerCollisions must have ruled out the layers that stay, and Link what is
+// at host once a symlink above it goes. What isn't sure shows when the link is
+// made.
+func (s *Stacker) InTheWay(host, target string, stack []string, later *Later) (e Entry, by string, err error) {
 	ledgers, err := s.loadStack(stack)
 	if err != nil {
 		return Entry{}, "", err
 	}
-	above := s.symlinkedParent(host)
-	if slices.Contains(freed, above) || slices.ContainsFunc(ledgers, func(l *Ledger) bool { return l != nil && l.find(above) >= 0 }) {
+	place := later.place(host)
+	if place != today(host) {
 		return Entry{}, "", nil
 	}
 
+	info, err := os.Lstat(host)
+	if err != nil && !isAbsent(err) {
+		return Entry{}, "", err
+	}
+	moved := err == nil && info.Mode()&os.ModeSymlink != 0
+
 	hosts := s.hostAliases(host)
-	at := func(p string) bool { return slices.Contains(hosts, p) }
-	clears := slices.ContainsFunc(freed, func(f string) bool { return slices.ContainsFunc(s.hostAliases(f), at) })
 	inside := ""
 	seen := map[string]bool{}
 	for i, l := range ledgers {
 		if l == nil {
 			continue
 		}
-		clears = clears || off[stack[i]] && slices.ContainsFunc(l.CreatedDirs, at)
 		for _, e := range l.Entries {
 			if !isWithin(e.Host, s.Target) {
 				return Entry{}, "", nil // recorded under another name of $HOME
 			}
-			// No layer keeps a backup at host, so one there moves away.
-			clears = clears || at(e.Backup)
-			below := slices.ContainsFunc(hosts, func(h string) bool { return h != e.Host && isWithin(e.Host, h) })
-			if seen[e.Host] || !at(e.Host) && !below {
+			at := slices.Contains(hosts, e.Host)
+			below := !at && slices.ContainsFunc(hosts, func(h string) bool { return isWithin(e.Host, h) })
+			if seen[e.Host] || !at && !below {
 				continue
+			}
+			if below && moved {
+				return Entry{}, "", nil // CheckTeardown says to put the directory back
 			}
 			seen[e.Host] = true // the lowest layer has the file that comes back
 			back := false
@@ -945,22 +940,11 @@ func (s *Stacker) InTheWay(host, target string, stack []string, off map[string]b
 					return Entry{}, "", nil
 				}
 				return e, stack[i], nil
-			default:
-				// Teardown leaves a copy whose backup is missing (see planStep).
-				clears = clears || e.Kind == KindLink || e.Backup == ""
 			}
 		}
 	}
 
-	info, err := os.Lstat(host)
-	switch {
-	case clears || errors.Is(err, iofs.ErrNotExist):
-		return Entry{}, "", nil
-	case err != nil:
-		return Entry{}, "", err
-	case info.Mode()&os.ModeSymlink != 0 && slices.ContainsFunc(s.CopyDirs, func(d string) bool {
-		return isWithin(s.followSymlinks(filepath.Dir(host)), s.followSymlinks(d))
-	}):
+	if later.free(place) {
 		return Entry{}, "", nil
 	}
 	return Entry{Host: host}, inside, nil

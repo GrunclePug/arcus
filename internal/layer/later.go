@@ -1,6 +1,7 @@
 package layer
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,22 +10,77 @@ import (
 // Later is the file tree later in a run, for looking ahead: without what goes
 // first, and with the directories and links made by then.
 type Later struct {
-	now   map[string]string // by place, the target of a link made, or "" for what is gone
-	links []string          // the places of the symlinks that are gone
-	made  map[string]string // by place, what a directory or link was made for
+	goes     map[string]bool   // the places of what goes
+	links    []string          // those of them that are symlinks today
+	units    []string          // the units whose links go
+	unitDirs []string          // the places of the directories they go from
+	now      map[string]string // by place, the target of a link made
+	made     map[string]string // by place, what a directory or link was made for
 }
 
-// Later returns the tree once what is at the paths in gone is gone.
-func (s *Stacker) Later(gone []string) *Later {
-	l := &Later{now: map[string]string{}, made: map[string]string{}}
-	for _, p := range gone {
-		place := resolveHost(p, "", s.followSymlinks)
-		l.now[place] = ""
-		if _, err := os.Readlink(place); err == nil {
-			l.links = append(l.links, place)
+// Later returns the tree once units are disabled, then the layers of stack in off
+// are gone, then the links and files at the paths in gone, and last the
+// directories in dirs. As in the run, a directory goes only if there is nothing
+// left in it when its turn comes, so one that a layer created stays if it holds
+// one of the others. What a layer that stays needs is left to LedgerCollisions.
+func (s *Stacker) Later(units, stack []string, off map[string]bool, gone, dirs []string) (*Later, error) {
+	ledgers, err := s.loadStack(stack)
+	if err != nil {
+		return nil, err
+	}
+	l := &Later{goes: map[string]bool{}, units: units, now: map[string]string{}, made: map[string]string{}}
+	if len(units) > 0 {
+		for _, d := range s.CopyDirs {
+			l.unitDirs = append(l.unitDirs, s.followSymlinks(d))
 		}
 	}
-	return l
+	place := func(p string) string { return resolveHost(p, "", s.followSymlinks) }
+	remove := func(p string) {
+		at := place(p)
+		l.goes[at] = true
+		if _, err := os.Readlink(at); err == nil {
+			l.links = append(l.links, at)
+		}
+	}
+	// The deepest first, as in the run.
+	rmdir := func(dirs []string) {
+		places := make([]string, len(dirs))
+		for i, d := range dirs {
+			places[i] = place(d)
+		}
+		slices.SortFunc(places, func(a, b string) int { return len(b) - len(a) })
+		for _, at := range places {
+			if info, err := os.Lstat(at); err == nil && info.IsDir() && l.empty(at) {
+				l.goes[at] = true
+			}
+		}
+	}
+
+	var created []string
+	for i, ledger := range ledgers {
+		if ledger == nil {
+			continue
+		}
+		for _, e := range ledger.Entries {
+			// A backup goes with the layer it is of, or back to its host.
+			if e.Backup != "" {
+				remove(e.Backup)
+			}
+			// Teardown leaves a copy whose backup is missing (see planStep).
+			if off[stack[i]] && (e.Kind == KindLink || e.Backup == "" || exists(e.Backup)) {
+				remove(e.Host)
+			}
+		}
+		if off[stack[i]] {
+			created = append(created, ledger.CreatedDirs...)
+		}
+	}
+	rmdir(created)
+	for _, p := range gone {
+		remove(p)
+	}
+	rmdir(dirs)
+	return l, nil
 }
 
 func (l *Later) place(path string) string {
@@ -42,10 +98,51 @@ func (l *Later) readlink(place string) (string, error) {
 }
 
 // gone reports whether what is on disk at place goes, or is only there through a
-// symlink that does. A directory that goes stays if there is something in it.
+// symlink that does.
 func (l *Later) gone(place string) bool {
-	_, ok := l.now[place]
-	return ok || slices.ContainsFunc(l.links, func(p string) bool { return isWithin(place, p) })
+	return l.goes[place] || slices.ContainsFunc(l.links, func(p string) bool { return isWithin(place, p) })
+}
+
+// free reports whether nothing is sure to be at place by then. It can't tell for
+// a directory that it can't read.
+func (l *Later) free(place string) bool {
+	info, err := os.Lstat(place)
+	if err != nil || l.gone(place) {
+		return true
+	}
+	dir, name := filepath.Split(place)
+	unit := slices.ContainsFunc(l.unitDirs, func(d string) bool { return isWithin(filepath.Clean(dir), d) })
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		// Disabling a unit removes the links with its name and those to it.
+		dest, _ := os.Readlink(place)
+		return unit && slices.ContainsFunc([]string{name, dest, followSymlinks(place, os.Readlink)}, func(p string) bool {
+			return slices.Contains(l.units, filepath.Base(p))
+		})
+	case !info.IsDir():
+		return false
+	case name == BackupDir, filepath.Base(dir) == BackupDir:
+		return l.empty(place) // goes with the last thing in it
+	case unit && slices.Contains([]string{".wants", ".requires", ".upholds"}, filepath.Ext(name)):
+		links, _ := os.ReadDir(place)
+		return len(links) > 0 && l.empty(place) // goes with the last link, not without one
+	}
+	return false
+}
+
+// empty reports whether nothing is sure to be in the directory at place by then.
+func (l *Later) empty(place string) bool {
+	entries, _ := os.ReadDir(place)
+	return !slices.ContainsFunc(entries, func(d os.DirEntry) bool { return !l.free(filepath.Join(place, d.Name())) })
+}
+
+// Inside reports whether host is at link or below it, also under another name
+// that a symlink gives it, before anything is made.
+func (l *Later) Inside(host, link string) bool {
+	before := &Later{goes: maps.Clone(l.goes), links: l.links}
+	at := before.place(link)
+	before.goes[at] = true // what is below link is inside, wherever link leads
+	return isWithin(before.place(host), at)
 }
 
 // Mkdir makes dir and what is missing above it. If it can't, it returns the path
@@ -68,6 +165,11 @@ func (l *Later) Mkdir(dir, by string) (at, what string) {
 	return "", ""
 }
 
+// today is the place of path as the tree is now.
+func today(path string) string {
+	return resolveHost(path, "", func(dir string) string { return followSymlinks(dir, os.Readlink) })
+}
+
 // Link makes a link to target at path. If something else is there by then, it
 // returns where that is, and what it was made for, if it was. What path leads to
 // already is left to InTheWay.
@@ -76,8 +178,7 @@ func (l *Later) Link(path, target, by string) (at, what string) {
 	if what := l.made[place]; what != "" && l.now[place] != target {
 		return place, what
 	}
-	today := resolveHost(path, "", func(dir string) string { return followSymlinks(dir, os.Readlink) })
-	if dest, _ := os.Readlink(place); place != today && dest != target && exists(place) && !l.gone(place) {
+	if dest, _ := os.Readlink(place); place != today(path) && dest != target && exists(place) && !l.gone(place) {
 		return place, ""
 	}
 	l.now[place], l.made[place] = target, by

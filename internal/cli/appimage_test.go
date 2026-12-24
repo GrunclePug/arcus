@@ -316,16 +316,21 @@ func TestAppImageReplacesAHomeLink(t *testing.T) {
 	}
 }
 
-// And the other way round: the AppImage goes before the link is made.
+// And the other way round: the AppImage goes before the link is made, and so does
+// the listed directory it was in.
 func TestHomeLinkReplacesAnAppImage(t *testing.T) {
-	e := newEnv(t)
-	r := e.serveAppImages(map[string]string{"/app": "app"})
-	e.appImageModule(r, "/app", "app", "")
-	must(t, e.run("on", "-y", "desk"))
-	e.module("desk", "links = { \"Applications/app.AppImage\" = \"Sync/app\" }\n", nil)
-	must(t, e.run("apply", "-y"))
-	if got, err := os.Readlink(filepath.Join(e.home, appRel)); err != nil || got != filepath.Join(e.home, "Sync/app") {
-		t.Errorf("after apply: %q, %v", got, err)
+	for _, p := range []string{appRel, "Applications"} {
+		t.Run(p, func(t *testing.T) {
+			e := newEnv(t)
+			r := e.serveAppImages(map[string]string{"/app": "app"})
+			e.module("desk", fmt.Sprintf("dirs = [\"Applications\"]\n[appimages.app]\nurl = %q\nsha256 = %q\n", r.URL+"/app", sha("app")), nil)
+			must(t, e.run("on", "-y", "desk"))
+			e.module("desk", fmt.Sprintf("links = { %q = \"Sync/app\" }\n", p), nil)
+			must(t, e.run("apply", "-y"))
+			if got, err := os.Readlink(filepath.Join(e.home, p)); err != nil || got != filepath.Join(e.home, "Sync/app") {
+				t.Errorf("after apply: %q, %v", got, err)
+			}
+		})
 	}
 }
 

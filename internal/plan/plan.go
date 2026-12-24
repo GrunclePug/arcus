@@ -480,22 +480,24 @@ func User(in Input, h Half) ([]Step, error) {
 	}
 	images := appImageRemovals(in, h)
 	rmdirs := removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)
-	freed := slices.Clone(unlinked)
-	for _, s := range slices.Concat(images, rmdirs) {
-		for _, n := range s.Names {
-			freed = append(freed, filepath.Join(h.Layer.Target, n))
-		}
-	}
 	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)
 	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
-	if err := checkHomeSteps(in, h, mkdirs, links, freed); err != nil {
-		return nil, err
-	}
+	var steps []Step
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
+	if err == nil {
+		steps, err = unitRemovals(in, h, layers, UserTeardown, state.UserUnits)
+	}
+	units := unitsGone(h, steps)
 	if err != nil {
+		// It isn't known which ones go, so none of their links is in the way.
+		for u, along := range h.UnitDisable {
+			units = append(append(units, u), along.Units...)
+		}
+	}
+	// What these say about a link that clashes helps more than the errors above.
+	if err := checkHomeSteps(in, h, mkdirs, links, units, slices.Concat(unlinked, homePaths(h, images)), homePaths(h, rmdirs)); err != nil {
 		return nil, err
 	}
-	steps, err := unitRemovals(in, h, layers, UserTeardown, state.UserUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -622,31 +624,50 @@ func (h Half) alsoAfter(layers layerPlan) (map[string][]string, error) {
 	return also, nil
 }
 
+// unitsGone returns the units whose links are gone after steps: what disabling
+// takes along, without what is enabled again.
+func unitsGone(h Half, steps []Step) []string {
+	var gone []string
+	for _, s := range steps {
+		switch s.Op {
+		case Disable:
+			for _, u := range s.Names {
+				gone = append(append(gone, u), h.UnitDisable[u].Units...)
+			}
+		case ReEnable:
+			gone = slices.DeleteFunc(gone, func(u string) bool { return slices.Contains(s.Names, u) })
+		}
+	}
+	return gone
+}
+
+// homePaths returns the paths in $HOME that steps name.
+func homePaths(h Half, steps []Step) []string {
+	var paths []string
+	for _, s := range steps {
+		for _, n := range s.Names {
+			paths = append(paths, filepath.Join(h.Layer.Target, n))
+		}
+	}
+	return paths
+}
+
 // checkHomeSteps checks the directories and links being created or adopted, in
-// the order they are made. freed lists what the run removes besides layers.
-func checkHomeSteps(in Input, h Half, mkdirs, links []Step, freed []string) error {
+// the order they are made. The rest lists what the run removes besides layers:
+// the links of units, links and files, and directories if they are empty.
+func checkHomeSteps(in Input, h Half, mkdirs, links []Step, units, gone, rmdirs []string) error {
 	if len(mkdirs)+len(links) == 0 || h.Layer == nil {
 		return nil
 	}
 	h.Layer = h.Layer.Snapshot()
 	off := map[string]bool{}
-	gone := slices.Clone(freed)
 	for _, name := range h.State.Modules {
-		if slices.Contains(in.Desired, name) {
-			continue
-		}
-		off[name] = true
-		l, err := h.Layer.LoadLedger(name)
-		if err != nil {
-			return err
-		}
-		if l != nil {
-			for _, e := range l.Entries {
-				gone = append(gone, e.Host)
-			}
-		}
+		off[name] = !slices.Contains(in.Desired, name)
 	}
-	later := h.Layer.Later(gone)
+	later, err := h.Layer.Later(units, h.State.Modules, off, gone, rmdirs)
+	if err != nil {
+		return err
+	}
 	declares := in.Declares(state.HomeLinks)
 	for _, m := range in.Desired {
 		for _, n := range declares[m] {
@@ -658,7 +679,7 @@ func checkHomeSteps(in Input, h Half, mkdirs, links []Step, freed []string) erro
 	if err := checkHomeDirs(in, h, mkdirs, off, later); err != nil {
 		return err
 	}
-	return checkHomeLinks(in, h, links, freed, gone, off, later)
+	return checkHomeLinks(in, h, links, off, later)
 }
 
 func dirOf(mod, dir string) string { return fmt.Sprintf("module %s lists ~/%s in dirs", mod, dir) }
@@ -734,7 +755,7 @@ func checkHomeDirs(in Input, h Half, dirs []Step, off map[string]bool, later *la
 // being created where something else is by then, or below something that isn't a
 // directory. It makes them in later. Only link paths can collide, never their
 // targets.
-func checkHomeLinks(in Input, h Half, links []Step, freed, gone []string, off map[string]bool, later *layer.Later) error {
+func checkHomeLinks(in Input, h Half, links []Step, off map[string]bool, later *layer.Later) error {
 	declares, dirs := in.Declares(state.HomeLinks), in.Declares(state.HomeDirs)
 	for _, s := range links {
 		if s.Op != Link && s.Op != Adopt {
@@ -756,7 +777,7 @@ func checkHomeLinks(in Input, h Half, links []Step, freed, gone []string, off ma
 				for _, other := range declares[m] {
 					q, otherTarget, _ := module.SplitLink(other)
 					otherHost := filepath.Join(h.Layer.Target, q)
-					inside, around := h.Layer.Inside(host, otherHost, gone), h.Layer.Inside(otherHost, host, gone)
+					inside, around := later.Inside(host, otherHost), later.Inside(otherHost, host)
 					same := inside && around && target == otherTarget
 					if (inside || around) && !same {
 						return fmt.Errorf("modules %s and %s link the same path, or one inside the other: ~/%s to ~/%s, and ~/%s to ~/%s; drop one of the links", s.Module, m, p, target, q, otherTarget)
@@ -798,7 +819,7 @@ func checkHomeLinks(in Input, h Half, links []Step, freed, gone []string, off ma
 			} else if at != "" {
 				return fmt.Errorf("%s, but there is something at %s already: move it away, then run the command again", by, tilde(h, at))
 			}
-			e, of, err := h.Layer.InTheWay(host, to, h.State.Modules, off, freed)
+			e, of, err := h.Layer.InTheWay(host, to, h.State.Modules, later)
 			if err != nil {
 				return fmt.Errorf("module %s links ~/%s: %w", s.Module, p, err)
 			}
@@ -806,7 +827,7 @@ func checkHomeLinks(in Input, h Half, links []Step, freed, gone []string, off ma
 				// Moving away a directory that a module lists would only bring it back.
 				for _, m := range in.Desired {
 					for _, d := range dirs[m] {
-						if h.Layer.Inside(filepath.Join(h.Layer.Target, d), host, gone) {
+						if later.Inside(filepath.Join(h.Layer.Target, d), host) {
 							return fmt.Errorf("%s, but %s; drop one of the two", by, dirOf(m, d))
 						}
 					}
