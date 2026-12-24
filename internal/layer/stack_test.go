@@ -562,6 +562,19 @@ func TestCrashAtAnyPointConverges(t *testing.T) {
 	}
 }
 
+// A file that appears where a link goes, after the last check, is kept.
+func TestActivationKeepsAFileThatAppears(t *testing.T) {
+	sb := newSandbox(t, halves[0])
+	sb.moduleFile("p", "f", "module")
+	sb.s.CrashHook = func() { sb.hostFile("f", "the user's") }
+	if err := sb.activate("p"); !errors.Is(err, iofs.ErrExist) {
+		t.Fatalf("Activate = %v, want a refusal", err)
+	}
+	if got := sb.read("f"); got != "the user's" {
+		t.Errorf("f = %q, want the user's file", got)
+	}
+}
+
 func TestDirectoryCollisionRejected(t *testing.T) {
 	eachHalf(t, func(t *testing.T, sb *sandbox) {
 		sb.hostFile("conf/inner", "x")

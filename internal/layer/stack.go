@@ -407,7 +407,12 @@ func (s *Stacker) readSource(tree, rel string) ([]byte, os.FileMode, error) {
 
 func (s *Stacker) deployEntry(tree string, e Entry) error {
 	if e.Kind == KindLink {
-		return symlinkReplace(e.Src, e.Host)
+		// Nothing is at e.Host, so a file that appears there is the user's,
+		// and Symlink refuses to replace it.
+		if err := os.Symlink(e.Src, e.Host); err != nil {
+			return err
+		}
+		return atomicfile.SyncDir(filepath.Dir(e.Host))
 	}
 	rel, ok := inTree(tree, e.Src)
 	if !ok {
@@ -2227,7 +2232,7 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				return err
 			}
 			if st.loc != "" && st.remove {
-				if err := symlinkReplace(newSrc, st.loc); err != nil {
+				if err := s.symlinkReplace(newSrc, st.loc); err != nil {
 					return fmt.Errorf("relinking %q: %w", st.loc, err)
 				}
 				s.crashPoint()

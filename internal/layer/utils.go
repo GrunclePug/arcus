@@ -354,15 +354,27 @@ func removeDurable(path string) error {
 	return atomicfile.SyncDir(filepath.Dir(path))
 }
 
-// symlinkReplace points link at target, atomically replacing anything at link.
-func symlinkReplace(target, link string) error {
-	tmp, err := uniquePath(link+".arcus-tmp", nil)
-	if err != nil {
-		return err
+// symlinkReplace points the symlink at link to target. The new link is made
+// beside it and renamed over it, so link never goes missing. If a run is cut
+// short in between, repeating it finds a link to target there and uses that
+// one. Anything else in the way isn't arcus's: it stays, and the next free
+// name is taken.
+func (s *Stacker) symlinkReplace(target, link string) error {
+	tmp := link + ".arcus-tmp"
+	for i := 1; ; i++ {
+		err := os.Symlink(target, tmp)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, iofs.ErrExist) {
+			return err
+		}
+		if left, err := os.Readlink(tmp); err == nil && left == target {
+			break
+		}
+		tmp = fmt.Sprintf("%s.arcus-tmp.%d", link, i)
 	}
-	if err := os.Symlink(target, tmp); err != nil {
-		return err
-	}
+	s.crashPoint()
 	if err := renameDurable(tmp, link); err != nil {
 		_ = os.Remove(tmp)
 		return err

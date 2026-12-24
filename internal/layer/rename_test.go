@@ -22,7 +22,8 @@ func (sb *sandbox) legacyBackup(module, rel, tag string) {
 
 // A rename that crashes at any point is finished by running it again, on both
 // halves and for both backup layouts, even when the module lost a file in
-// between.
+// between. No temporary link stays, and what the user has under such a name
+// does.
 func TestRenameCrashPoints(t *testing.T) {
 	for _, h := range halves {
 		t.Run(h.name, func(t *testing.T) {
@@ -31,6 +32,8 @@ func TestRenameCrashPoints(t *testing.T) {
 				sb := newSandbox(t, h)
 				sb.hostFile("f", "ORIGINAL")
 				sb.hostFile("g", "ORIGINAL")
+				sb.hostFile("own.arcus-tmp", "the user's")
+				must(t, os.Symlink("own", filepath.Join(sb.host, "own.arcus-tmp.1")))
 				sb.moduleFile("old", "f", "old")
 				sb.moduleFile("old", "g", "old")
 				dropped := sb.moduleFile("old", "own", "old")
