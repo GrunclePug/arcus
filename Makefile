@@ -25,6 +25,11 @@ bin/%: ${SRC}
 release: ${BIN}
 	cd bin && sha256sum arcus arcus-install > sha256sums.txt
 
+# The AUR packages of the published release VERSION, in bin/aur. Needs Arch
+# with pacman-contrib.
+aur:
+	aur/build.sh ${VERSION}
+
 run:
 	${GO} run ./cmd/arcus ${ARGS}
 
@@ -85,4 +90,4 @@ install: bin/arcus
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/arcus
 
-.PHONY: all build release run test test-other test-cli-rest fmt lint vuln apt-test vm-test vm-try clean install uninstall
+.PHONY: all build release aur run test test-other test-cli-rest fmt lint vuln apt-test vm-test vm-try clean install uninstall

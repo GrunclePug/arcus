@@ -1,0 +1,30 @@
+# Maintainer: Chad Humphries
+# Generated from https://github.com/grunclepug/arcus/tree/master/aur
+pkgname=arcus
+pkgver=0
+pkgrel=1
+pkgdesc='Manage a Linux system as a stack of small, swappable modules'
+arch=('x86_64')
+url='https://github.com/grunclepug/arcus'
+license=('MIT')
+depends=('sudo')
+makedepends=('go')
+optdepends=('git: state history'
+            'base-devel: own builds')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+	cd "$pkgname-$pkgver"
+	export GOTOOLCHAIN=local GOPATH="$srcdir/go"
+	# This directory can be inside another git repository, whose revision Go
+	# would record.
+	make GOFLAGS='-trimpath -modcacherw -buildvcs=false' bin/arcus
+}
+
+package() {
+	cd "$pkgname-$pkgver"
+	install -Dm755 bin/arcus "$pkgdir/usr/bin/arcus"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

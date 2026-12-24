@@ -1,0 +1,24 @@
+# Maintainer: Chad Humphries
+# Generated from https://github.com/grunclepug/arcus/tree/master/aur
+pkgname=arcus-bin
+pkgver=0
+pkgrel=1
+pkgdesc='Manage a Linux system as a stack of small, swappable modules'
+arch=('x86_64')
+url='https://github.com/grunclepug/arcus'
+license=('MIT')
+depends=('sudo')
+optdepends=('git: state history'
+            'base-devel: own builds')
+provides=("arcus=$pkgver")
+conflicts=('arcus')
+options=('!strip' '!debug')
+source=("arcus-$pkgver::$url/releases/download/v$pkgver/arcus"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/grunclepug/arcus/v$pkgver/LICENSE")
+sha256sums=('SKIP'
+            'SKIP')
+
+package() {
+	install -Dm755 "arcus-$pkgver" "$pkgdir/usr/bin/arcus"
+	install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
