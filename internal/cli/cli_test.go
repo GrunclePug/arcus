@@ -1682,6 +1682,8 @@ func TestHomeDirsInOneRun(t *testing.T) {
 		{name: "a link that its module drops for a listed one", mine: "S", a: `links = { "P" = "S" }`, edit: `dirs = ["P"]`, want: []string{"apply: P S", "off a: S"}},
 		{name: "a swap of a link for a listed one", mine: "S", a: `links = { "P" = "S" }`, b: swap + `dirs = ["P/y"]`, want: []string{"on b: P P/y S"}},
 
+		{name: "one that its module drops for a link with a link in it", mine: "S", a: `dirs = ["P"]`, edit: `links = { "P" = "S", "P/x" = "T" }`, want: []string{"apply: P>S S S/x>T", "off a: S"}},
+		{name: "a swap of one for a link with a link in it", mine: "S", a: `dirs = ["P"]`, b: swap + `links = { "P" = "S", "P/x" = "T" }`, want: []string{"on b: P>S S S/x>T", "off b: S"}},
 		{name: "a link to one that its own module drops", a: "dirs = [\"T\"]\nlinks = { \"P\" = \"T\" }", edit: "dirs = [\"P/y\"]\nlinks = { \"P\" = \"T\" }", want: []string{"apply: P>T T T/y"}},
 		{name: "one at a link to another module's", mine: "data", a: `links = { "P" = "data" }`, edit: "dirs = [\"P\"]\nlinks = { \"P\" = \"data\" }", b: `dirs = ["data"]`, want: []string{"on b: P>data data", "off b: P>data data", "off a: data"}},
 		{name: "one with another module's file", a: `dirs = ["Apps"]`, file: "Apps/x", want: []string{"on b: Apps Apps/x", "off a: Apps Apps/x", "off b: "}},

@@ -307,8 +307,14 @@ func (in Input) Reconcile(st *state.State, kind string, present map[string]bool)
 	}
 	if kind == state.HomeDirs {
 		// A recorded directory can't go while a module needs it, so that module
-		// keeps the record.
+		// keeps the record. One that makes way for a link of the module goes.
 		declares = in.neededDirs()
+		for name, dirs := range declares {
+			m := in.Modules[name]
+			declares[name] = slices.DeleteFunc(dirs, func(d string) bool {
+				return m.Links[d] != "" && !slices.Contains(m.Dirs, d)
+			})
+		}
 	}
 	return st.Reconcile(kind, in.Desired, declares, in.keepOnRelease(kind), present)
 }
