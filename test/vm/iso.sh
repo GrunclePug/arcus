@@ -1,6 +1,7 @@
 #!/bin/sh
-# Downloads the current Arch ISO into the VM cache, verified against the
-# release's sha256sums.txt, and prints its path. A verified copy is reused.
+# Downloads the current Arch ISO into the VM cache, verified against its PGP
+# signature with pacman's keyring, and prints its path. A verified copy is
+# reused.
 # Next to it, <iso name>/ gets the ISO's kernel, initramfs and boot options
 # (options), for QEMU's direct kernel boot: the boot menus can't take extra
 # options unattended.
@@ -11,15 +12,16 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/arcus/vm
 mkdir -p "$cache"
 cd "$cache"
 
-curl -fsSL -o sha256sums.txt "$mirror/sha256sums.txt"
-name=$(grep -o 'archlinux-[0-9.]*-x86_64\.iso' sha256sums.txt | head -n 1)
+# The checksums only name the current ISO: they come from the same mirror.
+name=$(curl -fsSL "$mirror/sha256sums.txt" | grep -o 'archlinux-[0-9.]*-x86_64\.iso' | head -n 1)
 [ -n "$name" ] || { echo "iso.sh: no ISO in $mirror/sha256sums.txt" >&2; exit 1; }
+curl -fsSL -o "$name.sig" "$mirror/$name.sig"
 
-if ! grep " $name\$" sha256sums.txt | sha256sum -c --status 2>/dev/null; then
+if ! pacman-key --verify "$name.sig" "$name" >/dev/null 2>&1; then
 	echo "iso.sh: downloading $name" >&2
 	curl -fL --progress-bar -o "$name.part" "$mirror/$name"
+	pacman-key --verify "$name.sig" "$name.part" >&2
 	mv "$name.part" "$name"
-	grep " $name\$" sha256sums.txt | sha256sum -c --quiet
 fi
 boot=$cache/${name%.iso}
 if [ ! -s "$boot/options" ]; then
