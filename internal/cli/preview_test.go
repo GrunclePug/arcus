@@ -217,6 +217,42 @@ func TestRemovalTakesDependenciesAlong(t *testing.T) {
 		})
 	}
 
+	// lib, which new could use, doesn't come back when another package of the
+	// same transaction serves, when the repositories don't have it, or when it
+	// conflicts with new.
+	for _, tc := range []struct {
+		name, off, on, meta, comes string
+		conflicts                  int // how often the plan removes lib for one
+	}{
+		{"by one that another package serves", `pacman = ["app"]`, `pacman = ["other"]`, "other provides libfoo", "new other", 0},
+		{"after an AUR package that served", `aur = ["lib"]`, "", "", "new repo-lib", 0},
+		{"by one that conflicts with what served", "", "", "new conflicts lib", "new repo-lib", 1},
+		{"by one that conflicts with what went along", `pacman = ["app"]`, "", "new conflicts lib", "new repo-lib", 0},
+	} {
+		t.Run("needed again "+tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.module("a", "[packages]\n"+tc.off+"\n", nil)
+			must(t, e.run("on", "-y", "a"))
+			if strings.Contains(tc.off, "app") {
+				e.sys.SetDeps("lib")
+				e.sys.SetRequires("app lib")
+			}
+			e.sys.SetPackages(slices.Compact(slices.Sorted(slices.Values(append(e.sys.Packages(), "lib"))))...)
+			e.sys.SetMeta("app depends lib", "lib provides libfoo", "new depends libfoo", "own conflicts lib", tc.meta)
+			dir := e.module("b", "[packages]\npacman = [\"new\"]\nlocal = [\"own\"]\n", nil)
+			must(t, os.MkdirAll(filepath.Join(dir, "pkg/own"), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "pkg/own/PKGBUILD"), []byte("pkgname=own\npkgver=1\npkgrel=1\n"), 0o644))
+			e.module("c", "conflicts = [\"a\"]\nrequires = [\"b\"]\n[packages]\n"+tc.on+"\n", nil)
+
+			must(t, e.onStage(plan.Packages, nil, func() { e.sys.SetPackages(strings.Fields(tc.comes)...) }, "on", "-y", "c"))
+			if out := e.out.String(); strings.Count(out, "x lib") != tc.conflicts {
+				t.Errorf("the plan removes lib when it is gone:\n%s", out)
+			}
+			contains(t, e.sys.Packages(), "new", "own")
+			e.nothingToDo()
+		})
+	}
+
 	t.Run("listed package goes along and comes back", func(t *testing.T) {
 		e := newEnv(t)
 		e.module("a", "[packages]\naur = [\"app\"]\n", nil)
@@ -281,36 +317,70 @@ func TestEnableUnitThatItsPackageCompletes(t *testing.T) {
 	})
 }
 
+// Root never disables a unit that the plan said stays.
+func TestKeptUnitIsNotDisabled(t *testing.T) {
+	e := newEnv(t)
+	e.systemUnit("foo.socket", "[Install]\nWantedBy=sockets.target\n", 0o644)
+	e.systemUnit("foo.service", "[Install]\nWantedBy=multi-user.target\nAlso=foo.socket\n", 0o644)
+	e.module("a", "[units]\nsystem = [\"foo.service\"]\n", nil)
+	e.module("b", "[units]\nsystem = [\"foo.socket\"]\n", nil)
+	must(t, e.run("on", "-y", "b"))
+	must(t, e.run("on", "-y", "a"))
+
+	err := e.onStage(plan.SystemTeardown, func() {
+		e.systemUnit("foo.service", "[Install]\nWantedBy=multi-user.target\n", 0o644)
+	}, nil, "off", "-y", "b")
+	contains(t, strings.Split(e.out.String(), "\n"), "        = foo.socket: enabled with foo.service (a) through Also=")
+	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
+		t.Errorf("off = %v", err)
+	}
+	contains(t, e.sys.Units(false), "foo.socket")
+}
+
 // The user can't read a unit file that is root's alone, so user and root know
 // different things about it. They still have to agree on the steps.
 func TestRootOnlyUnitFile(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses file mode bits")
 	}
+	const m, sockets = "[units]\nsystem = [\"foo.service\"]\n", "[Install]\nWantedBy=sockets.target\n"
+	// runner returns what runs arcus with a path that only its root half reads.
+	runner := func(e *env, path string) func(args ...string) error {
+		return func(args ...string) error {
+			e.out.Reset()
+			a := e.app("")
+			sudo := a.sudo
+			a.sudo = func(args []string) error {
+				must(e.t, os.Chmod(path, 0o700))
+				return errors.Join(sudo(args), os.Chmod(path, 0))
+			}
+			return a.run(args)
+		}
+	}
+	// onlyEnables checks for the one step that such a file leaves in every plan.
+	onlyEnables := func(e *env, unit string) {
+		e.t.Helper()
+		must(e.t, e.run("plan"))
+		if out := strings.TrimSpace(e.out.String()); strings.Contains(out, "\n") || !strings.Contains(out, "enable") || !strings.HasSuffix(out, unit) {
+			e.t.Errorf("plan = %s\nwant only %s enabled", out, unit)
+		}
+	}
+
 	for _, enabled := range []bool{false, true} {
 		t.Run("socket enabled "+strconv.FormatBool(enabled), func(t *testing.T) {
 			e := newEnv(t)
-			e.systemUnit("foo.socket", "[Install]\nWantedBy=sockets.target\n", 0o644)
-			file := e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0)
+			e.systemUnit("foo.socket", sockets, 0o644)
+			run := runner(e, e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0))
 			if enabled {
 				e.sys.SetUnits(false, "foo.socket")
 			}
-			run := func(args ...string) error {
-				e.out.Reset()
-				a := e.app("")
-				sudo := a.sudo
-				a.sudo = func(args []string) error {
-					must(t, os.Chmod(file, 0o600))
-					return errors.Join(sudo(args), os.Chmod(file, 0))
-				}
-				return a.run(args)
-			}
-			e.module("m", "[units]\nsystem = [\"foo.service\"]\n", nil)
+			e.module("m", m, nil)
 			e.module("other", "[units]\nsystem = [\"foo.socket\"]\nnow = true\n", nil)
 
 			must(t, run("on", "-y", "m"))
 			contains(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
-			e.nothingToDo()
+			onlyEnables(e, "foo.service")
+			must(t, run("apply", "-y"))
 			must(t, run("off", "-y", "m"))
 			lacks(t, e.sys.Units(false), "foo.socket")
 
@@ -331,16 +401,77 @@ func TestRootOnlyUnitFile(t *testing.T) {
 			if owned := e.state(true).Owned[state.SystemUnits]; len(owned["other"]) != 0 {
 				t.Errorf("owned = %v", owned)
 			}
-			e.nothingToDo()
 			must(t, run("off", "-y", "m"))
 			lacks(t, e.sys.Units(false), "foo.socket")
 
 			// Also when it was disabled by hand.
 			must(t, run("on", "-y", "m"))
-			e.sys.SetUnits(false, "foo.socket")
 			e.sys.SetUnits(false)
 			must(t, run("off", "-y", "m"))
 			lacks(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
 		})
 	}
+
+	t.Run("behind Also=", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0o644)
+		run := runner(e, e.systemUnit("foo.socket", sockets, 0))
+		e.module("m", m, nil)
+		must(t, run("on", "-y", "m"))
+		contains(t, e.sys.Units(false), "foo.socket")
+		must(t, run("apply", "-y"))
+		must(t, run("off", "-y", "m"))
+		lacks(t, e.sys.Units(false), "foo.socket")
+		e.nothingToDo()
+	})
+
+	t.Run("behind Also=, with another that is enabled", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("foo.service", "[Install]\nAlso=foo.socket foo.timer\n", 0o644)
+		e.systemUnit("foo.socket", sockets, 0o644)
+		run := runner(e, e.systemUnit("foo.timer", "[Install]\nWantedBy=timers.target\n", 0))
+		e.sys.SetUnits(false, "foo.socket")
+		e.module("m", m, nil)
+		must(t, run("on", "-y", "m"))
+		contains(t, e.sys.Units(false), "foo.socket", "foo.timer")
+		must(t, run("off", "-y", "m"))
+		lacks(t, e.sys.Units(false), "foo.socket", "foo.timer")
+	})
+
+	for _, byHand := range []bool{false, true} {
+		t.Run("in a directory only root can enter, disabled by hand "+strconv.FormatBool(byHand), func(t *testing.T) {
+			e := newEnv(t)
+			e.systemUnit("foo.socket", sockets, 0o644)
+			dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
+			must(t, os.MkdirAll(dir, 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "foo.service"), []byte("[Install]\nAlso=foo.socket\n"), 0o644))
+			must(t, os.MkdirAll(etc, 0o755))
+			must(t, os.Symlink("/etc/secret/foo.service", filepath.Join(etc, "foo.service")))
+			must(t, os.Chmod(dir, 0))
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			run := runner(e, dir)
+			e.module("m", m, nil)
+			must(t, run("on", "-y", "m"))
+			must(t, run("apply", "-y"))
+			contains(t, e.sys.Units(false), "foo.socket")
+			if byHand {
+				e.sys.SetUnits(false)
+			}
+			must(t, run("off", "-y", "m"))
+			lacks(t, e.sys.Units(false), "foo.socket")
+			lacks(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
+		})
+	}
+
+	t.Run("an ordinary unit", func(t *testing.T) {
+		e := newEnv(t)
+		run := runner(e, e.systemUnit("foo.service", "[Install]\nWantedBy=multi-user.target\n", 0))
+		e.module("m", m, nil)
+		must(t, run("on", "-y", "m"))
+		e.nothingToDo()
+		e.sys.SetUnits(false) // disabled by hand
+		must(t, run("apply", "-y"))
+		contains(t, e.sys.Units(false), "foo.service")
+		e.nothingToDo()
+	})
 }

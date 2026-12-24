@@ -712,20 +712,29 @@ func Hash(steps []Step) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// StageHash is the Hash of one root stage that the user and root compare. Root
-// can read unit files that the user can't, so only it may know that a unit to
-// disable stays enabled with another one, or that disabling it takes another
-// along. So a unit to disable counts the same when it is kept, and what is
-// enabled again is left out.
-func StageHash(steps []Step) string {
+// StageHash is the Hash of one root stage that the user and root compare. units
+// are the ones the user's steps enable or disable. Root can read unit files that
+// the user can't, so only it may know that one of units stays enabled with
+// another unit, or that disabling it takes another along. So one of units that
+// root keeps counts as disabled, as the user planned it, and what is enabled
+// again is left out.
+func StageHash(steps []Step, units []string) string {
 	var hashed []Step
 	for _, s := range steps {
 		if s.Op == ReEnable {
 			continue
 		}
 		if s.Op == Disable {
-			s.Names = slices.Sorted(slices.Values(slices.Concat(s.Names, s.Kept)))
-			s.Kept, s.Changes = nil, nil
+			names, kept := slices.Clone(s.Names), []string(nil)
+			for _, u := range s.Kept {
+				if slices.Contains(units, u) {
+					names = append(names, u)
+				} else {
+					kept = append(kept, u)
+				}
+			}
+			slices.Sort(names)
+			s.Names, s.Kept, s.Changes = names, kept, nil
 		}
 		hashed = append(hashed, s)
 	}
@@ -1193,21 +1202,30 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 		return steps, nil
 	}
 
-	before := h.Packages
-	h.Packages = map[string]system.Package{}
-	maps.Copy(h.Packages, before)
+	before := map[string]system.Package{} // what pacman may install again
+	maps.Copy(before, h.Packages)
+	h.Packages = maps.Clone(before)
 	apply := func(steps []Step) {
-		for _, s := range steps {
+		var targets []string
+		for i, s := range steps {
 			Project(h.Packages, s)
-			switch s.Op {
-			case Install, InstallLocal:
-				for _, n := range s.Names {
-					h.Packages[n] = h.Incoming[n]
-				}
-				for _, n := range s.Names {
-					bringBack(h.Packages, before, n)
-				}
+			if s.Op == RemoveConflicting || s.Op == RemoveLocal || s.Op == Remove && s.Stage == AURRemove {
+				maps.DeleteFunc(before, func(n string, _ system.Package) bool { return slices.Contains(s.Names, n) })
 			}
+			if s.Op != Install && s.Op != InstallLocal {
+				continue
+			}
+			for _, n := range s.Names {
+				h.Packages[n] = h.Incoming[n]
+			}
+			targets = append(targets, s.Names...)
+			if i+1 < len(steps) && steps[i+1].Op == s.Op && steps[i+1].Stage == s.Stage {
+				continue // in the same transaction
+			}
+			for _, n := range targets {
+				bringBack(h.Packages, before, n)
+			}
+			targets = nil
 		}
 	}
 	apply(steps[:build])
@@ -1241,7 +1259,7 @@ func bringBack(pkgs, before map[string]system.Package, n string) {
 		if i := strings.IndexAny(dep, "<>="); i >= 0 {
 			dep = dep[:i]
 		}
-		were := satisfiers(before, dep, "", system.Package{})
+		were := satisfiers(before, dep, n, pkgs[n])
 		if len(were) == 0 || len(satisfiers(pkgs, dep, "", system.Package{})) > 0 {
 			continue
 		}

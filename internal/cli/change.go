@@ -586,8 +586,8 @@ func (a *app) presentForRemoval(kind string) (map[string]bool, error) {
 // those declared by loaded modules or recorded in state): indirectAll holds
 // those with every installable Also= target enabled, and indirectAny holds
 // those with at least one installable Also= target enabled. A recorded system
-// unit whose file only root can read is in both, for root as for the user: the
-// user can't tell whether it is enabled, and the two have to agree.
+// unit that isn't enabled directly is also in indirectAny if only root can tell
+// (see system.RootOnly), so turning its module off disables it either way.
 func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, indirectAny map[string]bool, err error) {
 	kind := state.SystemUnits
 	if user {
@@ -626,11 +626,11 @@ func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, ind
 		for _, owned := range st.Owned[kind] {
 			for _, u := range owned {
 				hidden, err := system.RootOnly(a.root, dirs, u)
-				if err != nil && !errors.Is(err, iofs.ErrPermission) {
+				if err != nil {
 					return nil, nil, nil, err
 				}
 				if hidden && !direct[u] {
-					indirectAll[u], indirectAny[u] = true, true
+					indirectAny[u] = true
 				}
 			}
 		}
@@ -688,7 +688,19 @@ func (a *app) situation(in plan.Input, h *half, after map[string]system.Package)
 		if s.Units == nil {
 			s.Units = map[string]bool{}
 		}
-		maps.Copy(s.Units, indirectAll)
+		for u := range indirectAll {
+			// What only root can tell counts as not enabled for root too, so
+			// that both plan to enable it. Doing so again is harmless.
+			hidden := false
+			if !user {
+				if hidden, err = system.RootOnly(a.root, a.unitDirs(user), u); err != nil {
+					return plan.Half{}, err
+				}
+			}
+			if !hidden {
+				s.Units[u] = true
+			}
+		}
 		removalUnits = maps.Clone(directUnits)
 		if removalUnits == nil {
 			removalUnits = map[string]bool{}
@@ -1211,19 +1223,19 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		}
 		stage := group[0].Stage
 		if stage.Root() {
-			var local, enable []string
+			var local, units []string
 			for _, s := range group {
 				switch s.Op {
 				case plan.InstallLocal:
 					local = append(local, s.Names...)
-				case plan.Enable:
-					enable = append(enable, s.Names...)
+				case plan.Enable, plan.Disable:
+					units = append(units, s.Names...)
 				}
 			}
-			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group),
+			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, units),
 				a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
 				strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
-				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "enable="+strings.Join(enable, ","))
+				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "units="+strings.Join(units, ","))
 			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
 				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)

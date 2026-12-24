@@ -1128,7 +1128,8 @@ func TestIndirectEnabled(t *testing.T) {
 			t.Errorf("IndirectEnabled(0000) = %v, %v, %v; want empty, empty, nil", gotSecretAll, gotSecretAny, err)
 		}
 		// RootOnly goes by the mode, so root gets the same answer.
-		for unit, want := range map[string]bool{"secret-wrap.service": true, "a.socket": false, "missing.service": false, "masked.socket": false} {
+		writeTestFile(t, filepath.Join(etcDir, "to-secret.service"), "[Install]\nWantedBy=multi-user.target\nAlso=a.socket to-secret.service secret-wrap.service\n", 0o644)
+		for unit, want := range map[string]bool{"secret-wrap.service": true, "to-secret.service": true, "deep.service": false, "a.socket": false, "missing.service": false, "masked.socket": false} {
 			for _, mode := range []os.FileMode{0, 0o600} {
 				if err := os.Chmod(secret, mode); err != nil {
 					t.Fatal(err)

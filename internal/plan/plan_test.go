@@ -2067,12 +2067,17 @@ func TestProject(t *testing.T) {
 }
 
 func TestStageHash(t *testing.T) {
+	units := []string{"b.service", "a.service"}
 	disable := Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: []string{"a.service", "b.service"}, Now: true}
 	kept := disable
 	kept.Names, kept.Kept, kept.Changes = []string{"b.service"}, []string{"a.service"}, []string{"= a.service: wanted by b"}
 	restore := Step{Stage: SystemTeardown, Op: ReEnable, Names: []string{"c.service"}}
 	fewer := disable
 	fewer.Names = []string{"a.service"}
+	keeps := disable // as the user planned it: d.service stays
+	keeps.Kept, keeps.Changes = []string{"d.service"}, []string{"= d.service: wanted by b"}
+	more := disable
+	more.Names = []string{"a.service", "b.service", "d.service"}
 	for _, tc := range []struct {
 		name        string
 		steps       []Step
@@ -2087,9 +2092,12 @@ func TestStageHash(t *testing.T) {
 		if got := Hash(tc.steps) == Hash([]Step{disable}); got != tc.hash {
 			t.Errorf("%s: same Hash %v, want %v", tc.name, got, tc.hash)
 		}
-		if got := StageHash(tc.steps) == StageHash([]Step{disable}); got != tc.stage {
+		if got := StageHash(tc.steps, units) == StageHash([]Step{disable}, units); got != tc.stage {
 			t.Errorf("%s: same StageHash %v, want %v", tc.name, got, tc.stage)
 		}
+	}
+	if StageHash([]Step{more}, units) == StageHash([]Step{keeps}, units) {
+		t.Error("root may disable a unit that the user's plan keeps")
 	}
 	if !slices.Equal(kept.Names, []string{"b.service"}) {
 		t.Errorf("StageHash changed its input: %v", kept.Names)

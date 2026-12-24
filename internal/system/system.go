@@ -992,7 +992,7 @@ func WithAlso(root string, dirs, units []string) ([]string, error) {
 			emit(u)
 		}
 		path, st, err := unitFile(root, dirs, u)
-		if err != nil {
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
 			return nil, err
 		}
 		if st != unitFound {
@@ -1065,7 +1065,7 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 		visited[u] = true
 		tpl := IsTemplate(u)
 		path, st, err := unitFile(root, dirs, u)
-		if err != nil {
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
 			return DisableImpact{}, err
 		}
 		var inst installSection
@@ -1163,18 +1163,46 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 	return inst.installableFor(unit), nil
 }
 
-// RootOnly reports whether unit has a file that not every user can read, so an
-// ordinary user can't tell what enabling the unit does, or did.
-func RootOnly(root string, dirs []string, unit string) (bool, error) {
-	path, st, err := unitFile(cleanRoot(root), dirs, unit)
-	if err != nil || st != unitFound {
-		return false, err
+// RootOnly reports whether unit, or one that its Also= leads to, has a file
+// that only root can read or reach, so an ordinary user can't tell what
+// enabling unit does, or did.
+func RootOnly(root string, dirs []string, unit string) (hidden bool, err error) {
+	defer func() {
+		if errors.Is(err, iofs.ErrPermission) {
+			hidden, err = true, nil
+		}
+	}()
+	root = cleanRoot(root)
+	units := []string{unit}
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		path, st, err := unitFile(root, dirs, u)
+		if err != nil {
+			return false, err
+		}
+		if st != unitFound {
+			continue
+		}
+		for p, bit := path, os.FileMode(0o004); p != root && p != "/"; p, bit = filepath.Dir(p), 0o001 {
+			info, err := os.Stat(p)
+			if err != nil {
+				return false, err
+			}
+			if info.Mode().Perm()&bit == 0 {
+				return true, nil
+			}
+		}
+		inst, err := readInstall(path, instanceOf(u), IsTemplate(u))
+		if err != nil {
+			return false, err
+		}
+		for _, also := range inst.also {
+			if !slices.Contains(units, also) {
+				units = append(units, also)
+			}
+		}
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return false, err
-	}
-	return info.Mode().Perm()&0o004 == 0, nil
+	return false, nil
 }
 
 func validUnitName(name string) bool {
