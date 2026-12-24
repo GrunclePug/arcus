@@ -17,9 +17,9 @@ import (
 )
 
 // DefaultProtected are packages arcus never removes, even when it installed
-// them; the configured AUR helper (and its -bin package) is added to them. A
-// protected list in config.toml extends this one.
-var DefaultProtected = []string{"base", "base-devel", "linux", "linux-firmware", "sudo", "pacman", "systemd"}
+// them, arcus itself among them; the configured AUR helper (and its -bin
+// package) is added to them. A protected list in config.toml extends this one.
+var DefaultProtected = []string{"base", "base-devel", "linux", "linux-firmware", "sudo", "pacman", "systemd", "arcus", "arcus-bin"}
 
 // AURHelpers are the supported AUR helpers. All take pacman's -S --needed
 // and -Rns and call sudo themselves. aurlock isn't in the AUR: a module

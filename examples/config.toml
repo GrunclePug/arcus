@@ -4,7 +4,7 @@
 # aur_helper = "yay"
 
 # Extra packages arcus never removes (in addition to base, base-devel,
-# linux, linux-firmware, sudo, pacman, systemd and the AUR helper).
+# linux, linux-firmware, sudo, pacman, systemd, arcus and the AUR helper).
 # protected = []
 
 # Extra directories to scan for modules (absolute or starting with ~/,

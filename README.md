@@ -184,7 +184,7 @@ modules  = ["aurora"]
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds the host file (`arcus/host.toml`) and the user half's state and ledgers in `arcus/` |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds own builds, their packages and sources in `arcus/` |
 | `aur_helper` in `config.toml` | | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer builds yay or paru from the AUR; aurlock has to come from a module's own build. |
-| `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper. APT: apt, dpkg, sudo, sudo-rs, systemd. | Extra packages arcus never removes |
+| `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, arcus, the AUR helper. APT: apt, dpkg, sudo, sudo-rs, systemd. | Extra packages arcus never removes |
 | `module_dirs` in `config.toml` | | none | Extra directories of user modules |
 
 ### Passwordless sudo

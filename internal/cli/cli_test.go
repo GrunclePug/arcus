@@ -1480,6 +1480,15 @@ func TestClean(t *testing.T) {
 		t.Errorf("clean after clean:\n%s", e.out.String())
 	}
 
+	// arcus never removes itself, though no module lists it.
+	for _, pkg := range []string{"arcus", "arcus-bin"} {
+		e.sys.SetPackages(append(e.sys.Packages(), pkg)...)
+	}
+	must(t, e.run("clean", "-n"))
+	if !strings.Contains(e.out.String(), "Nothing to do.") {
+		t.Errorf("clean with a packaged arcus:\n%s", e.out.String())
+	}
+
 	// clean waits for apply.
 	e.module("m", "[packages]\npacman = [\"foot\", \"go\", \"wmenu\"]\n", nil)
 	if err := e.run("clean", "-y"); err == nil || !strings.Contains(err.Error(), "run 'arcus apply' first") {
