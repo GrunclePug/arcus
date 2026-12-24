@@ -1721,6 +1721,7 @@ type layerPlan struct{ off, on []Step }
 // every layer goes off and the desired ones come on again in order (a
 // restack); new layers above all kept ones just go on top.
 func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (layerPlan, error) {
+	h.Layer = h.Layer.Snapshot()
 	var p layerPlan
 	var kept []string
 	for i := len(h.State.Modules) - 1; i >= 0; i-- {

@@ -79,6 +79,17 @@ func (s *Stacker) ledgerPath(module string) string {
 
 // LoadLedger returns the module's ledger, or nil if it has none.
 func (s *Stacker) LoadLedger(module string) (*Ledger, error) {
+	if l, ok := s.seenLedgers[module]; ok {
+		return l, nil
+	}
+	l, err := s.readLedger(module)
+	if err == nil && s.seenLedgers != nil {
+		s.seenLedgers[module] = l
+	}
+	return l, err
+}
+
+func (s *Stacker) readLedger(module string) (*Ledger, error) {
 	data, err := os.ReadFile(s.ledgerPath(module))
 	if errors.Is(err, iofs.ErrNotExist) {
 		return nil, nil

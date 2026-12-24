@@ -2975,3 +2975,59 @@ func TestPreviewRestackKeptModule(t *testing.T) {
 		}
 	})
 }
+
+// A snapshot previews a restack like the stacker it copies, and keeps to what
+// it read first.
+func TestSnapshot(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("shared", "original")
+		sb.hostFile("real/f", "original")
+		must(t, os.Symlink("real", filepath.Join(sb.host, "alias")))
+		names := []string{"a", "b", "c"}
+		for _, name := range names {
+			sb.moduleFile(name, "shared", name)
+			sb.moduleFile(name, "real/"+name, name)
+			must(t, sb.activate(name))
+		}
+		sb.moduleFile("b", "real/f", "new in b")
+		sb.moduleFile("c", "alias/f", "new in c") // refused: below a symlink
+
+		snap := sb.s.Snapshot()
+		restacked := map[string]bool{"a": true, "b": true, "c": true}
+		for i, name := range names {
+			preview := func(s *Stacker) string {
+				freed, off := map[string]bool{}, map[string]bool{}
+				for _, above := range names[i:] {
+					off[above] = true
+					must(t, s.Frees(above, nil, freed))
+				}
+				entries, err := s.Preview(name, names[:i], names, freed, off, restacked)
+				return fmt.Sprintf("%+v, err = %v", entries, err)
+			}
+			if got, want := preview(snap), preview(sb.s); got != want {
+				t.Errorf("%s: snapshot previews\n%s\nwant\n%s", name, got, want)
+			}
+		}
+
+		alias := filepath.Join(sb.host, "alias")
+		before := sb.s.resolved(alias) + sb.s.followSymlinks(alias)
+		if got := snap.resolved(alias) + snap.followSymlinks(alias); got != before {
+			t.Errorf("snapshot resolved %s, want %s", got, before)
+		}
+		must(t, os.Remove(alias))
+		if got := snap.resolved(alias) + snap.followSymlinks(alias); got != before {
+			t.Errorf("snapshot resolved a path twice: %s, first %s", got, before)
+		}
+		if sb.s.resolved(alias)+sb.s.followSymlinks(alias) == before {
+			t.Error("only a snapshot may remember a path")
+		}
+
+		must(t, os.RemoveAll(sb.s.ledgerDir()))
+		if l, err := snap.LoadLedger("a"); err != nil || l == nil {
+			t.Errorf("snapshot read a ledger twice: %v, %v", l, err)
+		}
+		if l, err := sb.s.LoadLedger("a"); err != nil || l != nil {
+			t.Errorf("only a snapshot may remember a ledger, got %v, %v", l, err)
+		}
+	})
+}

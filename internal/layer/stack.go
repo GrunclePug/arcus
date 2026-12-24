@@ -76,6 +76,42 @@ type Stacker struct {
 	// saveHook, when set, runs before a ledger is saved. Tests fail a save
 	// through it.
 	saveHook func(module string) error
+
+	// What a Snapshot has read: ledgers by module, and the results of resolved
+	// and followSymlinks by path. Any other Stacker has nil maps here and reads
+	// everything afresh.
+	seenLedgers              map[string]*Ledger
+	seenResolved, seenFollow map[string]string
+}
+
+// Snapshot returns a copy of s that reads each ledger and resolves each path
+// only once, for planning several layers in a row. It is for Stale, Frees and
+// Preview while nothing changes on disk, never for changing anything itself.
+func (s *Stacker) Snapshot() *Stacker {
+	c := *s
+	c.seenLedgers = map[string]*Ledger{}
+	c.seenResolved, c.seenFollow = map[string]string{}, map[string]string{}
+	return &c
+}
+
+// once returns fn(path), remembering it in seen unless that is nil.
+func once(seen map[string]string, path string, fn func(string) string) string {
+	out, ok := seen[path]
+	if !ok {
+		out = fn(path)
+		if seen != nil {
+			seen[path] = out
+		}
+	}
+	return out
+}
+
+func (s *Stacker) resolved(path string) string {
+	return once(s.seenResolved, path, resolved)
+}
+
+func (s *Stacker) followSymlinks(path string) string {
+	return once(s.seenFollow, path, followSymlinks)
 }
 
 // NewHome returns the stacker for the user half: home/ trees are symlinked
@@ -184,13 +220,13 @@ func resolveHost(host, clearedDir string, fn func(string) string) string {
 
 func (s *Stacker) ownDataWithCleared(host, clearedDir string, ancestors bool) bool {
 	// The parent only: a deployed file is itself a link into a module.
-	real := resolveHost(host, clearedDir, resolved)
+	real := resolveHost(host, clearedDir, s.resolved)
 	dirs := slices.Concat([]string{s.StateDir}, s.ProtectedDirs, slices.Collect(maps.Values(s.Dirs)))
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
-		rd := resolved(dir)
+		rd := s.resolved(dir)
 		if isWithin(host, dir) || isWithin(real, rd) {
 			return true
 		}
@@ -202,7 +238,7 @@ func (s *Stacker) ownDataWithCleared(host, clearedDir string, ancestors bool) bo
 		if file == "" {
 			continue
 		}
-		rf := resolved(file)
+		rf := s.resolved(file)
 		if isWithin(host, file) || isWithin(file, host) || isWithin(real, rf) || isWithin(rf, real) {
 			return true
 		}
@@ -704,10 +740,10 @@ func (s *Stacker) hostAliases(host string) []string {
 
 func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 	out := []string{host}
-	real := resolveHost(host, clearedDir, followSymlinks)
+	real := resolveHost(host, clearedDir, s.followSymlinks)
 	if real != host {
 		out = append(out, real)
-		realTarget := followSymlinks(s.Target)
+		realTarget := s.followSymlinks(s.Target)
 		if realTarget != s.Target && isWithin(real, realTarget) {
 			if rel, err := filepath.Rel(realTarget, real); err == nil {
 				if norm := filepath.Join(s.Target, rel); norm != host && norm != real {
