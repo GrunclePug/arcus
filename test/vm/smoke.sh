@@ -3,12 +3,14 @@
 # arcus-install there, and check the result. Run them through
 # 'make vm-test', which builds bin/ first.
 #
-#   test/vm/smoke.sh [scenario...]   default: check install luks bios
+#   test/vm/smoke.sh [scenario...]   default: check changed install luks bios
 #
 # check    check accepts a plan and refuses the live medium (UEFI and BIOS)
+# changed  run refuses when the disk changes while it asks for confirmation
 # install  UEFI + btrfs: install, boot, check through the guest agent
 # luks     UEFI + ext4 on LUKS: install, boot (unlocked by a credential), check
-# bios     BIOS + xfs + a swap partition + linux-lts: install, boot, check
+# bios     BIOS + xfs + a swap partition + linux-lts, on a disk named by its
+#          /dev/disk/by-id/ path and confirmed by hand: install, boot, check
 # dot      the laptop profile of github.com/grunclepug/dot: install, then
 #          check it in a chroot (downloads several GB)
 # matrix   every firmware, filesystem and encryption combination: install,
@@ -37,14 +39,17 @@ firmware() {
 	echo "-drive if=pflash,format=raw,readonly=on,file=$ovmf/OVMF_CODE.4m.fd -drive if=pflash,format=raw,file=$work/$1/vars.fd"
 }
 
-# vm NAME uefi|bios SIZE COMMANDS: boots the ISO with a blank disk of SIZE
-# as /dev/vda and the ISO itself as /dev/vdb (OVMF doesn't find it on an
-# IDE CD drive). archiso runs the script= URL after login on tty1; that
-# script fetches the files staged here over QEMU's TFTP server, runs
-# COMMANDS in them, then powers off. The serial port, with the kernel
-# console and the script's output, ends up in $logs/NAME.log.
+# vm NAME uefi|bios SIZE COMMANDS [SERIAL [QEMU OPTION...]]: boots the ISO
+# with a blank disk of SIZE as /dev/vda, with a serial number if SERIAL is
+# given, and the ISO itself as /dev/vdb (OVMF doesn't find it on an IDE CD
+# drive); -device disks in the options come between the two. archiso runs
+# the script= URL after login on tty1; that script fetches the files staged
+# here over QEMU's TFTP server, runs COMMANDS in them, then powers off. The
+# serial port, with the kernel console and the script's output, ends up in
+# $logs/NAME.log.
 vm() {
-	name=$1 fw=$2 size=$3 commands=$4
+	name=$1 fw=$2 size=$3 commands=$4 serial=${5:-}
+	shift "$(($# < 5 ? $# : 5))"
 	stage=$work/$name
 	mkdir -p "$stage"
 	cp "$bin/arcus-install" "$bin/arcus" "$here"/plans/*.toml "$stage/"
@@ -65,7 +70,8 @@ GUEST
 	timeout 5400 qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 -display none -no-reboot \
 		-kernel "$boot/arch/boot/x86_64/vmlinuz-linux" -initrd "$boot/arch/boot/x86_64/initramfs-linux.img" \
 		-append "$(cat "$boot/options") script=tftp://10.0.2.2/run.sh console=ttyS0" \
-		-drive file="$stage/disk.qcow2",if=virtio,format=qcow2 \
+		-drive file="$stage/disk.qcow2",if=none,id=disk,format=qcow2 \
+		-device virtio-blk-pci,drive=disk"${serial:+,serial=$serial}" "$@" \
 		-drive file="$iso",if=virtio,format=raw,readonly=on \
 		-netdev user,id=net0,tftp="$stage" -device virtio-net-pci,netdev=net0 \
 		-serial file:"$logs/$name.log" $(firmware "$name" "$fw") </dev/null ||
@@ -143,9 +149,47 @@ scenario_check() {
 		"modules   base machine shell sway btrfs-snapshots vm-qemu" "arcus-vm: plan accepted" \
 		"/dev/vdb is the live medium" "arcus-vm: live medium refused" "arcus-vm: done" \
 		"vm         QEMU" "modules    vm-qemu"
-	vm check-bios bios 24G "$(echo "$checks" | sed 's/PLAN/bios-xfs.toml/')"
-	expect check-bios "system    BIOS, linux-lts, xfs root" "modules   machine base vm-qemu" \
+	vm check-bios bios 24G "$(echo "$checks" | sed 's/PLAN/bios-xfs.toml/')" arcusvm
+	expect check-bios "disk      /dev/vda, 24 GiB, wiped" "system    BIOS, linux-lts, xfs root" "modules   machine base vm-qemu" \
 		"arcus-vm: plan accepted" "arcus-vm: live medium refused" "arcus-vm: done"
+}
+
+# While run waits for the device name, another disk of the same size takes
+# over /dev/vda: unbinding both from the driver and binding the other one
+# first is what unplugging and plugging in look like to the kernel. In a
+# second run, the disk that is /dev/vda by then gets mounted while it waits.
+scenario_changed() {
+	mkdir -p "$work/changed"
+	qemu-img create -q -f qcow2 "$work/changed/other.qcow2" 24G
+	# shellcheck disable=SC2016 # expanded in the guest
+	vm changed uefi 24G '
+mkfs.ext4 -q -L keep /dev/vdb
+swap() {
+	first=$(basename "$(readlink -f /sys/block/vda/device)")
+	other=$(basename "$(readlink -f /sys/block/vdb/device)")
+	for step in "$first unbind" "$other unbind" "$other bind" "$first bind"; do
+		echo "${step% *}" > "/sys/bus/virtio/drivers/virtio_blk/${step#* }"
+		udevadm settle
+	done
+	echo "arcus-vm: /dev/vda is now $(lsblk -dno SERIAL /dev/vda)"
+}
+# run_while COMMAND: runs the plan, and COMMAND when it asks for the device.
+run_while() {
+	{
+		timeout 120 sh -c "until grep -qs \"Type the device name\" $1.out; do sleep 1; done"
+		"$1" >&2
+		echo /dev/vda
+	} | ./arcus-install run uefi-btrfs.toml > "$1.out" 2>&1
+	cat "$1.out"
+}
+mounted() { mount --mkdir /dev/vda /tmp/keep; }
+run_while swap
+run_while mounted
+umount /tmp/keep
+echo "arcus-vm: /dev/vda has $(blkid -p -s LABEL -o value /dev/vda)"
+' first -drive file="$work/changed/other.qcow2",if=none,id=other,format=qcow2 -device virtio-blk-pci,drive=other,serial=other
+	expect changed "arcus-vm: /dev/vda is now other" "/dev/vda is not the disk that was checked anymore; nothing was changed" \
+		"/dev/vda is in use: /dev/vda (/tmp/keep); nothing was changed" "arcus-vm: /dev/vda has keep" "arcus-vm: done"
 }
 
 scenario_install() {
@@ -178,8 +222,8 @@ scenario_luks() {
 }
 
 scenario_bios() {
-	vm bios bios 24G './arcus-install run --yes bios-xfs.toml && echo "arcus-vm: installed"'
-	expect bios "arcus-vm: installed"
+	vm bios bios 24G 'echo /dev/vda | ./arcus-install run bios-xfs.toml && echo "arcus-vm: installed"' arcusvm
+	expect bios "Everything on /dev/vda" "arcus-vm: installed"
 	grep -aq "arcus-vm: installed" "$logs/bios.log" || return 0
 	installed bios bios
 	booted bios
@@ -240,7 +284,7 @@ scenario_matrix() {
 	done
 }
 
-for s in ${*:-check install luks bios}; do
+for s in ${*:-check changed install luks bios}; do
 	"scenario_$s"
 done
 echo "smoke: $fails failure(s)"

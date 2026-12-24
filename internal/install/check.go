@@ -31,9 +31,10 @@ type Machine struct {
 
 // Disk describes the target device.
 type Disk struct {
-	Path  string
-	Model string
-	Size  int64
+	Path        string
+	Model       string
+	Size        int64
+	Serial, WWN string // empty on disks without one, such as QEMU's
 }
 
 // Result is what Check found. The plan can run only without problems.
@@ -296,7 +297,7 @@ func liveMedium(cmdline string) string {
 // finds it, see liveMedium.
 func inspectDisk(device, live string) (Disk, error) {
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("lsblk", "--json", "--bytes", "--output", "PATH,TYPE,SIZE,MODEL,MOUNTPOINTS,UUID,LABEL", device)
+	cmd := exec.Command("lsblk", "--json", "--bytes", "--output", "PATH,TYPE,SIZE,MODEL,SERIAL,WWN,MOUNTPOINTS,UUID,LABEL", device)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		return Disk{}, fmt.Errorf("%s: %s", device, strings.TrimSpace(stderr.String()))
@@ -310,12 +311,26 @@ func inspectDisk(device, live string) (Disk, error) {
 	if d.Type != "disk" {
 		return Disk{}, fmt.Errorf("%s is a %s, not a whole disk", device, d.Type)
 	}
-	disk := Disk{Path: d.Path, Size: d.Size}
+	disk := Disk{Path: d.Path, Size: d.Size, Serial: d.Serial, WWN: d.WWN}
 	if d.Model != nil {
 		disk.Model = strings.TrimSpace(*d.Model)
 	}
 	// lsblk lists the partitions flat after the disk for these columns.
 	return disk, inUse(device, out.Devices, live)
+}
+
+// recheckDisk refuses if device isn't the disk that Check found anymore, or
+// is in use now. The prompts between the check and the wipe wait as long as
+// it takes, and a disk plugged in meanwhile can get the name of one that went.
+func recheckDisk(device string, checked Disk, live string) error {
+	disk, err := inspectDisk(device, live)
+	if err == nil && disk != checked {
+		err = fmt.Errorf("%s is not the disk that was checked anymore", device)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; nothing was changed", err)
+	}
+	return nil
 }
 
 // inUse reports whether device, given as its lsblk nodes, is the live
@@ -388,6 +403,8 @@ type blockDevice struct {
 	Type        string        `json:"type"`
 	Size        int64         `json:"size"`
 	Model       *string       `json:"model"`
+	Serial      string        `json:"serial"`
+	WWN         string        `json:"wwn"`
 	Mountpoints []*string     `json:"mountpoints"`
 	UUID        string        `json:"uuid"`
 	Label       string        `json:"label"`
