@@ -170,6 +170,12 @@ func TestMvFailuresKeepOrDropTheRecord(t *testing.T) {
 		if err := a.run([]string{"mv", "old", "new"}); err == nil || !strings.Contains(err.Error(), "re-run 'arcus mv old new'") {
 			t.Fatalf("mv = %v", err)
 		}
+		// Root still holds the lock when the rename is resumed.
+		a = e.app("")
+		a.sudo = func([]string) error { return errors.New("locked") }
+		if err := a.run([]string{"mv", "old", "new"}); err == nil || !recorded(e) {
+			t.Fatalf("mv = %v, recorded = %v", err, recorded(e))
+		}
 		must(t, late())
 		must(t, e.run("mv", "old", "new"))
 		must(t, e.run("doctor"))

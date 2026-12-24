@@ -418,10 +418,11 @@ func (a *app) cmdMv(args []string) (err error) {
 		args := rootArgs("mv", a.paths.Home, a.paths.Config, oldName, newName, oldDir, newDir)
 		if err := a.sudo(args); err != nil {
 			// Root records the rename before its first change, too. But a
-			// sudo that was killed may have left it running.
+			// sudo that was killed, now or in the run this one resumes, may
+			// have left it running.
 			exit, ok := errors.AsType[*exec.ExitError](err)
 			killed := ok && !exit.Exited()
-			if unchanged, cerr := unrenamed(sh, oldName); cerr != nil || !unchanged || killed || moved {
+			if unchanged, cerr := unrenamed(sh, oldName); cerr != nil || !unchanged || killed || resume {
 				return errors.Join(fmt.Errorf("renaming the system layer (%s): %w", again, err), cerr)
 			}
 			return errors.Join(fmt.Errorf("renaming the system layer (nothing was changed): %w", err), uh.layer.FinishRename())
