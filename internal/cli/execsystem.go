@@ -246,6 +246,15 @@ func (a *app) execRootStage(args []string) error {
 	if shownList != "" {
 		shown = strings.Split(shownList, ",")
 	}
+	in.Unwant = []string{}
+	for _, n := range shown {
+		if link, ok := strings.CutPrefix(n, plan.LinkPrefix); ok {
+			in.Unwant = append(in.Unwant, link)
+		}
+	}
+	if stage == plan.SystemTeardown {
+		in.Disable = shown
+	}
 	if stage == plan.SystemSetup {
 		in.Enable = append([]string{}, shown...)
 	}

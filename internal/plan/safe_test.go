@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 func TestSensitivePath(t *testing.T) {
@@ -69,6 +70,7 @@ func TestReviewReasonsRoutineVsDestructiveAndSensitive(t *testing.T) {
 		{"conflicting remove", Step{Stage: LocalPackages, Op: RemoveConflicting, Names: []string{"dwm"}}, "removes packages"},
 		{"layer off", Step{Stage: UserTeardown, Op: LayerOff, Module: "old"}, "turns off layer"},
 		{"disable unit", Step{Stage: SystemTeardown, Op: Disable, Names: []string{"foo.service"}}, "disables units"},
+		{"unit links", Step{Stage: SystemSetup, Op: Unwant, Of: state.SystemUnits, Names: []string{"multi-user.target.wants/foo.service"}}, "removes unit links"},
 		{"replace unmanaged", Step{Stage: SystemSetup, Op: LayerOn, Module: "net", Changes: []string{"! /etc/hosts (kept as hosts.bak)"}}, "replaces existing file"},
 		{"restack removal", Step{Stage: UserSetup, Op: Restack, Module: "shell", Changes: []string{"- /home/u/.oldrc"}}, "removes managed file"},
 		{"sensitive sudoers", Step{Stage: SystemSetup, Op: Restack, Module: "base", Changes: []string{"~ /etc/sudoers.d/tend"}}, "touches sensitive path"},

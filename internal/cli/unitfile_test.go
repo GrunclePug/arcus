@@ -35,11 +35,10 @@ func scopeName(user bool) string {
 }
 
 // scope returns what the tests need of system or user units: where a module and
-// a package put the files, and who runs the steps. The real systemctl only sees
-// user units in $HOME.
+// a package put the files, and who runs the steps.
 func scope(user bool) (kind, dir, lib, who string) {
 	if user {
-		return state.UserUnits, unitConfig, "home/u/.local/share/systemd/user", "user"
+		return state.UserUnits, unitConfig, "usr/lib/systemd/user", "user"
 	}
 	return state.SystemUnits, unitEtc, "usr/lib/systemd/system", "root"
 }
@@ -332,8 +331,8 @@ func TestNewUnitFileOutOfSight(t *testing.T) {
 	})
 }
 
-// Disabling a unit can take one along that stays. If enabling that one again
-// would also enable the first, both stay as they are.
+// Disabling a unit can take one along that stays. Enabling that one again can also
+// enable the first, which then loses its links after that, or stays as it is.
 func TestDisableThatRestoringUndoes(t *testing.T) {
 	for _, hidden := range []bool{false, true} {
 		t.Run(map[bool]string{true: "only root reads the file", false: "everybody reads the file"}[hidden], func(t *testing.T) {
@@ -351,9 +350,16 @@ func TestDisableThatRestoringUndoes(t *testing.T) {
 				must(t, os.Chmod(unit, 0))
 			}
 			must(t, e.onStage(plan.SystemTeardown, func() { must(t, os.Chmod(unit, 0o644)) }, nil, "off", "-y", "a"))
-			// The user's plan can't tell that s.service names s.socket.
-			e.planned("root  disable system units of a: s.socket", hidden)
-			contains(t, e.sys.Units(false), "s.service", "s.socket")
+			e.planned("root  disable system units of a: s.socket", true)
+			// The user's plan can't tell that s.service names s.socket, so it doesn't
+			// remove the link of s.socket that enabling s.service brings back.
+			e.planned("root  remove links of system units that their new files don't ask for: sockets.target.wants/s.socket", !hidden)
+			contains(t, e.sys.Units(false), "s.service")
+			if hidden {
+				contains(t, e.sys.Units(false), "s.socket")
+			} else {
+				lacks(t, e.sys.Units(false), "s.socket")
+			}
 			e.nothingToDo()
 		})
 	}

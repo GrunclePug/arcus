@@ -66,6 +66,7 @@ path   = "Applications/Editor.AppImage"
 
 * **In `$HOME`**: files in `home/` are linked, so an edit in the module takes effect at once.
 * **User units are copied**: files directly in `home/.config/systemd/user/` and `home/.local/share/systemd/user/` (honoring `XDG_CONFIG_HOME` and `XDG_DATA_HOME`) are copied, so that `systemctl --user disable` doesn't delete them. After editing one in the module, run `arcus apply`, which redeploys the home layers above it too. If you edit the deployed copy instead, `off` refuses without `-f`. Drop-ins (`*.d/*.conf`) are linked like other files.
+* **Links follow the unit file**: when a swap, an edited module or a layer going off changes what the `[Install]` section of an enabled unit asks for, the plan removes the links that only the old file asked for, and enables the unit again if it lacks one of the new file's. Links that you made yourself stay, and so do those of a package's file. With `now = true`, enabling the unit again also starts it.
 * **In `/etc` and `/usr/local`**: copies from `system/` belong to root and get mode `0644`, or `0755` if they are executable, also where they replace a stricter file.
 * **Directories** arcus creates get mode `0755`, but `.ssh` and `.gnupg` get `0700`.
 * **Covered files**: when a module replaces an existing file or stacks over another module, the covered file is kept in `.arcus/<file>/` beside it. That directory is removed once it is empty after a turn-off.

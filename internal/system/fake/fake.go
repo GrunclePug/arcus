@@ -242,8 +242,10 @@ esac
 root=$(cat "$dir/unit-root")
 cfg=$(cat "$dir/unit-config")
 if [ -f "$dir/real-systemctl" ]; then
-  # For user units it takes no other root than /, but $HOME is in the sandbox.
+  # For user units it takes no other root than /, but $HOME is in the sandbox,
+  # and the directories of the root are in the search path before those of /.
   unset XDG_CONFIG_HOME XDG_DATA_HOME
+  export XDG_CONFIG_DIRS="$root/etc" XDG_DATA_DIRS="$root/usr/local/share:$root/usr/share:$root/usr/local/lib:$root/usr/lib"
   if [ "$user" = 1 ]; then set -- --user --root=/ "$op" "$@"; else set -- --root="$root" "$op" "$@"; fi
   exec "$(cat "$dir/real-systemctl")" "$@"
 fi
@@ -618,9 +620,8 @@ func (s *System) SetUnitDirs(root, configHome string) {
 }
 
 // RealSystemctl makes systemctl enable and disable run the real one inside the
-// sandboxed root, for tests that need the links that it makes from [Install].
-// Of the user unit files it only sees those in $HOME. It skips the test if
-// systemctl isn't installed.
+// sandboxed root, for tests that need the links that it makes from [Install]. It
+// skips the test if systemctl isn't installed.
 func (s *System) RealSystemctl() {
 	s.t.Helper()
 	if s.systemctl == "" {

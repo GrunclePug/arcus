@@ -1201,6 +1201,98 @@ func Installable(root string, dirs []string, moved map[string]string, unit strin
 	return inst.installableFor(unit), nil
 }
 
+// InstallLinks returns the links that the [Install] section of unit asks for, as
+// paths in dirs[0], without those of what its Also= leads to. file is the unit's,
+// or "" if it has none. known is false if the file can't be read, masks the unit
+// or uses a specifier other than %i there. The files are moved as in WithAlso.
+func InstallLinks(root string, dirs []string, moved map[string]string, unit string) (links []string, file string, known bool, err error) {
+	file, st, err := unitFileIn(cleanRoot(root), dirs, moved, unit)
+	if err == nil && st == unitNotFound {
+		return nil, "", true, nil
+	}
+	var inst installSection
+	if err == nil && st == unitFound {
+		inst, err = readInstall(file, instanceOf(unit), false)
+	}
+	if errors.Is(err, iofs.ErrPermission) || err == nil && st != unitFound {
+		return nil, file, false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	known = true
+	add := func(names []string, suffix string) {
+		for _, n := range names {
+			n, ok := expandAlso(n, instanceOf(unit))
+			if !ok {
+				known = false
+			} else if validUnitName(n) && n != unit {
+				links = append(links, n+suffix)
+			}
+		}
+	}
+	add(inst.wantedBy, ".wants/"+unit)
+	add(inst.requiredBy, ".requires/"+unit)
+	add(inst.upheldBy, ".upholds/"+unit)
+	if instanceOf(unit) == "" {
+		add(inst.alias, "")
+	}
+	return links, file, known, nil
+}
+
+// HasUnitLink reports whether link, a path in dirs[0], is a symlink to a file of
+// unit, wherever that is or was.
+func HasUnitLink(root string, dirs []string, link, unit string) (bool, error) {
+	path, err := unitLink(root, dirs, link)
+	if path == "" || err != nil {
+		return false, err
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return false, err
+	}
+	name := filepath.Base(target)
+	return name == unit || name == Template(unit), nil
+}
+
+// RemoveUnitLinks removes those of links, paths in dirs[0], that are symlinks, and
+// like systemctl disable the directories that this leaves empty.
+func RemoveUnitLinks(root string, dirs, links []string) error {
+	for _, l := range links {
+		path, err := unitLink(root, dirs, l)
+		if err != nil {
+			return err
+		}
+		if path == "" {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		if strings.Contains(l, "/") {
+			_ = os.Remove(filepath.Dir(path)) // fails if it isn't empty
+		}
+	}
+	return nil
+}
+
+// unitLink returns where link, a path in dirs[0], is, or "" if there is no symlink.
+func unitLink(root string, dirs []string, link string) (string, error) {
+	dir, _, _, err := resolveInRoot(cleanRoot(root), filepath.Join(dirs[0], filepath.Dir(link)))
+	if isBrokenLink(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, filepath.Base(link))
+	info, err := os.Lstat(path)
+	if isBrokenLink(err) || err == nil && info.Mode()&iofs.ModeSymlink == 0 {
+		return "", nil
+	}
+	return path, err
+}
+
 // RootOnly reports whether only root can read the file of unit or of one that
 // its Also= leads to, so an ordinary user can't tell if unit is enabled.
 func RootOnly(root string, dirs []string, unit string) (bool, error) {

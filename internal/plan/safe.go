@@ -90,6 +90,8 @@ func ReviewReasons(steps []Step, in Input, home, root string) []string {
 			add(fmt.Sprintf("turns off layer %s", s.Module))
 		case Disable:
 			add(fmt.Sprintf("disables units (%s)", strings.Join(s.Names, ", ")))
+		case Unwant:
+			add(fmt.Sprintf("removes unit links (%s)", strings.Join(s.Names, ", ")))
 		case Leave:
 			add(fmt.Sprintf("removes user from groups (%s)", strings.Join(s.Names, ", ")))
 		case Rmdir, Unlink, RemoveAppImage:
