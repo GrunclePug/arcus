@@ -1,5 +1,5 @@
 # arcus version
-VERSION = 0.23.23
+VERSION = 0.23.24
 
 # paths
 PREFIX = /usr/local

@@ -1585,6 +1585,71 @@ func TestHomeDirs(t *testing.T) {
 	}
 }
 
+// A listed directory that holds another listed one goes along with it, whatever
+// the order in the manifest and whichever module goes first. Only what arcus
+// recorded goes, and only once it is empty.
+func TestNestedHomeDirs(t *testing.T) {
+	const code, both = `dirs = ["code"]`, `dirs = ["code", "code/go"]`
+	for _, tc := range []struct {
+		name string
+		a, b string
+		mine string   // the user's directory from before
+		file string   // the user's file from after
+		edit string   // a's manifest from then on
+		runs []string // what turns them off
+		plan string   // what the first of them shows
+		left []string // of code and code/go, after each run
+	}{
+		{name: "outer first", a: both, runs: []string{"off a"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "inner first", a: `dirs = ["code/go", "code"]`, runs: []string{"off a"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "a file in the outer", a: both, file: "code/notes", runs: []string{"off a"}, left: []string{"code"}},
+		{name: "a file in the inner", a: both, file: "code/go/notes", runs: []string{"off a"}, left: []string{"code code/go"}},
+		{name: "two modules at once", a: code, b: `dirs = ["code/go"]`, runs: []string{"on c"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "the module of the outer first", a: code, b: `dirs = ["code/go"]`, runs: []string{"off a", "off b"}, plan: "code: a → b", left: []string{"code code/go", ""}},
+		{name: "the module of the inner first", a: code, b: `dirs = ["code/go"]`, runs: []string{"off b", "off a"}, plan: "remove home directories that are empty: code/go\n", left: []string{"code", ""}},
+		{name: "the module of both first", a: both, b: `dirs = ["code/go"]`, runs: []string{"off a", "off b"}, plan: "code: a → b", left: []string{"code code/go", ""}},
+		{name: "an outer one that its module stops listing", a: both, edit: `dirs = ["code/go"]`, runs: []string{"apply", "off a"}, plan: "Nothing to do.", left: []string{"code code/go", ""}},
+		{name: "an outer one that no module lists", a: `dirs = ["code/go"]`, mine: "code", runs: []string{"off a"}, left: []string{"code"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.mine != "" {
+				must(t, os.Mkdir(filepath.Join(e.home, tc.mine), 0o755))
+			}
+			e.module("a", tc.a, nil)
+			e.module("b", tc.b, nil)
+			e.module("c", `conflicts = ["a", "b"]`, nil)
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.run("on", "-y", "b"))
+			if tc.file != "" {
+				must(t, os.WriteFile(filepath.Join(e.home, tc.file), []byte("mine"), 0o644))
+			}
+			if tc.edit != "" {
+				e.module("a", tc.edit, nil)
+			}
+			for i, run := range tc.runs {
+				must(t, e.run(append(strings.Fields(run), "-y")...))
+				if i == 0 && !strings.Contains(e.out.String(), tc.plan) {
+					t.Errorf("%s lacks %q:\n%s", run, tc.plan, e.out.String())
+				}
+				var left []string
+				for _, d := range []string{"code", "code/go"} {
+					if _, err := os.Lstat(filepath.Join(e.home, d)); err == nil {
+						left = append(left, d)
+					}
+				}
+				if got := strings.Join(left, " "); got != tc.left[i] {
+					t.Errorf("%s left %q, want %q", run, got, tc.left[i])
+				}
+				e.plans("Nothing to do.")
+			}
+			if got := e.state(false).Owned[state.HomeDirs]; len(got) != 0 {
+				t.Errorf("still recorded: %v", got)
+			}
+		})
+	}
+}
+
 // ssh and gpg expect their directories to be private and don't tighten one
 // that exists, so arcus creates them that way, whichever resource needs them.
 func TestPrivateHomeDirs(t *testing.T) {

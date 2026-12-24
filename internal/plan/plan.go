@@ -290,7 +290,25 @@ func (in Input) Reconcile(st *state.State, kind string, present map[string]bool)
 	if declares == nil {
 		return nil
 	}
+	if kind == state.HomeDirs {
+		// A recorded directory can't go while a module lists one inside it, so
+		// that module keeps the record.
+		for name, dirs := range declares {
+			declares[name] = withParents(dirs)
+		}
+	}
 	return st.Reconcile(kind, in.Desired, declares, in.keepOnRelease(kind), present)
+}
+
+// withParents returns dirs and every directory above them in $HOME.
+func withParents(dirs []string) []string {
+	all := slices.Clone(dirs)
+	for _, d := range dirs {
+		for p := filepath.Dir(d); p != "."; p = filepath.Dir(p) {
+			all = append(all, p)
+		}
+	}
+	return all
 }
 
 // Half is the current situation of one half.
@@ -916,6 +934,10 @@ func removals(in Input, st *state.State, op string, stage Stage, kind string, pr
 			return []Step{{Stage: stage, Op: HandOver, Of: kind, Changes: moves}}
 		}
 		return nil
+	}
+	if op == Rmdir {
+		// Deepest first, so that one that held only the others is empty by then.
+		slices.SortStableFunc(remove, func(a, b string) int { return len(b) - len(a) })
 	}
 	if op != Disable {
 		return []Step{{Stage: stage, Op: op, Names: remove}}
