@@ -560,6 +560,9 @@ func (a *app) doctorApprovals(r *report) {
 	}
 
 	listed := map[string]bool{}
+	for _, p := range a.cfg.Protected { // kept without a module, arcus-bin for one
+		listed[p] = true
+	}
 	for _, m := range a.modules {
 		for _, p := range m.Packages.AUR {
 			listed[p] = true

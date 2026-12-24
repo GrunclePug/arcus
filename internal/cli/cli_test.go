@@ -664,7 +664,7 @@ func TestDoctorMachine(t *testing.T) {
 		"proc/cpuinfo":                          "vendor_id\t: GenuineIntel\n",
 		"proc/self/mounts":                      "/dev/sda2 / ext4 rw 0 0\n/dev/sda1 /boot vfat rw 0 0\n",
 		"usr/lib/systemd/system/nm.service":     "[Install]\nWantedBy=multi-user.target\nAlso=nm-dispatcher.service\n",
-		"home/u/.config/aurlock/approved":       "# pkgbase  commit  version  maintainer  approved  network\nwlr-randr-git c 1 m d offline\nsplit c 1 m d offline\nstray c 1 m d offline\n",
+		"home/u/.config/aurlock/approved":       "# pkgbase  commit  version  maintainer  approved  network\nwlr-randr-git c 1 m d offline\nsplit c 1 m d offline\nstray c 1 m d offline\narcus-bin c 1 m d offline\n",
 		"home/u/.local/state/aurlock/installed": "# pkgname  pkgbase  commit  version  installed\nsplit-a split c 1 d\n",
 	} {
 		must(t, os.MkdirAll(filepath.Join(e.root, filepath.Dir(path)), 0o755))
