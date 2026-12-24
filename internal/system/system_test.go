@@ -667,7 +667,7 @@ func TestWithAlso(t *testing.T) {
 	write(dirs[2], "nodef-parent.service", "[Install]\nAlso=nodef@.service\n")
 	write(dirs[2], "nodef@.service", "[Install]\nAlso=nodef-helper.service nodef-sub@%i.service\n")
 
-	got, err := WithAlso(root, dirs, []string{"nm.service", "tpl@a.service", "over.service", "masked.service", "nofile.timer", "local.service"})
+	got, err := WithAlso(root, dirs, nil, []string{"nm.service", "tpl@a.service", "over.service", "masked.service", "nofile.timer", "local.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +676,7 @@ func TestWithAlso(t *testing.T) {
 		t.Errorf("got %v\nwant %v", got, want)
 	}
 
-	gotOrder, err := WithAlso(root, dirs, []string{"parent.service"})
+	gotOrder, err := WithAlso(root, dirs, nil, []string{"parent.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestWithAlso(t *testing.T) {
 		t.Errorf("order-sensitive template: got %v, want %v", gotOrder, wantOrder)
 	}
 	// When order@one.service is also declared directly, its exact override is walked too.
-	gotBoth, err := WithAlso(root, dirs, []string{"parent.service", "order@one.service"})
+	gotBoth, err := WithAlso(root, dirs, nil, []string{"parent.service", "order@one.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +692,7 @@ func TestWithAlso(t *testing.T) {
 		t.Errorf("parent + direct instance: got %v, want %v", gotBoth, wantBoth)
 	}
 
-	gotDash, err := WithAlso(root, dirs, []string{"dash-parent.service"})
+	gotDash, err := WithAlso(root, dirs, nil, []string{"dash-parent.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +700,7 @@ func TestWithAlso(t *testing.T) {
 		t.Errorf("dash default instance: got %v, want %v", gotDash, wantDash)
 	}
 
-	gotNoDef, err := WithAlso(root, dirs, []string{"nodef-parent.service"})
+	gotNoDef, err := WithAlso(root, dirs, nil, []string{"nodef-parent.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +712,7 @@ func TestWithAlso(t *testing.T) {
 	userDirs := UnitDirs(root, filepath.Join(root, "home/.config"), filepath.Join(root, "home/.local/share"), true)
 	write(userDirs[len(userDirs)-1], "u.service", "[Install]\nAlso=u-helper.service\n")
 	write(userDirs[2], "u.service", "[Install]\n")
-	if got, err := WithAlso(root, userDirs, []string{"u.service"}); err != nil || !slices.Equal(got, []string{"u.service"}) {
+	if got, err := WithAlso(root, userDirs, nil, []string{"u.service"}); err != nil || !slices.Equal(got, []string{"u.service"}) {
 		t.Errorf("user: got %v (%v), want [u.service]", got, err)
 	}
 
@@ -723,7 +723,7 @@ func TestWithAlso(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(secretPath, 0o644) })
-		if got, err := WithAlso(root, dirs, []string{"secret-also.service"}); err != nil || !slices.Equal(got, []string{"secret-also.service"}) {
+		if got, err := WithAlso(root, dirs, nil, []string{"secret-also.service"}); err != nil || !slices.Equal(got, []string{"secret-also.service"}) {
 			t.Errorf("0600 unit in WithAlso: got %v (%v)", got, err)
 		}
 	}
@@ -869,7 +869,7 @@ func TestDisableClosureAndInstallable(t *testing.T) {
 		"tpl-alias-only@x.service": false,
 		"missing.service":          false,
 	} {
-		got, err := Installable(root, dirs, unit)
+		got, err := Installable(root, dirs, nil, unit)
 		if err != nil {
 			t.Fatalf("Installable(%q): %v", unit, err)
 		}
@@ -903,7 +903,7 @@ func TestDisableClosureAndInstallable(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(secretUnit, 0o644) })
-		if _, err := Installable(root, dirs, "secret-inst.service"); !errors.Is(err, iofs.ErrPermission) {
+		if _, err := Installable(root, dirs, nil, "secret-inst.service"); !errors.Is(err, iofs.ErrPermission) {
 			t.Errorf("Installable(0000 unit) err = %v, want ErrPermission", err)
 		}
 	}
@@ -1464,7 +1464,7 @@ func TestRunnerRejectsLeadingHyphenAndAlsoValidation(t *testing.T) {
 	if !slices.Equal(sec.alias, []string{"ok.service"}) {
 		t.Errorf("alias = %v, want [ok.service]", sec.alias)
 	}
-	if _, st, err := lookupUnit(root, []string{unitDir}, "../../etc/passwd"); err != nil || st != unitNotFound {
+	if _, st, err := lookupUnit(root, []string{unitDir}, nil, "../../etc/passwd"); err != nil || st != unitNotFound {
 		t.Errorf("lookupUnit traversal = %v, %v; want unitNotFound", st, err)
 	}
 }

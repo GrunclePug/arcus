@@ -655,15 +655,17 @@ func (a *app) situation(in plan.Input, h *half) (plan.Half, error) {
 	}
 	// Each query runs only if one of its kinds is declared or owned.
 	// System includes AUR, whose packages root marks before the user half
-	// takes them over or removes others.
+	// takes them over or removes others. The user half includes what root
+	// installs, as that can bring the file of a user unit.
 	type query struct {
 		kinds []string
 		into  *map[string]bool
 	}
-	queries := []query{{[]string{state.AUR}, &s.Installed},
+	packages := []string{in.RepositoryKind(), state.Local, state.AUR}
+	queries := []query{{packages, &s.Installed},
 		{[]string{state.HomeDirs}, &s.Dirs}, {[]string{state.HomeLinks}, &s.Links}}
 	if h.name == "system" {
-		queries = []query{{[]string{in.RepositoryKind(), state.Local, state.AUR}, &s.Installed},
+		queries = []query{{packages, &s.Installed},
 			{[]string{state.Groups}, &s.Groups}}
 	}
 	for _, q := range queries {
@@ -739,24 +741,27 @@ func (a *app) situation(in plan.Input, h *half) (plan.Half, error) {
 	return s, nil
 }
 
-// unitFiles fills UnitFiles and UnitDirs of a half whose Units are known.
+// unitFiles fills the unit files of a half whose Units are known.
 func (a *app) unitFiles(in plan.Input, s *plan.Half, kind string, dirs []string, directUnits map[string]bool) error {
-	s.UnitDirs, s.UnitFiles = dirs, map[string]map[string]string{}
+	s.UnitRoot, s.UnitDirs = a.root, dirs
+	s.UnitFiles, s.UnitWanted = map[string]map[string]string{}, map[string]bool{}
 	for _, listed := range in.Declares(kind) {
 		for _, u := range listed {
 			if !s.Units[u] || s.UnitFiles[u] != nil {
 				continue
 			}
 			units := []string{u}
-			if !directUnits[u] {
-				var err error
-				if units, err = system.WithAlso(a.root, dirs, units); err != nil {
+			var err error
+			if directUnits[u] {
+				if s.UnitWanted[u], err = system.Wanted(a.root, dirs, u); err != nil {
 					return err
 				}
+			} else if units, err = system.WithAlso(a.root, dirs, nil, units); err != nil {
+				return err
 			}
 			s.UnitFiles[u] = map[string]string{}
 			for _, n := range units {
-				file, err := system.UnitFile(a.root, dirs, n)
+				file, err := system.UnitFile(a.root, dirs, nil, n)
 				if err != nil && !errors.Is(err, iofs.ErrPermission) {
 					return err
 				}
@@ -782,7 +787,7 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, direc
 			if _, ok := s.UnitAlso[u]; ok {
 				continue
 			}
-			all, err := system.WithAlso(a.root, dirs, []string{u})
+			all, err := system.WithAlso(a.root, dirs, nil, []string{u})
 			if err != nil {
 				return err
 			}
@@ -841,7 +846,7 @@ func (a *app) unitTeardownInfo(in plan.Input, s *plan.Half, dirs []string, direc
 				continue
 			}
 			if _, ok := s.UnitInstallable[cand]; !ok {
-				inst, err := system.Installable(a.root, dirs, cand)
+				inst, err := system.Installable(a.root, dirs, nil, cand)
 				if errors.Is(err, iofs.ErrPermission) {
 					inst = true
 				} else if err != nil {

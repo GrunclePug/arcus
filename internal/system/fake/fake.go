@@ -9,6 +9,7 @@ import (
 	iofs "io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ type System struct {
 	Dir        string
 	Root       string
 	ConfigHome string
+	systemctl  string // the real one, or "" if it isn't installed
 }
 
 // The fakes share one package database, so the AUR helper sees what pacman
@@ -239,6 +241,12 @@ case $op in
 esac
 root=$(cat "$dir/unit-root")
 cfg=$(cat "$dir/unit-config")
+if [ -f "$dir/real-systemctl" ]; then
+  # For user units it takes no other root than /, but $HOME is in the sandbox.
+  unset XDG_CONFIG_HOME XDG_DATA_HOME
+  if [ "$user" = 1 ]; then set -- --user --root=/ "$op" "$@"; else set -- --root="$root" "$op" "$@"; fi
+  exec "$(cat "$dir/real-systemctl")" "$@"
+fi
 if [ "$user" = 1 ]; then
   scope="$cfg/systemd/user"
   wants="default.target.wants"
@@ -522,6 +530,7 @@ func New(t *testing.T) *System {
 	t.Helper()
 	s := &System{t: t, Dir: t.TempDir()}
 	s.SetUnitDirs(filepath.Join(s.Dir, "root"), filepath.Join(s.Dir, "root/home/u/.config"))
+	s.systemctl, _ = exec.LookPath("systemctl")
 	stubs := teststub.New(t)
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
@@ -606,6 +615,18 @@ func (s *System) SetUnitDirs(root, configHome string) {
 	s.Root, s.ConfigHome = root, configHome
 	s.set("unit-root", []string{root})
 	s.set("unit-config", []string{configHome})
+}
+
+// RealSystemctl makes systemctl enable and disable run the real one inside the
+// sandboxed root, for tests that need the links that it makes from [Install].
+// Of the user unit files it only sees those in $HOME. It skips the test if
+// systemctl isn't installed.
+func (s *System) RealSystemctl() {
+	s.t.Helper()
+	if s.systemctl == "" {
+		s.t.Skip("systemctl is not installed")
+	}
+	s.set("real-systemctl", []string{s.systemctl})
 }
 
 func (s *System) unitScope(user bool) (scope, wants, lib, targetPrefix string, search []string) {

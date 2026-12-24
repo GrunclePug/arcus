@@ -247,7 +247,7 @@ func (a *app) execRootStage(args []string) error {
 		shown = strings.Split(shownList, ",")
 	}
 	if stage == plan.SystemSetup {
-		in.Enable = shown
+		in.Enable = append([]string{}, shown...)
 	}
 	r := &system.Runner{
 		Stdin:          a.stdin,

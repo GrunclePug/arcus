@@ -501,6 +501,29 @@ func (s *Stacker) Frees(module string, hosts []string, freed map[string]bool) er
 	return nil
 }
 
+// Uncovers returns, for every host path that the layers of stack in off have on
+// top, where the file is that it has once they are off, or "" if it has none.
+func (s *Stacker) Uncovers(stack []string, off map[string]bool) (map[string]string, error) {
+	under, settled := map[string]string{}, map[string]bool{}
+	for _, name := range slices.Backward(stack) {
+		l, err := s.LoadLedger(name)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			if !off[name] {
+				settled[e.Host] = true
+			} else if !settled[e.Host] {
+				under[e.Host] = e.Backup
+			}
+		}
+	}
+	return under, nil
+}
+
 const (
 	activateSymlinkAdvice = "remove it first"
 	teardownSymlinkAdvice = "make it a real directory again, with everything that was in it back in place if you moved it"
