@@ -1166,10 +1166,7 @@ func RootOnly(root string, dirs []string, unit string) (bool, error) {
 	for i := 0; i < len(units); i++ {
 		u := units[i]
 		path, st, err := unitFile(root, dirs, u)
-		if errors.Is(err, iofs.ErrPermission) {
-			return true, nil
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
 			return false, err
 		}
 		if st != unitFound {
