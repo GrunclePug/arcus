@@ -978,24 +978,9 @@ func packageRemovals(in Input, h Half, op string, stage Stage, kind string) []St
 		}
 	}
 	if kind == state.Local {
-		after := h.State.Clone()
-		in.Reconcile(after, kind, h.Installed)
 		for _, owner := range slices.Sorted(maps.Keys(h.State.Owned[kind])) {
 			for _, n := range h.State.Owned[kind][owner] {
-				if slices.Contains(s.Names, n) || slices.Contains(s.Kept, n) || !h.Installed[n] {
-					continue
-				}
-				stillOwned := false
-				for _, names := range after.Owned[kind] {
-					if slices.Contains(names, n) {
-						stillOwned = true
-						break
-					}
-				}
-				if stillOwned {
-					continue
-				}
-				if dst := in.keptForKinds(kind, n); len(dst) > 0 {
+				if dst := in.keptForKinds(kind, n); h.Installed[n] && len(dst) > 0 {
 					s.Changes = append(s.Changes, "= "+crossKindMessage(kind, n, owner, slices.Contains(in.protected(kind), n), dst))
 				}
 			}
