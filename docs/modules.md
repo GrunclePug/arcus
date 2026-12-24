@@ -50,7 +50,7 @@ path   = "Applications/Editor.AppImage"
 | Field | Description |
 |-------|-------------|
 | `requires` | Modules that are on whenever this one is |
-| `conflicts` | Modules that can't be on together with this one. `arcus on` swaps out a conflicting module that the host file lists, and refuses when a profile brings it in |
+| `conflicts` | Modules that can't be on together with this one. `arcus on` swaps out a conflicting module that the host file lists, and refuses when a profile brings it in. An enabled unit whose file such a swap replaces is enabled again |
 | `dirs` | Directories in `$HOME`, created if missing. Write `code`, not `~/code` or `$HOME/code`; this goes for `links` and AppImages too. Turning the module off removes them only when they are empty |
 | `links` | Symlinks in `$HOME`, both sides relative to it. Turning the module off removes them only while they are unchanged. A link can't overlap a module's `home/` files or another module's link, though two modules can list the same link. Replacing a staying module's deployed files with a link takes two applies |
 | `groups` | Groups your user joins |
