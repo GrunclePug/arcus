@@ -47,7 +47,7 @@ sha256sum -c --ignore-missing sha256sums.txt
 sudo install -m 755 arcus /usr/local/bin/arcus
 ```
 
-On the Arch ISO, download `arcus-install` and `arcus` into the same directory and run `./arcus-install`.
+On the Arch ISO, download `arcus-install`, `arcus` and `sha256sums.txt` into the same directory, check them with `sha256sum -c sha256sums.txt`, and run `./arcus-install`.
 
 ### Build
 
@@ -60,7 +60,7 @@ sudo make install   # optional; installs arcus only, arcus-install runs from the
 
 To update, pull and build as yourself, then install: `git pull && make build && sudo make install`. Building under sudo would leave a root-owned `bin/`.
 
-Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`; `arcus doctor` notes when a newer release is out.
+Without a clone, `arcus update` replaces the installed binary with the latest release after checking it against the release's `sha256sums.txt`; `arcus doctor` asks GitHub too, and notes when a newer release is out.
 
 ## Usage
 
@@ -111,7 +111,7 @@ AUR, own builds, `arcus rebuild`, `arcus new --unlisted`, and `arcus machine` ar
 
 On the Arch ISO, `arcus-install` opens a TUI that writes an install plan and runs it, or saves it to `/root/plan.toml`. Input fields accept bracketed paste, and screen text wraps to the terminal width. Without a dotfiles repository, it writes the starter config in [examples/](examples/) (`config.toml`, `profiles/` and `modules/`, including a `desktop` profile with Sway — log in on tty1 and run `sway`) to `~/.config/arcus`. `arcus-install detect` shows the hardware modules a machine needs, `arcus-install check plan.toml` validates a plan against the machine without changing anything, and `arcus-install run plan.toml` installs it.
 
-See [examples/](examples/) for a working starter configuration laid out like `~/.config/arcus` that you can read or copy (`config.toml`, `profiles/` and `modules/`). A module is a directory with a `module.toml`, a `home/` tree that is linked into `$HOME`, a `system/` tree that is copied into `/etc` and `/usr/local` as root, and a `pkg/<name>/PKGBUILD` recipe for each own build. Copies from `system/` belong to root and get mode `0644`, or `0755` if they are executable, also where they replace a stricter file. To plan a new or changed own build, arcus reads its PKGBUILD with `makepkg`, which runs the file's top-level code. That also goes for `plan`, `-n` and `doctor`, so read a PKGBUILD that isn't yours before you turn its module on, even with `-n`. Direct files in `home/.config/systemd/user/` and `home/.local/share/systemd/user/` (honoring `XDG_CONFIG_HOME` and `XDG_DATA_HOME`) are copied instead of linked so `systemctl --user disable` does not delete them: edits in the module need `arcus apply` (redeploying home layers above it), editing the deployed copy blocks `off` without `-f`, and drop-ins (`*.d/*.conf`) stay linked. Python bytecode caches (`__pycache__/`) in `home/` and `system/` are never deployed. The next `apply` removes those an earlier version deployed, and in `home/` also ones Python has rewritten since. When a module replaces an existing file or stacks over another module, the displaced file is kept under `.arcus/<file>/` beside the target (pruned on teardown once empty), so modules cannot contain a `.arcus` directory, and modules and profiles cannot be named `foreign`:
+See [examples/](examples/) for a working starter configuration laid out like `~/.config/arcus` that you can read or copy (`config.toml`, `profiles/` and `modules/`). A module is a directory with a `module.toml`, a `home/` tree that is linked into `$HOME`, a `system/` tree that is copied into `/etc` and `/usr/local` as root, and a `pkg/<name>/PKGBUILD` recipe for each own build. Copies from `system/` belong to root and get mode `0644`, or `0755` if they are executable, also where they replace a stricter file. Directories arcus creates get mode `0755`, but `.ssh` and `.gnupg` get `0700`. To plan a new or changed own build, arcus reads its PKGBUILD with `makepkg`, which runs the file's top-level code. That also goes for `plan`, `-n` and `doctor`, so read a PKGBUILD that isn't yours before you turn its module on, even with `-n`. Direct files in `home/.config/systemd/user/` and `home/.local/share/systemd/user/` (honoring `XDG_CONFIG_HOME` and `XDG_DATA_HOME`) are copied instead of linked so `systemctl --user disable` does not delete them: edits in the module need `arcus apply` (redeploying home layers above it), editing the deployed copy blocks `off` without `-f`, and drop-ins (`*.d/*.conf`) stay linked. Python bytecode caches (`__pycache__/`) in `home/` and `system/` are never deployed. The next `apply` removes those an earlier version deployed, and in `home/` also ones Python has rewritten since. When a module replaces an existing file or stacks over another module, the displaced file is kept under `.arcus/<file>/` beside the target (pruned on teardown once empty), so modules cannot contain a `.arcus` directory, and modules and profiles cannot be named `foreign`:
 
 ```toml
 description = "Shared Wayland session pieces"
