@@ -494,10 +494,10 @@ func checkHomeDirs(h Half, dirs []Step) error {
 }
 
 // checkHomeLinks refuses links being created or adopted when they land inside
-// arcus's own data or collide with a desired module's home/ tree or what any
-// ledger records once this run has turned layers off, and links being created
-// where something else is by then. freed lists what the run removes besides
-// layers. Only the link path is checked, never its target.
+// arcus's own data or collide with another desired module's link or home/ tree
+// or with what any ledger records once this run has turned layers off, and
+// links being created where something else is by then. freed lists what the run
+// removes besides layers. Only link paths can collide, never their targets.
 func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
@@ -509,6 +509,19 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			off[name] = true
 		}
 	}
+	gone := slices.Clone(freed)
+	for name := range off {
+		l, err := h.Layer.LoadLedger(name)
+		if err != nil {
+			return err
+		}
+		if l != nil {
+			for _, e := range l.Entries {
+				gone = append(gone, e.Host)
+			}
+		}
+	}
+	declares := in.Declares(state.HomeLinks)
 	for _, s := range links {
 		if s.Op != Link && s.Op != Adopt {
 			continue
@@ -521,6 +534,20 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			host := filepath.Join(h.Layer.Target, p)
 			if h.Layer.OwnDataOrAncestor(host) {
 				return fmt.Errorf("module %s links ~/%s: refusing to place a link inside arcus's own data", s.Module, p)
+			}
+			for _, m := range in.Desired {
+				if m == s.Module {
+					continue
+				}
+				for _, other := range declares[m] {
+					q, otherTarget, _ := module.SplitLink(other)
+					otherHost := filepath.Join(h.Layer.Target, q)
+					inside, around := h.Layer.Inside(host, otherHost, gone), h.Layer.Inside(otherHost, host, gone)
+					same := inside && around && target == otherTarget
+					if (inside || around) && !same {
+						return fmt.Errorf("modules %s and %s link the same path, or one inside the other: ~/%s to ~/%s, and ~/%s to ~/%s; drop one of the links", s.Module, m, p, target, q, otherTarget)
+					}
+				}
 			}
 			for _, m := range in.Desired {
 				hit, err := h.Layer.TreeCollisions(m, host)

@@ -52,7 +52,7 @@ path   = "Applications/Editor.AppImage"
 | `requires` | Modules that are on whenever this one is |
 | `conflicts` | Modules that can't be on together with this one. `arcus on` swaps out a conflicting module that the host file lists, and refuses when a profile brings it in |
 | `dirs` | Directories in `$HOME`, created if missing. Turning the module off removes them only when they are empty |
-| `links` | Symlinks in `$HOME`, both sides relative to it. Turning the module off removes them only while they are unchanged. A link can't overlap a module's `home/` files, and replacing a staying module's deployed files with a link takes two applies |
+| `links` | Symlinks in `$HOME`, both sides relative to it. Turning the module off removes them only while they are unchanged. A link can't overlap a module's `home/` files or another module's link, though two modules can list the same link. Replacing a staying module's deployed files with a link takes two applies |
 | `groups` | Groups your user joins |
 | `packages.pacman`, `packages.aur` | Packages from the repositories, and from the AUR through your AUR helper |
 | `packages.local` | [Own builds](#own-builds) |
