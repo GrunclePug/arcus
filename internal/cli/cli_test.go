@@ -1529,6 +1529,12 @@ func TestMachine(t *testing.T) {
 	if !strings.Contains(e.out.String(), "up to date") {
 		t.Errorf("machine again:\n%s", e.out.String())
 	}
+	// The EFI partition is unmounted, as systemd does with an idle automount.
+	must(t, os.WriteFile(filepath.Join(e.root, "proc/self/mounts"), []byte("/dev/sda2 / ext4 rw 0 0\n"), 0o644))
+	must(t, e.run("machine"))
+	if !strings.Contains(e.out.String(), "up to date") {
+		t.Errorf("machine with the EFI partition unmounted:\n%s", e.out.String())
+	}
 
 	must(t, e.run("on", "-y", "machine"))
 	contains(t, e.sys.Packages(), "intel-ucode", "dosfstools", "e2fsprogs")

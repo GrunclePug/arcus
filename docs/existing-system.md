@@ -18,6 +18,8 @@ arcus clean -n             # shows what's left: what you deleted, and dependenci
 
 `arcus machine` writes `/etc/arcus/modules/machine` from the running system: kernel, firmware, microcode, graphics drivers, bootloader, filesystem tools, swap and SSD trim. Run it again when the hardware or the boot setup changes; [`arcus doctor`](doctor.md) says when it is out of date.
 
+It lists the filesystem tools for the root filesystem, for everything with a mount unit, which every line in `/etc/fstab` gets, and for the EFI partition of a UEFI system. So a filesystem that systemd mounts on demand counts while it is idle too, and one you or the desktop mount for the moment, such as a USB stick, doesn't. A line in `/etc/fstab` with the type `auto` counts only while it is mounted.
+
 ## What `--unlisted` lists
 
 * **Packages** installed explicitly: those from the repositories in `pacman`, the rest in `aur`.

@@ -29,7 +29,7 @@ type Facts struct {
 	Firmware    bool     // linux-firmware
 	IntelSOF    bool     // audio runs on Intel's Sound Open Firmware: sof-firmware
 	GRUB        bool
-	Filesystems []string // types in use: btrfs, ext4, vfat, ...
+	Filesystems []string // types it uses: btrfs, ext4, vfat, ...
 	CPU         string   // vendor_id from /proc/cpuinfo
 	GPUs        []string // PCI vendor IDs of the display controllers
 	Zram        bool     // swap in compressed RAM
@@ -232,6 +232,44 @@ func SSD(root string) bool {
 	return false
 }
 
+// filesystems finds the types of the filesystems that belong to the machine
+// below root: the root filesystem, those with a mount unit and, with UEFI, the
+// EFI partition. What is mounted at the moment doesn't tell: systemd mounts
+// some on demand and unmounts them when idle, and a USB stick comes and goes.
+// The units are those systemd generated, from fstab and for the partitions it
+// finds itself (systemd-gpt-auto-generator), and those written by hand.
+func filesystems(root string, uefi bool) []string {
+	types := map[string]bool{}
+	if uefi {
+		types["vfat"] = true // the EFI partition, which may never be mounted
+	}
+	mountpoints := map[string]bool{"/": true}
+	for _, dir := range []string{"run/systemd/generator*", "etc/systemd/system"} {
+		units, _ := filepath.Glob(filepath.Join(root, dir, "*.mount"))
+		for _, unit := range units {
+			data, _ := os.ReadFile(unit)
+			for line := range strings.Lines(string(data)) {
+				key, value, _ := strings.Cut(line, "=")
+				switch strings.TrimSpace(key) {
+				case "Type":
+					types[strings.TrimSpace(value)] = true
+				case "Where":
+					mountpoints[strings.TrimSpace(value)] = true
+				}
+			}
+		}
+	}
+	// A unit may leave the type out ("auto" in fstab), and the root filesystem
+	// may have none. Each line is "device mountpoint type options 0 0".
+	mounts, _ := os.ReadFile(filepath.Join(root, "proc/self/mounts"))
+	for line := range strings.Lines(string(mounts)) {
+		if fields := strings.Fields(line); len(fields) > 2 && mountpoints[fields[1]] {
+			types[fields[2]] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(types))
+}
+
 // Detect reads the facts of the running system below root; installed are
 // the installed packages.
 func Detect(root string, installed map[string]bool) Facts {
@@ -246,21 +284,11 @@ func Detect(root string, installed map[string]bool) Facts {
 		Zram:     installed["zram-generator"],
 		SSD:      SSD(root),
 	}
+	f.Filesystems = filesystems(root, f.UEFI)
 	for _, k := range Kernels {
 		if installed[k] {
 			f.Kernels = append(f.Kernels, k)
 		}
 	}
-	// Filesystems on block devices; /proc/self/mounts lists each mount
-	// as "device mountpoint type options 0 0".
-	if data, err := os.ReadFile(filepath.Join(root, "proc/self/mounts")); err == nil {
-		for line := range strings.Lines(string(data)) {
-			fields := strings.Fields(line)
-			if len(fields) > 2 && strings.HasPrefix(fields[0], "/dev/") && !slices.Contains(f.Filesystems, fields[2]) {
-				f.Filesystems = append(f.Filesystems, fields[2])
-			}
-		}
-	}
-	slices.Sort(f.Filesystems)
 	return f
 }
