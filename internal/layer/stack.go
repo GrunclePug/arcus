@@ -111,7 +111,7 @@ func (s *Stacker) resolved(path string) string {
 }
 
 func (s *Stacker) followSymlinks(path string) string {
-	return once(s.seenFollow, path, func(p string) string { return followSymlinks(p) })
+	return once(s.seenFollow, path, func(p string) string { return followSymlinks(p, os.Readlink) })
 }
 
 // NewHome returns the stacker for the user half: home/ trees are symlinked
@@ -695,9 +695,8 @@ func (s *Stacker) SymlinkedParent(host string) string { return s.symlinkedParent
 // followSymlinks resolves symlinks along path component-by-component, even
 // when a symlink's target does not exist yet (unlike filepath.EvalSymlinks).
 // Raw target components are queued before resolving "..", matching kernel
-// symlink resolution. Symlink loops stop after 40 expansions. Paths in dirs
-// count as directories, whatever they are now.
-func followSymlinks(path string, dirs ...string) string {
+// symlink resolution. Symlink loops stop after 40 expansions.
+func followSymlinks(path string, readlink func(string) (string, error)) string {
 	if !filepath.IsAbs(path) {
 		return filepath.Clean(path)
 	}
@@ -715,16 +714,14 @@ func followSymlinks(path string, dirs ...string) string {
 			continue
 		}
 		next := filepath.Join(out, comp)
-		if info, err := os.Lstat(next); err == nil && info.Mode()&os.ModeSymlink != 0 && hops < 40 && !slices.Contains(dirs, next) {
-			if target, rerr := os.Readlink(next); rerr == nil {
-				hops++
-				if filepath.IsAbs(target) {
-					out = "/"
-					target = strings.TrimPrefix(target, "/")
-				}
-				parts = append(strings.Split(target, "/"), parts...)
-				continue
+		if target, err := readlink(next); err == nil && hops < 40 {
+			hops++
+			if filepath.IsAbs(target) {
+				out = "/"
+				target = strings.TrimPrefix(target, "/")
 			}
+			parts = append(strings.Split(target, "/"), parts...)
+			continue
 		}
 		out = next
 	}
@@ -759,16 +756,10 @@ func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 // Inside reports whether host is at link or below it, also under another name
 // that a symlink gives it, once what is at the paths in gone is gone.
 func (s *Stacker) Inside(host, link string, gone []string) bool {
-	var dirs []string
-	for _, p := range gone {
-		dirs = append(dirs, resolveHost(p, "", s.followSymlinks))
-	}
-	place := func(p string) string {
-		return resolveHost(p, "", func(dir string) string { return followSymlinks(dir, dirs...) })
-	}
-	at := place(link)
-	dirs = append(dirs, at) // what is below link is inside, wherever link leads
-	return isWithin(place(host), at)
+	l := s.Later(gone)
+	at := l.place(link)
+	l.now[at] = "" // what is below link is inside, wherever link leads
+	return isWithin(l.place(host), at)
 }
 
 func collidesAny(a, b []string) bool {
