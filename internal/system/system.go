@@ -383,7 +383,6 @@ func Unrequired() (map[string]bool, error) {
 type Package struct {
 	Provides, Conflicts, RequiredBy []string
 	Depends                         []string // what it needs installed
-	AsDep                           bool     // installed as a dependency, not explicitly
 	// BuildDepends, only from a PKGBUILD, is what makepkg --syncdeps
 	// needs installed to build it: see SrcInfo.
 	BuildDepends []string
@@ -429,8 +428,8 @@ func RequiredBy(names []string) (map[string][]string, error) {
 	return out, nil
 }
 
-// parseInfo reads the fields of pacman -Qi or -Si output that Package has.
-// A long value may go on over indented lines.
+// parseInfo reads the Name, Provides, Conflicts With and Required By fields
+// of pacman -Qi or -Si output. A long value may go on over indented lines.
 func parseInfo(info string) map[string]Package {
 	out := map[string]Package{}
 	var name, field string
@@ -463,8 +462,6 @@ func parseInfo(info string) map[string]Package {
 				p.Depends = append(p.Depends, f)
 			case "Required By":
 				p.RequiredBy = append(p.RequiredBy, f)
-			case "Install Reason": // "Installed as a dependency for another package"
-				p.AsDep = p.AsDep || f == "dependency"
 			}
 		}
 		out[name] = p
@@ -610,11 +607,10 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			return nil
 		}
 		_, st, err := unitFile(root, dirs, name)
-		hidden := errors.Is(err, iofs.ErrPermission) // the link is enough
-		if err != nil && !hidden {
+		if err != nil {
 			return err
 		}
-		if st == unitFound || hidden {
+		if st == unitFound {
 			enabled[name] = true
 		}
 		return nil
@@ -645,7 +641,7 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			continue
 		}
 		unitPath, st, err := unitFile(root, dirs, targetBase)
-		if err != nil && !errors.Is(err, iofs.ErrPermission) {
+		if err != nil {
 			return nil, err
 		}
 		if st != unitFound {
@@ -993,7 +989,7 @@ func WithAlso(root string, dirs, units []string) ([]string, error) {
 			emit(u)
 		}
 		path, st, err := unitFile(root, dirs, u)
-		if err != nil && !errors.Is(err, iofs.ErrPermission) {
+		if err != nil {
 			return nil, err
 		}
 		if st != unitFound {
@@ -1028,8 +1024,8 @@ type DisableImpact struct {
 	Units []string
 	// ByEnable are the concrete units systemctl enable would also enable
 	// through Also= (installable concrete targets and installable template
-	// DefaultInstance= values, neither masked, excluding the starting unit
-	// itself, sorted).
+	// DefaultInstance= values, neither masked nor broken, excluding the
+	// starting unit itself, sorted).
 	ByEnable []string
 	// Templates maps each non-masked bare template reached through Also= to
 	// the currently enabled concrete instances of that template (sorted),
@@ -1066,7 +1062,7 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 		visited[u] = true
 		tpl := IsTemplate(u)
 		path, st, err := unitFile(root, dirs, u)
-		if err != nil && !errors.Is(err, iofs.ErrPermission) {
+		if err != nil {
 			return DisableImpact{}, err
 		}
 		var inst installSection
@@ -1095,14 +1091,11 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 					if st == unitFound && inst.defaultInstance != "" {
 						def := instantiate(u, inst.defaultInstance)
 						unitSet[def] = true
-						// The template's [Install] counts, not that of a file
-						// of the instance's own; but a mask there does.
 						_, dst, err := unitFile(root, dirs, def)
-						hidden := errors.Is(err, iofs.ErrPermission)
-						if err != nil && !hidden {
+						if err != nil && !errors.Is(err, iofs.ErrPermission) {
 							return DisableImpact{}, err
 						}
-						if (dst == unitFound || hidden) && inst.installableFor(def) {
+						if dst != unitMasked && dst != unitBroken && inst.installableFor(def) {
 							byEnableSet[def] = true
 						}
 					}
@@ -1165,34 +1158,29 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 	return inst.installableFor(unit), nil
 }
 
-// RootOnly reports whether unit, or one that its Also= leads to, has a file
-// that only root can read or reach, so an ordinary user can't tell what
-// enabling unit does, or did.
-func RootOnly(root string, dirs []string, unit string) (hidden bool, err error) {
-	defer func() {
-		if errors.Is(err, iofs.ErrPermission) {
-			hidden, err = true, nil
-		}
-	}()
+// RootOnly reports whether only root can read the file of unit or of one that
+// its Also= leads to, so an ordinary user can't tell if unit is enabled.
+func RootOnly(root string, dirs []string, unit string) (bool, error) {
 	root = cleanRoot(root)
 	units := []string{unit}
 	for i := 0; i < len(units); i++ {
 		u := units[i]
 		path, st, err := unitFile(root, dirs, u)
+		if errors.Is(err, iofs.ErrPermission) {
+			return true, nil
+		}
 		if err != nil {
 			return false, err
 		}
 		if st != unitFound {
 			continue
 		}
-		for p, bit := path, os.FileMode(0o004); p != root && p != "/"; p, bit = filepath.Dir(p), 0o001 {
-			info, err := os.Stat(p)
-			if err != nil {
-				return false, err
-			}
-			if info.Mode().Perm()&bit == 0 {
-				return true, nil
-			}
+		info, err := os.Stat(path)
+		if err != nil {
+			return false, err
+		}
+		if info.Mode().Perm()&0o004 == 0 {
+			return true, nil
 		}
 		inst, err := readInstall(path, instanceOf(u), IsTemplate(u))
 		if err != nil {

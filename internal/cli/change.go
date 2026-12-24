@@ -639,10 +639,10 @@ func (a *app) enabledUnits(user bool, st *state.State) (direct, indirectAll, ind
 }
 
 // situation loads a half's state and queries what its plan depends on. When
-// after is set (planning the system half before AURRemove runs), it holds the
-// packages that stage leaves (see aroundAURRemove), so the planned Packages
-// steps match what root sees by then.
-func (a *app) situation(in plan.Input, h *half, after map[string]system.Package) (plan.Half, error) {
+// aurRemoved is set (system half during planning before AURRemove runs), those
+// direct AUR removals are projected out of Installed and RequiredBy so the
+// planned Packages steps match what root sees after AURRemove.
+func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (plan.Half, error) {
 	st, err := h.loadState()
 	if err != nil {
 		return plan.Half{}, err
@@ -688,17 +688,18 @@ func (a *app) situation(in plan.Input, h *half, after map[string]system.Package)
 		if s.Units == nil {
 			s.Units = map[string]bool{}
 		}
-		for u := range indirectAll {
+		maps.Copy(s.Units, indirectAll)
+		if !user {
 			// What only root can tell counts as not enabled for root too, so
 			// that both plan to enable it. Doing so again is harmless.
-			hidden := false
-			if !user {
-				if hidden, err = system.RootOnly(a.root, a.unitDirs(user), u); err != nil {
+			for u := range indirectAll {
+				hidden, err := system.RootOnly(a.root, a.unitDirs(user), u)
+				if err != nil {
 					return plan.Half{}, err
 				}
-			}
-			if !hidden {
-				s.Units[u] = true
+				if hidden {
+					delete(s.Units, u)
+				}
 			}
 		}
 		removalUnits = maps.Clone(directUnits)
@@ -707,8 +708,8 @@ func (a *app) situation(in plan.Input, h *half, after map[string]system.Package)
 		}
 		maps.Copy(removalUnits, s.UnitIndirect)
 	}
-	if after != nil {
-		maps.DeleteFunc(s.Installed, func(n string, _ bool) bool { _, ok := after[n]; return !ok })
+	for n := range aurRemoved {
+		delete(s.Installed, n)
 	}
 	// What depends on the packages this plan would remove, so those that
 	// other packages still need can stay.
@@ -716,14 +717,14 @@ func (a *app) situation(in plan.Input, h *half, after map[string]system.Package)
 	for _, k := range leavingKinds {
 		leaving = append(leaving, in.Removals(st, k, s.Installed)...)
 	}
-	if after != nil {
-		s.RequiredBy = map[string][]string{}
-		for _, n := range leaving {
-			s.RequiredBy[n] = after[n].RequiredBy
-		}
-	} else if len(leaving) > 0 {
+	if len(leaving) > 0 {
 		if s.RequiredBy, err = system.RequiredBy(leaving); err != nil {
 			return plan.Half{}, err
+		}
+		if len(aurRemoved) > 0 {
+			for pkg, by := range s.RequiredBy {
+				s.RequiredBy[pkg] = slices.DeleteFunc(by, func(n string) bool { return aurRemoved[n] })
+			}
 		}
 	}
 	if h.name == "system" {
@@ -861,8 +862,8 @@ loadUser:
 // stages never emit RemoveConflicting. Own-build conflict checks are deferred
 // to per-batch planning (plan.Local, and LocalPackages replans when batch
 // names the batch to install).
-func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []string, after map[string]system.Package) (plan.Half, []plan.Step, error) {
-	sit, err := a.situation(in, h, after)
+func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []string, aurRemoved map[string]bool) (plan.Half, []plan.Step, error) {
+	sit, err := a.situation(in, h, aurRemoved)
 	if err != nil {
 		return sit, nil, err
 	}
@@ -910,9 +911,18 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	if len(repo) == 0 && len(local) == 0 {
 		return sit, steps, nil
 	}
-	if sit.Packages = after; after == nil {
-		if sit.Packages, err = system.Info("-Qi"); err != nil {
-			return sit, nil, err
+	if sit.Packages, err = system.Info("-Qi"); err != nil {
+		return sit, nil, err
+	}
+	if len(aurRemoved) > 0 {
+		for n := range aurRemoved {
+			delete(sit.Packages, n)
+		}
+		for q, p := range sit.Packages {
+			if len(p.RequiredBy) > 0 {
+				p.RequiredBy = slices.DeleteFunc(p.RequiredBy, func(n string) bool { return aurRemoved[n] })
+				sit.Packages[q] = p
+			}
 		}
 	}
 	sit.Incoming = map[string]system.Package{}
@@ -1003,16 +1013,9 @@ func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	before, after, err := a.aroundAURRemove(in, sh, usr)
+	sit, sys, err := a.systemPlan(in, sh, 0, nil, aurRemovedFrom(usr))
 	if err != nil {
 		return nil, err
-	}
-	sit, sys, err := a.systemPlan(in, sh, 0, nil, after)
-	if err != nil {
-		return nil, err
-	}
-	if before != nil {
-		sit.Packages = before // Local goes through the AURRemove stage itself
 	}
 	steps := plan.Merge(sys, usr)
 	return plan.Local(in, sit, steps)
@@ -1052,34 +1055,21 @@ func missingHostPackagesNote(m *module.Module, kind string) string {
 	return fmt.Sprintf("%s: no Arch packages (lists %s)", m.Name, strings.Join(other, ", "))
 }
 
-// aroundAURRemove returns the installed packages as they are and as the
-// AURRemove stage of the user plan leaves them, or nil if that stage removes
-// nothing. The packages that SystemTeardown takes over before it are
-// explicitly installed by then, so none of them goes along with an AUR package.
-func (a *app) aroundAURRemove(in plan.Input, h *half, usr []plan.Step) (before, after map[string]system.Package, err error) {
-	steps := slices.DeleteFunc(plan.Filter(usr, plan.AURRemove), func(s plan.Step) bool { return s.Op != plan.Remove })
-	if len(steps) == 0 {
-		return nil, nil, nil
-	}
-	if before, err = system.Info("-Qi"); err != nil {
-		return nil, nil, err
-	}
-	sit := plan.Half{Installed: map[string]bool{}}
-	for n := range before {
-		sit.Installed[n] = true
-	}
-	if sit.State, err = h.loadState(); err != nil {
-		return nil, nil, err
-	}
-	if err := a.adoptInfo(in, &sit); err != nil {
-		return nil, nil, err
-	}
-	after = maps.Clone(before)
-	plan.Project(after, plan.Step{Op: plan.MarkAdopted, Names: plan.Adopted(in, sit)})
+// aurRemovedFrom returns the AUR packages the user plan will uninstall
+// (excluding Kept), so systemPlan sees the system as AURRemove leaves it.
+func aurRemovedFrom(steps []plan.Step) map[string]bool {
+	var removed map[string]bool
 	for _, s := range steps {
-		plan.Project(after, s)
+		if s.Stage == plan.AURRemove && s.Op == plan.Remove && len(s.Names) > 0 {
+			if removed == nil {
+				removed = make(map[string]bool, len(s.Names))
+			}
+			for _, n := range s.Names {
+				removed[n] = true
+			}
+		}
 	}
-	return before, after, nil
+	return removed
 }
 
 func (a *app) printPlan(steps []plan.Step) {
@@ -1223,19 +1213,19 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		}
 		stage := group[0].Stage
 		if stage.Root() {
-			var local, units []string
+			var local, shown []string
 			for _, s := range group {
 				switch s.Op {
 				case plan.InstallLocal:
 					local = append(local, s.Names...)
-				case plan.Enable, plan.Disable:
-					units = append(units, s.Names...)
+				case plan.Enable, plan.Disable, plan.RemoveConflicting:
+					shown = append(shown, s.Names...)
 				}
 			}
-			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, units),
+			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, shown),
 				a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
 				strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
-				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "units="+strings.Join(units, ","))
+				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
 			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
 				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
@@ -1342,8 +1332,17 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			i = j - 1
 		case plan.RemoveConflicting:
 			// Recorded for no module; the root process planned them again
-			// from the system as it is and matched the confirmed hash.
-			if err := r.PacmanRemoveConflicting(s.Names); err != nil {
+			// from the system as it is and matched the confirmed hash. A
+			// removal just before may have taken some of them along.
+			installed, err := a.packages.Installed()
+			if err != nil {
+				return err
+			}
+			names := slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return !installed[n] })
+			if len(names) == 0 {
+				continue
+			}
+			if err := r.PacmanRemoveConflicting(names); err != nil {
 				return err
 			}
 		case plan.Install, plan.Enable, plan.Join, plan.Mkdir, plan.Link:

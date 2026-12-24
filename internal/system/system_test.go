@@ -128,17 +128,15 @@ Required By     : steam  arandr
                   autorandr
 Optional For    : None
 Conflicts With  : None
-Install Reason  : Installed as a dependency for another package
 
 Name            : waylock-arcus
 Provides        : waylock
 Conflicts With  : waylock  swaylock<2
 Required By     : None
-Install Reason  : Explicitly installed
 `
 	got := parseInfo(info)
 	want := map[string]Package{
-		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}, AsDep: true},
+		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}},
 		"waylock-arcus": {Provides: []string{"waylock"}, Conflicts: []string{"waylock", "swaylock<2"}},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -466,12 +464,6 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(privDir, 0o755) })
 	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "priv-ext.service"))
-	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "tpl@x.service"))
-	writeTestFile(t, filepath.Join(etcSys, "tpl@.service"), "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
-	writeTestFile(t, filepath.Join(etcSys, "wrap.service"), "[Install]\nAlso=tpl@.service\n", 0o644)
-	if imp, err := DisableClosure(root, dirs, nil, "wrap.service"); err != nil || !slices.Equal(imp.Units, []string{"tpl@x.service"}) || !slices.Equal(imp.ByEnable, imp.Units) {
-		t.Errorf("DisableClosure = %+v, %v", imp, err)
-	}
 
 	got, err := EnabledUnits(root, dirs)
 	if err != nil {

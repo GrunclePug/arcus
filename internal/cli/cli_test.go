@@ -514,7 +514,7 @@ func TestExecSystemRefuses(t *testing.T) {
 
 	err := a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), strings.Repeat("0", 64), e.home,
 		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
-		"false", "false", "false", "local=", "rebuild=", "units=", "base", "wl-base"))
+		"false", "false", "false", "local=", "rebuild=", "shown=", "base", "wl-base"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("hash mismatch: %v", err)
 	}
@@ -2865,7 +2865,7 @@ func TestExecSystemPackagesRefusesWithoutAURRemove(t *testing.T) {
 
 	err = a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), plan.Hash(pkgSteps), e.home,
 		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
-		"false", "false", "false", "local=", "rebuild=", "units=", "b"))
+		"false", "false", "false", "local=", "rebuild=", "shown=", "b"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("exec-system without AURRemove = %v", err)
 	}

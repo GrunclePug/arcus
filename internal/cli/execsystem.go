@@ -218,12 +218,9 @@ func (a *app) execRootStage(args []string) error {
 	}
 	local, localOK := strings.CutPrefix(args[9], "local=")
 	rebuild, rebuildOK := strings.CutPrefix(args[10], "rebuild=")
-	unitList, unitsOK := strings.CutPrefix(args[11], "units=")
-	if !localOK || !rebuildOK || (stage == plan.LocalPackages) != (local != "") {
-		return errors.New("exec-system stage: invalid own-build lists")
-	}
-	if !unitsOK || stage != plan.SystemTeardown && stage != plan.SystemSetup && unitList != "" {
-		return errors.New("exec-system stage: invalid unit list")
+	shownList, shownOK := strings.CutPrefix(args[11], "shown=")
+	if !localOK || !rebuildOK || !shownOK || (stage == plan.LocalPackages) != (local != "") {
+		return errors.New("exec-system stage: invalid lists")
 	}
 	if nonInteractive {
 		stop := tty.CatchSIGPIPE()
@@ -245,12 +242,12 @@ func (a *app) execRootStage(args []string) error {
 	if err != nil {
 		return err
 	}
-	var units []string
-	if unitList != "" {
-		units = strings.Split(unitList, ",")
+	var shown []string // see plan.StageHash
+	if shownList != "" {
+		shown = strings.Split(shownList, ",")
 	}
 	if stage == plan.SystemSetup {
-		in.Enable = units
+		in.Enable = shown
 	}
 	r := &system.Runner{
 		Stdin:          a.stdin,
@@ -286,7 +283,7 @@ func (a *app) execRootStage(args []string) error {
 			return fmt.Errorf("needs review: %s", strings.Join(reasons, "; "))
 		}
 	}
-	if plan.StageHash(steps, units) != hash {
+	if plan.StageHash(steps, shown) != hash {
 		return errors.New("the root steps changed since the plan was shown; nothing was done, run the command again")
 	}
 	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil {

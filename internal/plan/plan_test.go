@@ -423,16 +423,6 @@ func TestLocal(t *testing.T) {
 	if got, _ := Local(in, h, []Step{user}); !reflect.DeepEqual(got, []Step{user}) {
 		t.Fatalf("no own builds: %+v", got)
 	}
-
-	// A new version that needs what the old one provided counts as it is now.
-	h.Packages = map[string]system.Package{"replacement": {Provides: []string{"libfoo", "virt"}}}
-	h.Incoming = map[string]system.Package{
-		"replacement": {Depends: []string{"libfoo"}},
-		"a":           {BuildDepends: []string{"replacement"}, Conflicts: []string{"virt"}},
-	}
-	if got, err := Local(in, h, localSteps("replacement", "a")); err != nil || len(got) != 4 {
-		t.Fatalf("upgrade: %+v, %v", got, err)
-	}
 }
 
 func TestOwnBuilds(t *testing.T) {
@@ -2010,106 +2000,38 @@ func TestRestackPreFlightKeptModules(t *testing.T) {
 	}
 }
 
-func TestProject(t *testing.T) {
-	dep := func(by ...string) system.Package { return system.Package{AsDep: true, RequiredBy: by} }
-	explicit := func(by ...string) system.Package { return system.Package{RequiredBy: by} }
-	remove := func(names ...string) Step { return Step{Stage: Packages, Op: Remove, Names: names} }
-	for _, tc := range []struct {
-		name  string
-		pkgs  map[string]system.Package
-		steps []Step
-		want  []string // what stays installed
-	}{
-		{"dependencies go along, at any depth",
-			map[string]system.Package{"app": explicit(), "mid": dep("app"), "lib": dep("mid"), "other": explicit()},
-			[]Step{remove("app")}, []string{"other"}},
-		{"dependencies that need each other go",
-			map[string]system.Package{"app": explicit(), "x": dep("app", "y"), "y": dep("x")},
-			[]Step{remove("app")}, nil},
-		{"an orphan that was one before stays",
-			map[string]system.Package{"app": explicit(), "orphan": dep()},
-			[]Step{remove("app")}, []string{"orphan"}},
-		{"explicit ones stay, with what they need",
-			map[string]system.Package{"app": explicit(), "mid": explicit("app"), "lib": dep("app", "mid")},
-			[]Step{remove("app")}, []string{"lib", "mid"}},
-		{"what another package needs stays, with what it needs",
-			map[string]system.Package{"app": explicit(), "mid": dep("app", "other"), "lib": dep("app", "mid"), "other": explicit()},
-			[]Step{remove("app")}, []string{"lib", "mid", "other"}},
-		{"a kept package becomes a dependency, for the next removal to take",
-			map[string]system.Package{"helper": explicit("app"), "app": explicit()},
-			[]Step{{Op: Remove, Kept: []string{"helper"}}, remove("app")}, nil},
-		{"a package taken over is explicit",
-			map[string]system.Package{"app": explicit(), "lib": dep("app")},
-			[]Step{{Op: MarkAdopted, Names: []string{"lib"}}, remove("app")}, []string{"lib"}},
-		{"conflicting packages go alone",
-			map[string]system.Package{"app": explicit(), "lib": dep("app")},
-			[]Step{{Op: RemoveConflicting, Names: []string{"app"}}}, []string{"lib"}},
-		{"other steps change nothing",
-			map[string]system.Package{"app": explicit()},
-			[]Step{{Op: Disable, Names: []string{"app"}}, remove("gone")}, []string{"app"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			shared := map[string][]string{}
-			for n, p := range tc.pkgs {
-				shared[n] = slices.Clone(p.RequiredBy)
-			}
-			got := maps.Clone(tc.pkgs)
-			for _, s := range tc.steps {
-				Project(got, s)
-			}
-			if names := slices.Sorted(maps.Keys(got)); !slices.Equal(names, tc.want) {
-				t.Errorf("installed = %v, want %v", names, tc.want)
-			}
-			for n, p := range got {
-				for _, by := range p.RequiredBy {
-					if _, ok := got[by]; !ok {
-						t.Errorf("%s is still needed by %s, which is gone", n, by)
-					}
-				}
-			}
-			for n, p := range tc.pkgs {
-				if !slices.Equal(p.RequiredBy, shared[n]) {
-					t.Errorf("changed the caller's RequiredBy of %s: %v", n, p.RequiredBy)
-				}
-			}
-		})
-	}
-}
-
+// Root may find less to disable or remove than the plan showed, never more.
 func TestStageHash(t *testing.T) {
-	units := []string{"b.service", "a.service"}
-	disable := Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: []string{"a.service", "b.service"}, Now: true}
-	kept := disable
-	kept.Names, kept.Kept, kept.Changes = []string{"b.service"}, []string{"a.service"}, []string{"= a.service: wanted by b"}
+	disable := func(names, kept []string) Step {
+		return Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: names, Kept: kept, Changes: kept, Now: true}
+	}
+	conflict := func(names ...string) Step {
+		return Step{Stage: Packages, Op: RemoveConflicting, Names: names, Changes: names}
+	}
 	restore := Step{Stage: SystemTeardown, Op: ReEnable, Names: []string{"c.service"}}
-	fewer := disable
-	fewer.Names = []string{"a.service"}
-	keeps := disable // as the user planned it: d.service stays
-	keeps.Kept, keeps.Changes = []string{"d.service"}, []string{"= d.service: wanted by b"}
-	more := disable
-	more.Names = []string{"a.service", "b.service", "d.service"}
+	install := Step{Stage: Packages, Op: Install, Names: []string{"foo"}}
 	for _, tc := range []struct {
-		name        string
-		steps       []Step
-		hash, stage bool // the same as disable alone
+		name       string
+		user, root []Step
+		shown      []string
+		same       bool
 	}{
-		{"unchanged", []Step{disable}, true, true},
-		{"one kept", []Step{kept}, false, true},
-		{"one enabled again", []Step{disable, restore}, false, true},
-		{"one missing", []Step{fewer}, false, false},
-		{"nothing", nil, false, false},
+		{"unit kept by root", []Step{disable([]string{"a", "b"}, nil)}, []Step{disable([]string{"b"}, []string{"a"})}, []string{"a", "b"}, true},
+		{"unit kept by the plan", []Step{disable([]string{"a"}, []string{"b"})}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
+		{"unit that wasn't shown", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
+		{"unit enabled again", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a"}, nil), restore}, []string{"a"}, true},
+		{"conflict gone", []Step{conflict("lib", "old"), install}, []Step{conflict("old"), install}, []string{"lib", "old"}, true},
+		{"conflicts all gone", []Step{conflict("lib"), install}, []Step{install}, []string{"lib"}, true},
+		{"conflict that wasn't shown", []Step{conflict("lib"), install}, []Step{conflict("lib", "new"), install}, []string{"lib"}, false},
+		{"only a conflict that wasn't shown", []Step{install}, []Step{conflict("new"), install}, nil, false},
+		{"another install", []Step{conflict("lib"), install}, []Step{conflict("lib")}, []string{"lib"}, false},
 	} {
-		if got := Hash(tc.steps) == Hash([]Step{disable}); got != tc.hash {
-			t.Errorf("%s: same Hash %v, want %v", tc.name, got, tc.hash)
+		root := slices.Clone(tc.root[0].Names)
+		if got := StageHash(tc.user, tc.shown) == StageHash(tc.root, tc.shown); got != tc.same {
+			t.Errorf("%s: same StageHash %v, want %v", tc.name, got, tc.same)
 		}
-		if got := StageHash(tc.steps, units) == StageHash([]Step{disable}, units); got != tc.stage {
-			t.Errorf("%s: same StageHash %v, want %v", tc.name, got, tc.stage)
+		if !slices.Equal(tc.root[0].Names, root) {
+			t.Errorf("%s: StageHash changed its input: %v", tc.name, tc.root[0].Names)
 		}
-	}
-	if StageHash([]Step{more}, units) == StageHash([]Step{keeps}, units) {
-		t.Error("root may disable a unit that the user's plan keeps")
-	}
-	if !slices.Equal(kept.Names, []string{"b.service"}) {
-		t.Errorf("StageHash changed its input: %v", kept.Names)
 	}
 }

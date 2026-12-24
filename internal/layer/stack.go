@@ -894,10 +894,10 @@ func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
 // backupInventory loads all other ledgers on disk once (including module's own
 // ledger when previewing a restacked kept module in off) and computes:
 //   - kept: recorded backups that stay protected when module activates;
+//   - survivingHosts: host paths still deployed by surviving layers;
 //   - reserved: paths (and symlink aliases) Pass 2 must avoid when picking new
 //     backup names;
 //   - preview-only projections of teardown and restack state:
-//   - survivingHosts: host paths still deployed by surviving layers;
 //   - departing: backups currently on disk that teardown restores or removes;
 //   - departingDirs: directories created by deactivating layers;
 //   - restoredHosts: hosts whose bottom-most departing backup will be restored;
@@ -914,7 +914,10 @@ func backupCollision(hostAliases []string, kept []backupRef) (backupRef, bool) {
 // (orphan/interrupted) ledgers are never removed by off and always stay in
 // kept.
 func (s *Stacker) backupInventory(module string, currentStack []string, preview bool, off, restacked map[string]bool) (*backupInventory, error) {
-	inv := &backupInventory{reserved: map[string]bool{}}
+	inv := &backupInventory{
+		survivingHosts: map[string]bool{},
+		reserved:       map[string]bool{},
+	}
 	names, err := s.ListLedgers()
 	if err != nil {
 		return nil, err
@@ -955,6 +958,9 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 				continue
 			}
 			for _, e := range l.Entries {
+				if ok, err := statExists(e.Src); ok || err != nil {
+					inv.survivingHosts[e.Host] = true
+				}
 				s.reserveHost(inv.reserved, e.Host)
 				addKept(name, e.Backup)
 			}
@@ -962,7 +968,6 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 		return inv, nil
 	}
 
-	inv.survivingHosts = map[string]bool{}
 	inv.departing = map[string]bool{}
 	inv.departingDirs = map[string]bool{}
 	inv.restoredHosts = map[string]bool{}

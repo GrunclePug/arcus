@@ -145,28 +145,32 @@ func TestHomeLinkOverHandedOverBackup(t *testing.T) {
 	})
 }
 
-// pacman -Rns takes dependencies along that nothing needs any more, so what is
-// installed next can't conflict with them.
-func TestRemovalTakesDependenciesAlong(t *testing.T) {
+// pacman -Rns takes dependencies along that nothing needs any more. One of them
+// that conflicts with what is installed next is then gone before its own
+// removal, unless something else needs it or brings it back.
+func TestConflictThatARemovalTakesAlong(t *testing.T) {
 	for _, tc := range []struct {
 		name, off string
-		deps      []string
 		requires  []string
-		stays     bool   // lib is still there for foo to replace
 		listed    string // by another module that comes on
+		after     string // what the repository packages leave installed, if lib comes back
 	}{
-		{"AUR package", `aur = ["app"]`, []string{"lib"}, []string{"app lib"}, false, ""},
-		{"repository package", `pacman = ["app"]`, []string{"lib"}, []string{"app lib"}, false, ""},
-		{"AUR package that a repository package needs", "aur = [\"lib\"]\npacman = [\"app\"]", nil, []string{"app lib"}, false, ""},
-		{"needed by a package taken over", `aur = ["app"]`, []string{"mid", "lib"}, []string{"app mid", "mid lib"}, true, `pacman = ["mid"]`},
+		{"AUR package", `aur = ["app"]`, []string{"app lib"}, "", ""},
+		{"repository package", `pacman = ["app"]`, []string{"app lib"}, "", ""},
+		{"AUR package that a repository package needs", "aur = [\"lib\"]\npacman = [\"app\"]", []string{"app lib"}, "", ""},
+		{"needed by a package taken over", `aur = ["app"]`, []string{"app mid", "mid lib"}, `pacman = ["mid"]`, ""},
+		{"brought back by another package", `aur = ["app"]`, []string{"app lib"}, `pacman = ["new"]`, "lib new"},
 	} {
 		for _, kind := range []string{"pacman", "local"} {
+			if tc.after != "" && kind == "pacman" {
+				continue // pacman itself refuses new and foo together
+			}
 			t.Run(tc.name+", "+kind, func(t *testing.T) {
 				e := newEnv(t)
 				e.module("a", "[packages]\n"+tc.off+"\n", nil)
 				must(t, e.run("on", "-y", "a"))
 				e.sys.SetPackages(slices.Compact(slices.Sorted(slices.Values(append(e.sys.Packages(), "lib", "mid"))))...)
-				e.sys.SetDeps(tc.deps...)
+				e.sys.SetDeps("lib", "mid")
 				e.sys.SetRequires(tc.requires...)
 				e.sys.SetMeta("foo conflicts lib")
 				dir := e.module("b", "conflicts = [\"a\"]\nrequires = [\"d\"]\n[packages]\n"+kind+" = [\"foo\"]\n", nil)
@@ -176,97 +180,20 @@ func TestRemovalTakesDependenciesAlong(t *testing.T) {
 					must(t, os.WriteFile(filepath.Join(dir, "pkg/foo/PKGBUILD"), []byte("pkgname=foo\npkgver=1\npkgrel=1\n"), 0o644))
 				}
 
-				must(t, e.run("on", "-n", "b"))
-				if got := strings.Contains(e.out.String(), "x lib: conflicts with foo"); got != tc.stays {
-					t.Errorf("plan removes lib for foo: %v, want %v:\n%s", got, tc.stays, e.out.String())
+				must(t, e.onStage(plan.Packages, nil, func() {
+					if tc.after != "" {
+						e.sys.SetPackages(strings.Fields(tc.after)...)
+					}
+				}, "on", "-y", "b"))
+				if out := e.out.String(); !strings.Contains(out, "x lib: conflicts with foo") {
+					t.Errorf("the plan doesn't say that lib goes:\n%s", out)
 				}
-				must(t, e.run("on", "-y", "b"))
 				contains(t, e.sys.Packages(), "foo")
 				lacks(t, e.sys.Packages(), "app", "lib")
 				e.nothingToDo()
 			})
 		}
 	}
-
-	// The dependency goes with app, but new needs it as well: pacman brings it
-	// back, so the own build that conflicts with it still has to remove it.
-	for _, kind := range []string{"pacman", "aur"} {
-		t.Run("needed again by what is installed next, "+kind, func(t *testing.T) {
-			e := newEnv(t)
-			e.module("a", "[packages]\n"+kind+" = [\"app\"]\n", nil)
-			must(t, e.run("on", "-y", "a"))
-			e.sys.SetPackages("app", "mid", "lib")
-			e.sys.SetDeps("mid", "lib")
-			e.sys.SetRequires("app mid", "mid lib")
-			e.sys.SetMeta("app depends mid", "mid depends lib>=1", "new depends mid", "lib-git conflicts lib")
-			dir := e.module("b", "conflicts = [\"a\"]\n[packages]\npacman = [\"new\"]\nlocal = [\"lib-git\"]\n", nil)
-			must(t, os.MkdirAll(filepath.Join(dir, "pkg/lib-git"), 0o755))
-			must(t, os.WriteFile(filepath.Join(dir, "pkg/lib-git/PKGBUILD"), []byte("pkgname=lib-git\npkgver=1\npkgrel=1\n"), 0o644))
-
-			must(t, e.onStage(plan.Packages, nil, func() {
-				e.sys.SetPackages("lib", "mid", "new")
-				e.sys.SetDeps("mid", "lib")
-				e.sys.SetRequires("new mid", "mid lib")
-			}, "on", "-y", "b"))
-			if out := e.out.String(); !strings.Contains(out, "x lib: conflicts with lib-git; needed by mid") {
-				t.Errorf("the plan doesn't say that lib goes:\n%s", out)
-			}
-			contains(t, e.sys.Packages(), "new", "lib-git")
-			lacks(t, e.sys.Packages(), "app", "lib")
-			e.nothingToDo()
-		})
-	}
-
-	// lib, which new could use, doesn't come back when another package of the
-	// same transaction serves, when the repositories don't have it, or when it
-	// conflicts with new.
-	for _, tc := range []struct {
-		name, off, on, meta, comes string
-		conflicts                  int // how often the plan removes lib for one
-	}{
-		{"by one that another package serves", `pacman = ["app"]`, `pacman = ["other"]`, "other provides libfoo", "new other", 0},
-		{"after an AUR package that served", `aur = ["lib"]`, "", "", "new repo-lib", 0},
-		{"after an AUR package that a removal takes along", "aur = [\"lib\"]\npacman = [\"app\"]", "", "", "new repo-lib", 0},
-		{"by one that conflicts with what served", "", "", "new conflicts lib", "new repo-lib", 1},
-		{"by one that conflicts with what went along", `pacman = ["app"]`, "", "new conflicts lib", "new repo-lib", 0},
-		{"with another that conflicts with what went along", `pacman = ["app"]`, `pacman = ["other"]`, "other conflicts lib", "new other repo-lib", 0},
-	} {
-		t.Run("needed again "+tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			e.module("a", "[packages]\n"+tc.off+"\n", nil)
-			must(t, e.run("on", "-y", "a"))
-			if strings.Contains(tc.off, "app") {
-				e.sys.SetDeps("lib")
-				e.sys.SetRequires("app lib")
-			}
-			e.sys.SetPackages(slices.Compact(slices.Sorted(slices.Values(append(e.sys.Packages(), "lib"))))...)
-			e.sys.SetMeta("app depends lib", "lib provides libfoo", "new depends libfoo", "own conflicts lib", tc.meta)
-			dir := e.module("b", "[packages]\npacman = [\"new\"]\nlocal = [\"own\"]\n", nil)
-			must(t, os.MkdirAll(filepath.Join(dir, "pkg/own"), 0o755))
-			must(t, os.WriteFile(filepath.Join(dir, "pkg/own/PKGBUILD"), []byte("pkgname=own\npkgver=1\npkgrel=1\n"), 0o644))
-			e.module("c", "conflicts = [\"a\"]\nrequires = [\"b\"]\n[packages]\n"+tc.on+"\n", nil)
-
-			must(t, e.onStage(plan.Packages, nil, func() { e.sys.SetPackages(strings.Fields(tc.comes)...) }, "on", "-y", "c"))
-			if out := e.out.String(); strings.Count(out, "x lib") != tc.conflicts {
-				t.Errorf("the plan removes lib when it is gone:\n%s", out)
-			}
-			contains(t, e.sys.Packages(), "new", "own")
-			e.nothingToDo()
-		})
-	}
-
-	t.Run("listed package goes along and comes back", func(t *testing.T) {
-		e := newEnv(t)
-		e.module("a", "[packages]\naur = [\"app\"]\n", nil)
-		e.module("b", "[packages]\npacman = [\"lib\"]\n", nil)
-		must(t, e.run("on", "-y", "a"))
-		must(t, e.run("on", "-y", "b"))
-		e.sys.SetDeps("lib") // by hand, after arcus recorded it
-		e.sys.SetRequires("app lib")
-		must(t, e.run("off", "-y", "a"))
-		contains(t, e.sys.Packages(), "lib")
-		e.nothingToDo()
-	})
 }
 
 func (e *env) systemUnit(name, content string, mode os.FileMode) string {
@@ -414,19 +341,6 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		})
 	}
 
-	t.Run("behind Also=", func(t *testing.T) {
-		e := newEnv(t)
-		e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0o644)
-		run := runner(e, e.systemUnit("foo.socket", sockets, 0))
-		e.module("m", m, nil)
-		must(t, run("on", "-y", "m"))
-		contains(t, e.sys.Units(false), "foo.socket")
-		must(t, run("apply", "-y"))
-		must(t, run("off", "-y", "m"))
-		lacks(t, e.sys.Units(false), "foo.socket")
-		e.nothingToDo()
-	})
-
 	t.Run("behind Also=, with another that is enabled", func(t *testing.T) {
 		e := newEnv(t)
 		e.systemUnit("foo.service", "[Install]\nAlso=foo.socket foo.timer\n", 0o644)
@@ -436,73 +350,9 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		e.module("m", m, nil)
 		must(t, run("on", "-y", "m"))
 		contains(t, e.sys.Units(false), "foo.socket", "foo.timer")
+		must(t, run("apply", "-y"))
 		must(t, run("off", "-y", "m"))
 		lacks(t, e.sys.Units(false), "foo.socket", "foo.timer")
-	})
-
-	for _, byHand := range []bool{false, true} {
-		t.Run("in a directory only root can enter, disabled by hand "+strconv.FormatBool(byHand), func(t *testing.T) {
-			e := newEnv(t)
-			e.systemUnit("foo.socket", sockets, 0o644)
-			dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
-			must(t, os.MkdirAll(dir, 0o755))
-			must(t, os.WriteFile(filepath.Join(dir, "foo.service"), []byte("[Install]\nAlso=foo.socket\n"), 0o644))
-			must(t, os.MkdirAll(etc, 0o755))
-			must(t, os.Symlink("/etc/secret/foo.service", filepath.Join(etc, "foo.service")))
-			must(t, os.Chmod(dir, 0))
-			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-			run := runner(e, dir)
-			e.module("m", m, nil)
-			must(t, run("on", "-y", "m"))
-			must(t, run("apply", "-y"))
-			contains(t, e.sys.Units(false), "foo.socket")
-			if byHand {
-				e.sys.SetUnits(false)
-			}
-			must(t, run("off", "-y", "m"))
-			lacks(t, e.sys.Units(false), "foo.socket")
-			lacks(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
-		})
-	}
-
-	for _, install := range []string{"", "WantedBy=multi-user.target\n"} {
-		t.Run("a default instance in a directory only root can enter, "+install, func(t *testing.T) {
-			e := newEnv(t)
-			e.systemUnit("foo.service", "[Install]\n"+install+"Also=bar@.service\n", 0o644)
-			e.systemUnit("bar@.service", "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
-			dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
-			must(t, os.MkdirAll(dir, 0o755))
-			must(t, os.WriteFile(filepath.Join(dir, "bar@x.service"), []byte("[Service]\n"), 0o644))
-			must(t, os.MkdirAll(etc, 0o755))
-			must(t, os.Symlink("/etc/secret/bar@x.service", filepath.Join(etc, "bar@x.service")))
-			must(t, os.Chmod(dir, 0))
-			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-			run := runner(e, dir)
-			e.module("m", m, nil)
-			e.sys.SetUnits(false, "bar@x.service") // the fake systemctl doesn't
-			must(t, run("on", "-y", "m"))
-			contains(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
-			e.nothingToDo()
-			must(t, run("off", "-y", "m"))
-			lacks(t, e.sys.Units(false), "bar@x.service")
-		})
-	}
-
-	t.Run("an ordinary unit in a directory only root can enter", func(t *testing.T) {
-		e := newEnv(t)
-		dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
-		must(t, os.MkdirAll(dir, 0o755))
-		must(t, os.WriteFile(filepath.Join(dir, "foo.service"), []byte("[Install]\nWantedBy=multi-user.target\n"), 0o644))
-		must(t, os.MkdirAll(etc, 0o755))
-		must(t, os.Symlink("/etc/secret/foo.service", filepath.Join(etc, "foo.service")))
-		must(t, os.Chmod(dir, 0))
-		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-		run := runner(e, dir)
-		e.module("m", m, nil)
-		must(t, run("on", "-y", "m"))
-		e.nothingToDo()
-		must(t, run("off", "-y", "m"))
-		lacks(t, e.sys.Units(false), "foo.service")
 	})
 
 	t.Run("an ordinary unit", func(t *testing.T) {
