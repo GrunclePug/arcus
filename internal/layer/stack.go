@@ -1333,6 +1333,11 @@ type step struct {
 // ErrNotExist and ENOTDIR count as absent; any other lookup or read error is
 // returned so teardown stops and keeps the entry.
 func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
+	return s.planStepIn(nil, l, idx, above)
+}
+
+// planStepIn is planStep once the layers that left describes are gone.
+func (s *Stacker) planStepIn(left leftovers, l *Ledger, idx int, above []*Ledger) (step, error) {
 	e := l.Entries[idx]
 	st := step{idx: idx}
 	for _, a := range above {
@@ -1347,12 +1352,15 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 
 	if st.next == nil {
 		st.loc = e.Host
+		if loc, ok := left[e.Host]; ok {
+			st.loc = loc
+		}
 	} else {
 		st.loc = st.next.Entries[st.nextIdx].Backup
-		if e.Backup != "" && st.loc == e.Backup {
-			st.finished = true // already spliced out
-			return st, nil
-		}
+	}
+	if e.Backup != "" && st.loc == e.Backup {
+		st.finished = true // already spliced out
+		return st, nil
 	}
 
 	if st.loc == "" {
@@ -1423,32 +1431,66 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 	return st, nil
 }
 
-// Deactivate removes module's layer. activeStack is the full current stack
-// (containing module). In force mode, files that were modified after
-// activation are moved aside to <dir>/.arcus/<name>/foreign[.N] instead of
-// blocking; arcus never deletes data it did not create, except a home-half
-// bytecode cache Python rewrote over one arcus deployed.
-func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []string, force bool) error {
+// leftovers says what the layers taken off so far leave at their host paths:
+// where that is now, or "" for nothing. A path that isn't in it keeps what it
+// has.
+type leftovers map[string]string
+
+// link returns the path above host that turns into a symlink, if one does, and
+// whether any path above host changes at all. The topmost one that changes
+// decides.
+func (left leftovers) link(host string) (link string, changes bool) {
+	for dir := filepath.Dir(host); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if loc, ok := left[dir]; ok {
+			link, changes = "", true
+			if info, err := os.Lstat(loc); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				link = dir
+			}
+		}
+	}
+	return link, changes
+}
+
+// CheckTeardown reports what stops Deactivate from taking off the layers of
+// activeStack from the top down to module, before the first of them goes. It
+// stops at the first one that can't go, since those below it are judged by what
+// it would leave.
+func (s *Stacker) CheckTeardown(module string, activeStack []string, force bool) error {
 	pos := slices.Index(activeStack, module)
 	if pos < 0 {
 		return fmt.Errorf("module %q is not in the active stack", module)
 	}
-
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
 		return err
 	}
-	l, above := stack[pos], stack[pos+1:]
+	left := leftovers{}
+	for i := len(stack) - 1; i >= pos; i-- {
+		if err := s.checkTeardown(activeStack[i], stack[i], nil, left, force); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkTeardown refuses to take module's ledger l off if a path or backup dir
+// lies below a symlinked parent, is obstructed, or cannot be looked up (none of
+// which is overridden by -f), or if unforced and foreign. It changes nothing on
+// disk. left describes the layers that go first; module's own leftovers are
+// added.
+func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left leftovers, force bool) error {
 	if l == nil {
 		return fmt.Errorf("module %q is on but has no ledger; run 'arcus doctor'", module)
 	}
-
-	// Pre-flight: refuse before mutating anything if a path or backup dir lies
-	// below a symlinked parent, is obstructed, or cannot be looked up (none of
-	// which is overridden by -f), or if unforced and foreign.
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
+		if dir, changes := left.link(e.Host); dir != "" {
+			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
+			continue
+		} else if changes {
+			continue // the directory e.Host was in is gone
+		}
 		if dir, affected, perr := s.checkEntryPaths(e, above, s.Copy); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
@@ -1456,7 +1498,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 			lookupErrs = append(lookupErrs, perr.Error())
 			continue
 		}
-		st, perr := s.planStep(l, i, above)
+		st, perr := s.planStepIn(left, l, i, above)
 		if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
 			continue
@@ -1470,11 +1512,17 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 				continue
 			}
 		}
+		if st.remove || st.cache || st.foreign {
+			left[e.Host] = ""
+		}
 		if st.next == nil && e.Backup != "" {
 			backupExists, berr := statExists(e.Backup)
 			if berr != nil {
 				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
 				continue
+			}
+			if backupExists {
+				left[e.Host] = e.Backup
 			}
 			if backupExists && !(st.foreign && !force) {
 				if werr := verifyRenameDir(e.Backup); werr != nil {
@@ -1489,6 +1537,15 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		}
 		if st.foreign {
 			if force {
+				if s.Copy {
+					if msg, uerr := s.unsafeSystemAncestor(e.Host); msg != "" {
+						lookupErrs = append(lookupErrs, msg)
+						continue
+					} else if uerr != nil {
+						lookupErrs = append(lookupErrs, uerr.Error())
+						continue
+					}
+				}
 				if s.OwnData(backupRoot(e.Host)) {
 					lookupErrs = append(lookupErrs, fmt.Sprintf("%s: refusing to place backups inside arcus's own data", backupRoot(e.Host)))
 					continue
@@ -1515,6 +1572,28 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	if len(foreign) > 0 && !force {
 		return fmt.Errorf("%w: these paths changed since %q was turned on, nothing was changed (use -f to move them aside):\n  %s",
 			ErrForeign, module, strings.Join(foreign, "\n  "))
+	}
+	return nil
+}
+
+// Deactivate removes module's layer. activeStack is the full current stack
+// (containing module). In force mode, files that were modified after
+// activation are moved aside to <dir>/.arcus/<name>/foreign[.N] instead of
+// blocking; arcus never deletes data it did not create, except a home-half
+// bytecode cache Python rewrote over one arcus deployed.
+func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []string, force bool) error {
+	pos := slices.Index(activeStack, module)
+	if pos < 0 {
+		return fmt.Errorf("module %q is not in the active stack", module)
+	}
+
+	stack, err := s.loadStack(activeStack)
+	if err != nil {
+		return err
+	}
+	l, above := stack[pos], stack[pos+1:]
+	if err := s.checkTeardown(module, l, above, leftovers{}, force); err != nil {
+		return err
 	}
 
 	l.Status = StatusDeactivating
