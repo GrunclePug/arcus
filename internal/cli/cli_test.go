@@ -1578,6 +1578,34 @@ func TestHomeDirs(t *testing.T) {
 	}
 }
 
+// ssh and gpg expect their directories to be private and don't tighten one
+// that exists, so arcus creates them that way, whichever resource needs them.
+func TestPrivateHomeDirs(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.Mkdir(filepath.Join(e.home, "old"), 0o755))
+	must(t, os.Mkdir(filepath.Join(e.home, "old/.ssh"), 0o755))
+	e.module("keys", `
+dirs = ["dirs/.ssh"]
+links = { "links/.gnupg/gpg.conf" = "Sync/gpg.conf" }
+`, map[string]string{
+		"home/.gnupg/gpg-agent.conf": "x",
+		"home/.ssh/config.d/work":    "x",
+		"home/old/.ssh/config":       "x",
+	})
+	must(t, e.run("on", "-y", "keys"))
+	for dir, want := range map[string]os.FileMode{
+		".gnupg": 0o700, ".ssh": 0o700, "dirs/.ssh": 0o700, "links/.gnupg": 0o700,
+		".ssh/config.d": 0o755, "dirs": 0o755, "links": 0o755,
+		"old/.ssh": 0o755, // not arcus's to change
+	} {
+		info, err := os.Stat(filepath.Join(e.home, dir))
+		must(t, err)
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", dir, got, want)
+		}
+	}
+}
+
 // links owns symlinks in $HOME: created on, taken over when already right,
 // moved when the target changes, and removed on off only while unchanged.
 func TestHomeLinks(t *testing.T) {

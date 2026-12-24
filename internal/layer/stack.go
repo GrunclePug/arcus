@@ -361,7 +361,7 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 		s.crashPoint()
 
 		if len(created) > 0 {
-			if err := os.MkdirAll(filepath.Dir(e.Host), 0o755); err != nil {
+			if err := MkdirAll(filepath.Dir(e.Host)); err != nil {
 				return fmt.Errorf("creating parent directories for %q: %w", e.Host, err)
 			}
 		}

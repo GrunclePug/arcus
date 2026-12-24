@@ -161,7 +161,7 @@ func VerifyWritePrivilege(path string) error {
 }
 
 // missingDirs returns the ancestors of dir (inclusive) that do not exist yet,
-// shallowest first, i.e. the directories os.MkdirAll(dir) would create.
+// shallowest first, i.e. the directories MkdirAll(dir) would create.
 func missingDirs(dir string) ([]string, error) {
 	var missing []string
 	for {
@@ -180,6 +180,22 @@ func missingDirs(dir string) ([]string, error) {
 		dir = parent
 	}
 	return missing, nil
+}
+
+// MkdirAll creates dir and its missing parents with mode 0755, but .ssh and
+// .gnupg with 0700, as ssh and gpg create them: neither tightens a directory
+// that exists, and gpg warns about one that others can read.
+func MkdirAll(dir string) error {
+	if parent := filepath.Dir(dir); parent != dir && !exists(dir) {
+		if err := MkdirAll(parent); err != nil {
+			return err
+		}
+	}
+	mode := os.FileMode(0o755)
+	if base := filepath.Base(dir); base == ".ssh" || base == ".gnupg" {
+		mode = 0o700
+	}
+	return os.MkdirAll(dir, mode)
 }
 
 // uniquePath returns base if it is free (not on disk and not in reserved),

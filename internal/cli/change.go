@@ -15,6 +15,7 @@ import (
 	"github.com/grunclepug/arcus/internal/appimage"
 	"github.com/grunclepug/arcus/internal/history"
 	"github.com/grunclepug/arcus/internal/host"
+	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/plan"
@@ -1484,7 +1485,7 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 				runErr = fmt.Errorf("~/%s: refusing to place a directory inside arcus's own data", d)
 				break
 			}
-			if runErr = os.MkdirAll(host, 0o755); runErr != nil {
+			if runErr = layer.MkdirAll(host); runErr != nil {
 				break
 			}
 		}
@@ -1792,7 +1793,7 @@ func (a *app) link(name string) error {
 	} else if !errors.Is(err, iofs.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(host), 0o755); err != nil {
+	if err := layer.MkdirAll(filepath.Dir(host)); err != nil {
 		return err
 	}
 	return os.Symlink(want, host)
