@@ -160,6 +160,11 @@ type Input struct {
 	Repository string // state.Apt on apt hosts; the default is state.Pacman
 	// Rebuild forces these own builds to be built and installed again.
 	Rebuild []string
+	// Enable, in the root process, lists the system units that the confirmed
+	// plan enables. By now one may count as enabled already: a stage before
+	// installed the unit file that a leftover enablement link points at, or
+	// the user couldn't read it. Root still enables them, as it was shown.
+	Enable []string
 }
 
 // RepositoryKind returns the package ownership kind for this host.
@@ -365,7 +370,9 @@ func System(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, local...)
 	steps = append(steps, layers.on...)
-	steps = append(steps, additions(in, h.State, Enable, SystemSetup, state.SystemUnits, h.Units)...)
+	enabled := maps.Clone(h.Units)
+	maps.DeleteFunc(enabled, func(u string, _ bool) bool { return slices.Contains(in.Enable, u) })
+	steps = append(steps, additions(in, h.State, Enable, SystemSetup, state.SystemUnits, enabled)...)
 	steps = append(steps, additions(in, h.State, Join, SystemSetup, state.Groups, h.Groups)...)
 	return steps, nil
 }
@@ -475,8 +482,9 @@ func checkHomeDirs(h Half, dirs []Step) error {
 }
 
 // checkHomeLinks refuses links being created or adopted when they land inside
-// arcus's own data or collide with a desired module's home/ tree or any ledger
-// not turning off in this run. Only the link path is checked, never its target.
+// arcus's own data or collide with a desired module's home/ tree or what any
+// ledger records once this run has turned layers off. Only the link path is
+// checked, never its target.
 func checkHomeLinks(in Input, h Half, links []Step) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
@@ -509,7 +517,7 @@ func checkHomeLinks(in Input, h Half, links []Step) error {
 					return fmt.Errorf("module %s links ~/%s, but module %s deploys files there from its home/; drop the link or the files", s.Module, p, m)
 				}
 			}
-			mods, err := h.Layer.LedgerCollisions(host, off)
+			mods, err := h.Layer.LedgerCollisions(host, h.State.Modules, off)
 			if err != nil {
 				return err
 			}
@@ -704,6 +712,26 @@ func Hash(steps []Step) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// StageHash is the Hash of one root stage that the user and root compare. Root
+// can read unit files that the user can't, so only it may know that a unit to
+// disable stays enabled with another one, or that disabling it takes another
+// along. So a unit to disable counts the same when it is kept, and what is
+// enabled again is left out.
+func StageHash(steps []Step) string {
+	var hashed []Step
+	for _, s := range steps {
+		if s.Op == ReEnable {
+			continue
+		}
+		if s.Op == Disable {
+			s.Names = slices.Sorted(slices.Values(slices.Concat(s.Names, s.Kept)))
+			s.Kept, s.Changes = nil, nil
+		}
+		hashed = append(hashed, s)
+	}
+	return Hash(hashed)
+}
+
 // removals plans what reconciling kind removes, one step per owner so units
 // are stopped according to their own module's `now`. When nothing is
 // removed but the record still changes (resources move to another module,
@@ -821,9 +849,6 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 		}
 		s.Names = disable
 		s.Kept = kept
-		if len(s.Names) == 0 {
-			s.Now = false
-		}
 	}
 	if len(disabled) == 0 {
 		return steps, nil
@@ -996,6 +1021,64 @@ func Needed(remove []string, requiredBy map[string][]string) []string {
 	return slices.DeleteFunc(slices.Clone(remove), func(n string) bool { return !needed[n] })
 }
 
+// Project applies a step to pkgs, the installed packages, as pacman carries it
+// out. A removal (pacman -Rns) first marks what it keeps as a dependency, then
+// takes along the dependencies of what it removes that aren't installed
+// explicitly and that no other package needs. Optional dependencies don't
+// count, as for pacman.
+func Project(pkgs map[string]system.Package, s Step) {
+	mark := func(names []string, asDep bool) {
+		for _, n := range names {
+			if p, ok := pkgs[n]; ok {
+				p.AsDep = asDep
+				pkgs[n] = p
+			}
+		}
+	}
+	gone := map[string]bool{}
+	switch s.Op {
+	case MarkAdopted:
+		mark(s.Names, false)
+	case Remove, RemoveLocal:
+		mark(s.Kept, true)
+		for _, n := range s.Names {
+			gone[n] = true
+		}
+		needs := func(want bool) func(string) bool { return func(by string) bool { return gone[by] == want } }
+		for changed := true; changed; {
+			changed = false
+			for n, p := range pkgs {
+				if !gone[n] && p.AsDep && slices.ContainsFunc(p.RequiredBy, needs(true)) {
+					gone[n], changed = true, true
+				}
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for n := range gone {
+				if !slices.Contains(s.Names, n) && slices.ContainsFunc(pkgs[n].RequiredBy, needs(false)) {
+					delete(gone, n)
+					changed = true
+				}
+			}
+		}
+	case RemoveConflicting: // pacman -Rdd takes nothing along
+		for _, n := range s.Names {
+			gone[n] = true
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	maps.DeleteFunc(pkgs, func(n string, _ system.Package) bool { return gone[n] })
+	for n, p := range pkgs {
+		if slices.ContainsFunc(p.RequiredBy, func(by string) bool { return gone[by] }) {
+			p.RequiredBy = slices.DeleteFunc(slices.Clone(p.RequiredBy), func(by string) bool { return gone[by] })
+			pkgs[n] = p
+		}
+	}
+}
+
 // Conflicts adds, before the packages a root stage installs, the removal of
 // the installed packages they conflict with: pacman with --noconfirm
 // refuses to replace them itself. A conflict counts when either package
@@ -1015,13 +1098,9 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 			}
 		}
 	}
-	gone := map[string]bool{}
+	pkgs := maps.Clone(h.Packages)
 	for _, s := range steps {
-		if s.Op == Remove || s.Op == RemoveLocal {
-			for _, n := range s.Names {
-				gone[n] = true
-			}
-		}
+		Project(pkgs, s)
 	}
 
 	var out []Step
@@ -1040,11 +1119,8 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 		}
 		slices.Sort(targets)
 		var names, changes []string
-		for _, q := range slices.Sorted(maps.Keys(h.Packages)) {
-			if gone[q] {
-				continue
-			}
-			installed := h.Packages[q]
+		for _, q := range slices.Sorted(maps.Keys(pkgs)) {
+			installed := pkgs[q]
 			if slices.Contains(targets, q) {
 				if inc, ok := h.Incoming[q]; ok {
 					installed = inc
@@ -1063,16 +1139,17 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 				}
 				names = append(names, q)
 				line := fmt.Sprintf("x %s: conflicts with %s", q, t)
-				if by := h.Packages[q].RequiredBy; len(by) > 0 {
+				if by := pkgs[q].RequiredBy; len(by) > 0 {
 					line += neededBy + strings.Join(by, " ")
 				}
 				changes = append(changes, line)
-				gone[q] = true
 				break
 			}
 		}
 		if len(names) > 0 {
-			out = append(out, Step{Stage: s.Stage, Op: RemoveConflicting, Names: names, Changes: changes})
+			remove := Step{Stage: s.Stage, Op: RemoveConflicting, Names: names, Changes: changes}
+			Project(pkgs, remove)
+			out = append(out, remove)
 		}
 		out = append(out, s)
 	}
@@ -1092,7 +1169,8 @@ const (
 // comes later, so pacman finds it installed or in the same transaction.
 // Unrelated builds share a batch.
 //
-// Batches are planned on h as the earlier stages and batches leave it.
+// Batches are planned on h as the earlier stages and batches leave it, so
+// h.Packages must be from before all of steps.
 // h.Incoming must hold every own build to install, with BuildDepends for
 // the ones that will be built (from SrcInfo); one already built from its
 // recipe is only installed. It is an error if the builds need each other
@@ -1115,19 +1193,19 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 		return steps, nil
 	}
 
-	packages := map[string]system.Package{}
-	maps.Copy(packages, h.Packages)
-	h.Packages = packages
+	before := h.Packages
+	h.Packages = map[string]system.Package{}
+	maps.Copy(h.Packages, before)
 	apply := func(steps []Step) {
 		for _, s := range steps {
+			Project(h.Packages, s)
 			switch s.Op {
-			case Remove, RemoveLocal, RemoveConflicting:
-				for _, n := range s.Names {
-					delete(h.Packages, n)
-				}
 			case Install, InstallLocal:
 				for _, n := range s.Names {
 					h.Packages[n] = h.Incoming[n]
+				}
+				for _, n := range s.Names {
+					bringBack(h.Packages, before, n)
 				}
 			}
 		}
@@ -1154,6 +1232,28 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 	}
 	kept := slices.DeleteFunc(slices.Clone(steps[:after]), func(s Step) bool { return s.Stage == LocalPackages })
 	return slices.Concat(kept, ordered, steps[after:]), nil
+}
+
+// bringBack adds to pkgs the packages from before that installing n installs
+// again, because it needs them and an earlier removal took them along.
+func bringBack(pkgs, before map[string]system.Package, n string) {
+	for _, dep := range pkgs[n].Depends {
+		if i := strings.IndexAny(dep, "<>="); i >= 0 {
+			dep = dep[:i]
+		}
+		were := satisfiers(before, dep, "", system.Package{})
+		if len(were) == 0 || len(satisfiers(pkgs, dep, "", system.Package{})) > 0 {
+			continue
+		}
+		q := were[0]
+		if slices.Contains(were, dep) {
+			q = dep
+		}
+		p := before[q]
+		p.AsDep, p.RequiredBy = true, []string{n}
+		pkgs[q] = p
+		bringBack(pkgs, before, q)
+	}
 }
 
 // need is a dependency on pending own builds. Any one of of meets it. An

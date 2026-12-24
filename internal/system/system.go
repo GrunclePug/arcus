@@ -383,6 +383,7 @@ func Unrequired() (map[string]bool, error) {
 type Package struct {
 	Provides, Conflicts, RequiredBy []string
 	Depends                         []string // what it needs installed
+	AsDep                           bool     // installed as a dependency, not explicitly
 	// BuildDepends, only from a PKGBUILD, is what makepkg --syncdeps
 	// needs installed to build it: see SrcInfo.
 	BuildDepends []string
@@ -428,8 +429,8 @@ func RequiredBy(names []string) (map[string][]string, error) {
 	return out, nil
 }
 
-// parseInfo reads the Name, Provides, Conflicts With and Required By fields
-// of pacman -Qi or -Si output. A long value may go on over indented lines.
+// parseInfo reads the fields of pacman -Qi or -Si output that Package has.
+// A long value may go on over indented lines.
 func parseInfo(info string) map[string]Package {
 	out := map[string]Package{}
 	var name, field string
@@ -462,6 +463,8 @@ func parseInfo(info string) map[string]Package {
 				p.Depends = append(p.Depends, f)
 			case "Required By":
 				p.RequiredBy = append(p.RequiredBy, f)
+			case "Install Reason": // "Installed as a dependency for another package"
+				p.AsDep = p.AsDep || f == "dependency"
 			}
 		}
 		out[name] = p
@@ -1024,7 +1027,8 @@ type DisableImpact struct {
 	Units []string
 	// ByEnable are the concrete units systemctl enable would also enable
 	// through Also= (installable concrete targets and installable template
-	// DefaultInstance= values, excluding the starting unit itself, sorted).
+	// DefaultInstance= values, neither masked, excluding the starting unit
+	// itself, sorted).
 	ByEnable []string
 	// Templates maps each non-masked bare template reached through Also= to
 	// the currently enabled concrete instances of that template (sorted),
@@ -1090,7 +1094,13 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 					if st == unitFound && inst.defaultInstance != "" {
 						def := instantiate(u, inst.defaultInstance)
 						unitSet[def] = true
-						if inst.installableFor(def) {
+						// The template's [Install] counts, not that of a file
+						// of the instance's own; but a mask there does.
+						_, dst, err := unitFile(root, dirs, def)
+						if err != nil {
+							return DisableImpact{}, err
+						}
+						if dst == unitFound && inst.installableFor(def) {
 							byEnableSet[def] = true
 						}
 					}
@@ -1151,6 +1161,20 @@ func Installable(root string, dirs []string, unit string) (bool, error) {
 		return false, err
 	}
 	return inst.installableFor(unit), nil
+}
+
+// RootOnly reports whether unit has a file that not every user can read, so an
+// ordinary user can't tell what enabling the unit does, or did.
+func RootOnly(root string, dirs []string, unit string) (bool, error) {
+	path, st, err := unitFile(cleanRoot(root), dirs, unit)
+	if err != nil || st != unitFound {
+		return false, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	return info.Mode().Perm()&0o004 == 0, nil
 }
 
 func validUnitName(name string) bool {

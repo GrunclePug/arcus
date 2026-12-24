@@ -128,15 +128,17 @@ Required By     : steam  arandr
                   autorandr
 Optional For    : None
 Conflicts With  : None
+Install Reason  : Installed as a dependency for another package
 
 Name            : waylock-arcus
 Provides        : waylock
 Conflicts With  : waylock  swaylock<2
 Required By     : None
+Install Reason  : Explicitly installed
 `
 	got := parseInfo(info)
 	want := map[string]Package{
-		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}},
+		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}, AsDep: true},
 		"waylock-arcus": {Provides: []string{"waylock"}, Conflicts: []string{"waylock", "swaylock<2"}},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -1125,6 +1127,17 @@ func TestIndirectEnabled(t *testing.T) {
 		if err != nil || len(gotSecretAll) != 0 || len(gotSecretAny) != 0 {
 			t.Errorf("IndirectEnabled(0000) = %v, %v, %v; want empty, empty, nil", gotSecretAll, gotSecretAny, err)
 		}
+		// RootOnly goes by the mode, so root gets the same answer.
+		for unit, want := range map[string]bool{"secret-wrap.service": true, "a.socket": false, "missing.service": false, "masked.socket": false} {
+			for _, mode := range []os.FileMode{0, 0o600} {
+				if err := os.Chmod(secret, mode); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := RootOnly(root, dirs, unit); err != nil || got != want {
+					t.Errorf("RootOnly(%s) with mode %04o = %v, %v; want %v", unit, mode, got, err, want)
+				}
+			}
+		}
 	}
 }
 
@@ -1189,6 +1202,30 @@ func TestIndirectEnabledWithSystemctl(t *testing.T) {
 
 	// Re-enabling wrap.service restores b.socket; disabling wrap.service removes both sockets.
 	run("enable", "wrap.service")
+
+	// A masked default instance: systemctl enables the other targets and
+	// complains, so its unit is enabled once those are. A broken one never is.
+	writeTestFile(t, filepath.Join(libDir, "mtpl@.service"), "[Unit]\n[Install]\nWantedBy=multi-user.target\nDefaultInstance=one\n", 0o644)
+	writeTestFile(t, filepath.Join(libDir, "wrap-mask.service"), "[Unit]\n[Install]\nAlso=mtpl@.service b.socket\n", 0o644)
+	for _, target := range []string{"/dev/null", "/missing/mtpl@one.service"} {
+		instance := filepath.Join(etcDir, "mtpl@one.service")
+		run("disable", "wrap-mask.service")
+		_ = os.Remove(instance)
+		makeTestLink(t, target, instance)
+		out, err := exec.Command("systemctl", "--root="+root, "enable", "wrap-mask.service").CombinedOutput()
+		if masked := target == "/dev/null"; masked != (err != nil) || masked && !strings.Contains(string(out), "is masked") {
+			t.Fatalf("enable with %s as default instance: %v\n%s", target, err, out)
+		}
+		direct, err := EnabledUnits(root, dirs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, _, err := IndirectEnabled(root, dirs, direct, []string{"wrap-mask.service"})
+		if err != nil || !direct["b.socket"] || !all["wrap-mask.service"] {
+			t.Fatalf("with %s as default instance: all=%v direct=%v err=%v", target, keys(all), keys(direct), err)
+		}
+	}
+
 	run("disable", "wrap.service")
 	direct, err = EnabledUnits(root, dirs)
 	if err != nil {

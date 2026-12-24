@@ -199,8 +199,8 @@ func (a *app) execRootStage(args []string) error {
 		return nil
 	}
 	// Fixed operands precede the resolved module list: stage, hash, paths,
-	// three booleans, and two comma-separated lists that may be empty.
-	if len(args) < 11 {
+	// three booleans, and three comma-separated lists that may be empty.
+	if len(args) < 12 {
 		return errors.New("exec-system stage: missing operands")
 	}
 	hash := args[1]
@@ -218,8 +218,12 @@ func (a *app) execRootStage(args []string) error {
 	}
 	local, localOK := strings.CutPrefix(args[9], "local=")
 	rebuild, rebuildOK := strings.CutPrefix(args[10], "rebuild=")
+	enable, enableOK := strings.CutPrefix(args[11], "enable=")
 	if !localOK || !rebuildOK || (stage == plan.LocalPackages) != (local != "") {
 		return errors.New("exec-system stage: invalid own-build lists")
+	}
+	if !enableOK || stage != plan.SystemSetup && enable != "" {
+		return errors.New("exec-system stage: invalid unit list")
 	}
 	if nonInteractive {
 		stop := tty.CatchSIGPIPE()
@@ -237,9 +241,12 @@ func (a *app) execRootStage(args []string) error {
 		return err
 	}
 	defer lock.Close()
-	in, err := a.resolvedRootInput(args[11:])
+	in, err := a.resolvedRootInput(args[12:])
 	if err != nil {
 		return err
+	}
+	if enable != "" {
+		in.Enable = strings.Split(enable, ",")
 	}
 	r := &system.Runner{
 		Stdin:          a.stdin,
@@ -275,7 +282,7 @@ func (a *app) execRootStage(args []string) error {
 			return fmt.Errorf("needs review: %s", strings.Join(reasons, "; "))
 		}
 	}
-	if plan.Hash(steps) != hash {
+	if plan.StageHash(steps) != hash {
 		return errors.New("the root steps changed since the plan was shown; nothing was done, run the command again")
 	}
 	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil {

@@ -35,8 +35,8 @@ type System struct {
 // needs to build) and pkgdepends (the package's own depends, which only
 // installing it needs). Like pacman, -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
-// -Rns refuses to remove a package that another one still needs and also
-// removes the dependencies nothing needs any more.
+// -Rns refuses to remove a package that another one still needs or that isn't
+// installed, and also removes the dependencies nothing needs any more.
 // Every call is appended to $dir/log. If $dir/slow exists, a package
 // transaction writes $dir/started, sleeps that many seconds and writes
 // $dir/done when it finishes.
@@ -92,7 +92,9 @@ case $op in
       grep -qx "$p" "$dir/pkgs" || { echo "error: package '$p' was not found" >&2; exit 1; }
       by=$(while read -r q d; do [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" && printf '%s  ' "$q"; done < "$dir/requires")
       info "$p"
-      printf 'Required By     : %s\n\n' "${by:-None}"
+      reason='Explicitly installed'
+      grep -qx "$p" "$dir/deps" && reason='Installed as a dependency for another package'
+      printf 'Required By     : %s\nInstall Reason  : %s\n\n' "${by:-None}" "$reason"
     done
     exit 0 ;;
   -Si|-Qip) for p in $names; do info "$p"; echo; done; exit 0 ;;
@@ -118,9 +120,12 @@ case $op in
       grep -vx "$p" "$dir/deps" > "$dir/deps.tmp"; mv "$dir/deps.tmp" "$dir/deps"
       [ "$1" = --asdeps ] && echo "$p" >> "$dir/deps"
     done ;;
-  -Rdd) for p in $names; do drop "$p"; done ;;
+  -Rdd)
+    for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
+    for p in $names; do drop "$p"; done ;;
   -Rns)
     for p in $names; do
+      grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }
       while read -r q d; do
         [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" || continue
         case " $names " in *" $q "*) ;; *) echo "error: $q requires $p" >&2; exit 1 ;; esac

@@ -514,7 +514,7 @@ func TestExecSystemRefuses(t *testing.T) {
 
 	err := a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), strings.Repeat("0", 64), e.home,
 		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
-		"false", "false", "false", "local=", "rebuild=", "base", "wl-base"))
+		"false", "false", "false", "local=", "rebuild=", "enable=", "base", "wl-base"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("hash mismatch: %v", err)
 	}
@@ -2865,7 +2865,7 @@ func TestExecSystemPackagesRefusesWithoutAURRemove(t *testing.T) {
 
 	err = a.sudo(rootArgs("stage", strconv.Itoa(int(plan.Packages)), plan.Hash(pkgSteps), e.home,
 		filepath.Join(e.home, ".config/arcus"), filepath.Join(e.home, ".cache/arcus"), filepath.Join(e.home, ".local/state/arcus"),
-		"false", "false", "false", "local=", "rebuild=", "b"))
+		"false", "false", "false", "local=", "rebuild=", "enable=", "b"))
 	if err == nil || !strings.Contains(err.Error(), "changed since the plan was shown") {
 		t.Fatalf("exec-system without AURRemove = %v", err)
 	}
@@ -3862,27 +3862,26 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 	})
 }
 
-func TestCrossModuleBackupCollision(t *testing.T) {
-	// moveHomeBackupToLegacy rewrites a module's home ledger backup to a
-	// pre-0.17.0 sidecar path so cross-module legacy backup collision checks
-	// remain covered end-to-end.
-	moveHomeBackupToLegacy := func(t *testing.T, e *env, mod, legacyRel string) {
-		t.Helper()
-		lp := filepath.Join(e.home, ".local/state/arcus/ledger", mod+".json")
-		raw, err := os.ReadFile(lp)
-		must(t, err)
-		var l layer.Ledger
-		must(t, json.Unmarshal(raw, &l))
-		dst := filepath.Join(e.home, legacyRel)
-		must(t, os.Rename(l.Entries[0].Backup, dst))
-		_ = os.Remove(filepath.Dir(l.Entries[0].Backup))
-		_ = os.Remove(filepath.Dir(filepath.Dir(l.Entries[0].Backup)))
-		l.Entries[0].Backup = dst
-		out, err := json.MarshalIndent(&l, "", "  ")
-		must(t, err)
-		must(t, os.WriteFile(lp, out, 0o644))
-	}
+// moveHomeBackupToLegacy moves the backup of a module's one home file to a
+// pre-0.17.0 sidecar path, which another module can still deploy at or under.
+func moveHomeBackupToLegacy(t *testing.T, e *env, mod, legacyRel string) {
+	t.Helper()
+	lp := filepath.Join(e.home, ".local/state/arcus/ledger", mod+".json")
+	raw, err := os.ReadFile(lp)
+	must(t, err)
+	var l layer.Ledger
+	must(t, json.Unmarshal(raw, &l))
+	dst := filepath.Join(e.home, legacyRel)
+	must(t, os.Rename(l.Entries[0].Backup, dst))
+	_ = os.Remove(filepath.Dir(l.Entries[0].Backup))
+	_ = os.Remove(filepath.Dir(filepath.Dir(l.Entries[0].Backup)))
+	l.Entries[0].Backup = dst
+	out, err := json.MarshalIndent(&l, "", "  ")
+	must(t, err)
+	must(t, os.WriteFile(lp, out, 0o644))
+}
 
+func TestCrossModuleBackupCollision(t *testing.T) {
 	t.Run("refuses deploying onto active module backup without removal advice", func(t *testing.T) {
 		e := newEnv(t)
 		outside := filepath.Join(e.root, "outside")
