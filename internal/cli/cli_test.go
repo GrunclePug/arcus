@@ -1670,6 +1670,100 @@ func TestHomeLinks(t *testing.T) {
 	}
 }
 
+// A home path could once start with ~/, or $HOME/, which made a directory of
+// that name in $HOME. A machine that has one gets out by fixing the module,
+// then apply or off. In that directory only what arcus recorded goes, and what
+// has the same name in $HOME itself is never touched.
+func TestLeavingLiteralHomeDirs(t *testing.T) {
+	for _, name := range []string{"~", "$HOME", "${HOME}"} {
+		t.Run(name, func(t *testing.T) { testLeavingLiteralHomeDir(t, name) })
+	}
+}
+
+func testLeavingLiteralHomeDir(t *testing.T, name string) {
+	// in puts name in place of ~ at the start of paths.
+	in := func(s string) string { return strings.ReplaceAll(s, "~/", name+"/") }
+	manifest := in(`
+dirs  = ["~/d", "~/full", "~/old/deep"]
+links = { "~/.x" = "~/S/a", "~/.moved" = "S/a" }
+[appimages.app]
+url    = "https://example.org/app"
+sha256 = "%s"
+path   = "~/Apps/app"
+`)
+	setup := func(t *testing.T) (e *env, before map[string]string) {
+		e = newEnv(t)
+		r := e.serveAppImages(map[string]string{"/app": "app"})
+		// The user's own, in $HOME and in the directory.
+		for _, d := range []string{"d", "full", "old/deep", "S/a", in("~/mine")} {
+			must(t, os.MkdirAll(filepath.Join(e.home, d), 0o755))
+		}
+		must(t, os.Symlink(filepath.Join(e.home, "S/a"), filepath.Join(e.home, ".moved")))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/full")), 0o755))
+		must(t, os.WriteFile(filepath.Join(e.home, in("~/full/notes")), []byte("mine"), 0o644))
+		must(t, os.Symlink("/elsewhere", filepath.Join(e.home, in("~/.moved"))))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/old")), 0o755))
+		must(t, os.MkdirAll(filepath.Join(e.home, in("~/Apps")), 0o755))
+		before = e.snapshot()
+
+		// What arcus made there, and its records.
+		for _, d := range []string{in("~/d"), in("~/old/deep")} {
+			must(t, os.Mkdir(filepath.Join(e.home, d), 0o755))
+		}
+		must(t, os.Symlink(filepath.Join(e.home, in("~/S/a")), filepath.Join(e.home, in("~/.x"))))
+		must(t, os.WriteFile(filepath.Join(e.home, in("~/Apps/app")), []byte("app"), 0o755))
+		st := &state.State{Modules: []string{}}
+		st.Own(state.HomeDirs, "m", []string{in("~/d"), in("~/full"), in("~/old/deep")})
+		st.Own(state.HomeLinks, "m", []string{in("~/.moved -> S/a"), in("~/.x -> ~/S/a")})
+		st.SetAppImage("m", in("~/Apps/app"), sha("app"))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"m\"]\n"), 0o644))
+		must(t, st.Save(filepath.Join(e.home, ".local/state/arcus/state.json")))
+
+		// Until the module is fixed, every command says what to write and
+		// changes nothing.
+		broken := strings.Replace(fmt.Sprintf(manifest, sha("app")), "https://example.org", r.URL, 1)
+		e.module("m", broken, nil)
+		all := e.snapshot()
+		for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"off", "-y", "-f", "m"}} {
+			if err := e.run(args...); err == nil || !strings.Contains(err.Error(), in(`dirs: "~/d" must be a relative path inside $HOME; write "d"`)) {
+				t.Errorf("%v with %s/ in the module: %v", args, name, err)
+			}
+		}
+		assertSame(t, all, e.snapshot())
+		e.module("m", strings.ReplaceAll(broken, `"`+name+`/`, `"`), nil)
+		return e, before
+	}
+	left := func(t *testing.T, e *env) {
+		t.Helper()
+		for kind, owned := range e.state(false).Owned {
+			for _, n := range owned["m"] {
+				if strings.Contains(n, name) {
+					t.Errorf("%s still recorded: %s", kind, n)
+				}
+			}
+		}
+		must(t, e.run("doctor"))
+	}
+
+	t.Run("off", func(t *testing.T) {
+		e, before := setup(t)
+		must(t, e.run("off", "-y", "m"))
+		assertSame(t, before, e.snapshot())
+		left(t, e)
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		e, before := setup(t)
+		must(t, e.run("apply", "-y"))
+		before[filepath.Join(e.home, ".x")] = "link:" + filepath.Join(e.home, "S/a")
+		before[filepath.Join(e.home, "Apps")] = "dir"
+		before[filepath.Join(e.home, "Apps/app")] = "file:-rwxr-xr-x:app"
+		assertSame(t, before, e.snapshot())
+		left(t, e)
+		e.plans("Nothing to do.")
+	})
+}
+
 // A link that is already gone when its module stops listing it is
 // forgotten by apply, not left for doctor, also when a home file of the
 // module takes over its path.
@@ -1953,6 +2047,103 @@ func TestHomeLinkInTheWay(t *testing.T) {
 				}
 				return nil
 			}))
+		})
+	}
+}
+
+// Two modules that are on together can't link one path to different targets, or
+// one inside the other. The plan says so before anything changes.
+func TestHomeLinksOfTwoModules(t *testing.T) {
+	alias := func(t *testing.T, e *env) {
+		must(t, os.Mkdir(filepath.Join(e.home, "real"), 0o755))
+		must(t, os.Symlink("real", filepath.Join(e.home, "alias")))
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *env)
+		a, b  string // their links
+		want  string // both links in the refusal, or "" if they go together
+	}{
+		{name: "two targets", a: `".x" = "S/a"`, b: `".x" = "S/b"`, want: "~/.x to ~/S/a, and ~/.x to ~/S/b"},
+		{name: "one inside the other", a: `".x" = "S/a"`, b: `".x/y" = "S/b"`, want: "~/.x to ~/S/a, and ~/.x/y to ~/S/b"},
+		{name: "one around the other", a: `".x/y" = "S/a"`, b: `".x" = "S/b"`, want: "~/.x/y to ~/S/a, and ~/.x to ~/S/b"},
+		{name: "one inside the other, same target", a: `".x" = "S/a"`, b: `".x/y" = "S/a"`, want: "~/.x to ~/S/a, and ~/.x/y to ~/S/a"},
+		{name: "two names of a path, two targets", setup: alias, a: `"alias/x" = "S/a"`, b: `"real/x" = "S/b"`, want: "~/alias/x to ~/S/a, and ~/real/x to ~/S/b"},
+		{name: "inside, through a symlink to the link", setup: func(t *testing.T, e *env) {
+			must(t, os.Symlink(".x", filepath.Join(e.home, "alias")))
+		}, a: `".x" = "S/a"`, b: `"alias/y" = "S/b"`, want: "~/.x to ~/S/a, and ~/alias/y to ~/S/b"},
+		{name: "inside, under another name", setup: alias, a: `"real/x" = "S/a"`, b: `"alias/x/y" = "S/b"`, want: "~/real/x to ~/S/a, and ~/alias/x/y to ~/S/b"},
+
+		{name: "the same link", a: `".x" = "S/a"`, b: `".x" = "S/a"`},
+		{name: "two names of a path, one target", setup: alias, a: `"alias/x" = "S/a"`, b: `"real/x" = "S/a"`},
+		{name: "names that start alike", a: `".x" = "S/a"`, b: `".xy" = "S/b"`},
+		{name: "a link inside the other's target", a: `".x" = "S/a"`, b: `"S/a/y" = "S/b"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+			e.module("a", "links = { "+tc.a+" }\n", map[string]string{"system/etc/a.conf": "a"})
+			e.module("b", "requires = [\"a\"]\nlinks = { "+tc.b+" }\n", nil)
+			before := e.snapshot()
+
+			err := e.run("on", "-y", "b")
+			if tc.want == "" {
+				must(t, err)
+				must(t, e.run("plan"))
+				if !strings.Contains(e.out.String(), "Nothing to do.") {
+					t.Errorf("plan after on:\n%s", e.out.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "modules a and b link the same path, or one inside the other: "+tc.want) {
+				t.Fatalf("on b = %v, want %q", err, tc.want)
+			}
+			if after := e.snapshot(); !maps.Equal(after, before) {
+				t.Errorf("files changed:\n%v\nwant\n%v", after, before)
+			}
+			// The same with a on already: b is the one to link then.
+			must(t, e.run("on", "-y", "a"))
+			if err := e.run("on", "-y", "b"); err == nil || !strings.Contains(err.Error(), "modules b and a link the same path") {
+				t.Errorf("on b with a on = %v", err)
+			}
+		})
+	}
+}
+
+// A symlink that goes in the same run no longer leads its path elsewhere, so what
+// is linked below it then doesn't clash with a link in its old target.
+func TestHomeLinkBelowASymlinkThatGoes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a    string // a's module.toml
+		b    string // b's link
+	}{
+		{"a's link", `links = { "foo" = "old" }`, "foo/bar"},
+		{"a's link in a symlinked directory", `links = { "alias/foo" = "old" }`, "alias/foo/bar"},
+		{"a's link under another name", `links = { "alias/foo" = "old" }`, "real/foo/bar"},
+		{"a's own file", "", "foo/bar"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			must(t, os.Mkdir(filepath.Join(e.home, "old"), 0o755))
+			must(t, os.Mkdir(filepath.Join(e.home, "real"), 0o755))
+			must(t, os.Symlink("real", filepath.Join(e.home, "alias")))
+			dir := e.module("a", tc.a, nil)
+			if tc.a == "" {
+				must(t, os.Mkdir(filepath.Join(dir, "home"), 0o755))
+				must(t, os.Symlink(filepath.Join(e.home, "old"), filepath.Join(dir, "home/foo")))
+			}
+			e.module("c", `links = { "old/bar" = "Sync/c" }`, nil)
+			e.module("b", "requires = [\"c\"]\nconflicts = [\"a\"]\nlinks = { \""+tc.b+"\" = \"Sync/b\" }\n", nil)
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.run("on", "-y", "b"))
+			for p, want := range map[string]string{tc.b: "Sync/b", "old/bar": "Sync/c"} {
+				if got, err := os.Readlink(filepath.Join(e.home, p)); err != nil || got != filepath.Join(e.home, want) {
+					t.Errorf("%s = %q, %v", p, got, err)
+				}
+			}
 		})
 	}
 }

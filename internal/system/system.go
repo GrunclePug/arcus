@@ -1320,6 +1320,13 @@ func unitFile(root string, dirs []string, unit string) (string, unitStatus, erro
 	return "", unitNotFound, nil
 }
 
+// UnitFile returns the path of the file that systemd reads for unit, its
+// template's if it has none of its own, or "" if there is none.
+func UnitFile(root string, dirs []string, unit string) (string, error) {
+	path, _, err := unitFile(cleanRoot(root), dirs, unit)
+	return path, err
+}
+
 func lookupUnit(root string, dirs []string, name string) (string, unitStatus, error) {
 	if !validUnitName(name) {
 		return "", unitNotFound, nil

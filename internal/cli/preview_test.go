@@ -316,6 +316,165 @@ func TestEnableUnitThatItsPackageCompletes(t *testing.T) {
 	})
 }
 
+// The file of a unit that is enabled can go and come back with another module.
+// In between the unit doesn't count as enabled, so the plan enables it again,
+// and root does just that.
+func TestSwapOfAUnitFile(t *testing.T) {
+	const (
+		direct = "[Install]\nWantedBy=multi-user.target\n"
+		also   = "[Install]\nAlso=s.socket\n"
+		etc    = "system/etc/systemd/system/"
+		config = "home/.config/systemd/user/"
+	)
+	type files = map[string]string
+	lists := func(kind string, units ...string) string {
+		return "[units]\n" + kind + " = [\"" + strings.Join(units, "\", \"") + "\"]\n"
+	}
+	for _, tt := range []struct {
+		name   string
+		a, c   string // what each lists
+		af, cf files
+		user   bool
+		enable string // the units that the plan enables for c, if any
+	}{
+		{"system unit", lists("system", "s.service"), lists("system", "s.service"),
+			files{etc + "s.service": direct}, files{etc + "s.service": direct}, false, "s.service"},
+		{"user unit", lists("user", "s.service"), lists("user", "s.service"),
+			files{config + "s.service": direct}, files{config + "s.service": direct}, true, "s.service"},
+		{"into another directory", lists("system", "s.service"), lists("system", "s.service"),
+			files{etc + "s.service": direct}, files{"system/usr/local/lib/systemd/system/s.service": direct}, false, "s.service"},
+		{"template instance", lists("system", "s@x.service"), lists("system", "s@x.service"),
+			files{etc + "s@.service": direct}, files{etc + "s@.service": direct}, false, "s@x.service"},
+		{"template and a file of the instance", lists("system", "s@x.service"), lists("system", "s@x.service"),
+			files{etc + "s@.service": direct}, files{etc + "s@x.service": direct}, false, "s@x.service"},
+		{"Also= only", lists("system", "s.service"), lists("system", "s.service"),
+			files{etc + "s.service": also, etc + "s.socket": direct}, files{etc + "s.service": also, etc + "s.socket": direct}, false, "s.service"},
+		{"Also= target that only the new one lists", lists("system", "s.service"), lists("system", "s.service", "s.socket"),
+			files{etc + "s.service": also, etc + "s.socket": direct}, files{etc + "s.service": also, etc + "s.socket": direct}, false, "s.service s.socket"},
+		{"file that the old one doesn't list", "", lists("system", "s.service"),
+			files{etc + "s.service": direct}, files{etc + "s.service": direct}, false, "s.service"},
+		{"file that the new one doesn't list", lists("system", "s.service"), "",
+			files{etc + "s.service": direct}, files{etc + "s.service": direct}, false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.module("a", tt.a, tt.af)
+			e.module("c", "conflicts = [\"a\"]\n"+tt.c, tt.cf)
+			must(t, e.run("on", "-y", "a"))
+			before := len(e.sys.Log())
+			must(t, e.run("on", "-y", "c"))
+
+			kind, step, call := state.SystemUnits, "root  enable system units for c: ", "systemctl enable -- "
+			if tt.user {
+				kind, step, call = state.UserUnits, "user  enable user units for c: ", "systemctl --user --root=/ enable -- "
+			}
+			calls := e.sys.Log()[before:]
+			owned := e.state(!tt.user).Owned[kind]
+			if tt.enable == "" {
+				lacks(t, e.sys.Units(tt.user), "s.service")
+				if strings.Contains(e.out.String(), " enable ") || len(owned) != 0 {
+					t.Errorf("owned %v, on c:\n%s", owned, e.out.String())
+				}
+			} else {
+				contains(t, strings.Split(e.out.String(), "\n"), step+tt.enable)
+				if !slices.Equal(calls, []string{call + tt.enable}) {
+					t.Errorf("calls = %q", calls)
+				}
+				if len(owned) != 1 || !slices.Equal(owned["c"], strings.Fields(tt.enable)) {
+					t.Errorf("owned = %v", owned)
+				}
+			}
+			e.nothingToDo()
+			must(t, e.run("doctor"))
+		})
+	}
+
+	for _, kind := range []string{"pacman", "aur"} {
+		t.Run("from a package that goes, "+kind, func(t *testing.T) {
+			e := newEnv(t)
+			unit := e.systemUnit("s.service", direct, 0o644)
+			e.module("a", "[packages]\n"+kind+" = [\"foo\"]\n"+lists("system", "s.service"), nil)
+			e.module("c", "conflicts = [\"a\"]\n"+lists("system", "s.service"), files{etc + "s.service": direct})
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.onStage(plan.SystemSetup, func() { must(t, os.Remove(unit)) }, nil, "on", "-y", "c"))
+			contains(t, e.sys.Units(false), "s.service")
+			contains(t, e.state(true).Owned[state.SystemUnits]["c"], "s.service")
+			e.nothingToDo()
+		})
+	}
+
+	// shows checks for the step that enables a unit for b, or that there is none.
+	shows := func(e *env, unit string) {
+		e.t.Helper()
+		const step = "root  enable system units for b: "
+		if out := e.out.String(); unit != "" {
+			contains(e.t, strings.Split(out, "\n"), step+unit)
+		} else if strings.Contains(out, " enable ") {
+			e.t.Errorf("a unit is enabled again:\n%s", out)
+		}
+	}
+
+	t.Run("listed by a module that stays", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("b", lists("system", "s.service"), nil)
+		e.module("a", "", files{etc + "s.service": direct})
+		e.module("c", "conflicts = [\"a\"]\n", files{etc + "s.service": direct})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+		must(t, e.run("on", "-y", "c"))
+		shows(e, "s.service")
+		e.nothingToDo()
+
+		// Nothing brings the file again here, which doesn't keep c on.
+		must(t, e.run("off", "-y", "c"))
+		shows(e, "")
+	})
+
+	t.Run("Also= target of a unit that stays", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("foo.service", also, 0o644)
+		e.module("b", lists("system", "foo.service"), nil)
+		e.module("a", "", files{etc + "s.socket": direct})
+		e.module("c", "conflicts = [\"a\"]\n", files{etc + "s.socket": direct})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+		must(t, e.run("on", "-y", "c"))
+		shows(e, "foo.service")
+		e.nothingToDo()
+	})
+
+	t.Run("to a module that is on already", func(t *testing.T) {
+		e := newEnv(t)
+		e.module("a", "", files{etc + "s.service": direct})
+		b := e.module("b", lists("system", "s.service"), files{etc + "b.conf": "b"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+		must(t, os.MkdirAll(filepath.Join(b, etc), 0o755))
+		must(t, os.WriteFile(filepath.Join(b, etc, "s.service"), []byte(direct), 0o644))
+		must(t, e.run("off", "-y", "a"))
+		shows(e, "s.service")
+		e.nothingToDo()
+	})
+
+	// Enabling these again would leave links behind when the file goes, or undo
+	// that an Also= target was disabled by hand.
+	t.Run("not while the file stays", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("s.service", direct+"Also=s.timer s.socket\n", 0o644)
+		e.module("b", lists("system", "s.service"), nil)
+		e.module("a", "", files{etc + "s.socket": direct})
+		e.module("c", "conflicts = [\"a\"]\n", files{etc + "s.socket": direct})
+		e.module("over", "", files{etc + "s.service": direct})
+		must(t, e.run("on", "-y", "b"))
+		must(t, e.run("on", "-y", "a"))
+		for _, args := range [][]string{{"on", "-y", "c"}, {"on", "-y", "over"}, {"off", "-y", "over"}} {
+			must(t, e.run(args...))
+			shows(e, "")
+			e.nothingToDo()
+		}
+	})
+}
+
 // Root never disables a unit that the plan said stays.
 func TestKeptUnitIsNotDisabled(t *testing.T) {
 	e := newEnv(t)

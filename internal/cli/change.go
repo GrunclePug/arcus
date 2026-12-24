@@ -712,6 +712,9 @@ func (a *app) situation(in plan.Input, h *half) (plan.Half, error) {
 			removalUnits = map[string]bool{}
 		}
 		maps.Copy(removalUnits, s.UnitIndirect)
+		if err := a.unitFiles(in, &s, unitKind, a.unitDirs(user), directUnits); err != nil {
+			return plan.Half{}, err
+		}
 	}
 	// What needs the packages this plan removes, and what goes along.
 	if slices.ContainsFunc(records, func(st *state.State) bool {
@@ -734,6 +737,34 @@ func (a *app) situation(in plan.Input, h *half) (plan.Half, error) {
 		}
 	}
 	return s, nil
+}
+
+// unitFiles fills UnitFiles and UnitDirs of a half whose Units are known.
+func (a *app) unitFiles(in plan.Input, s *plan.Half, kind string, dirs []string, directUnits map[string]bool) error {
+	s.UnitDirs, s.UnitFiles = dirs, map[string]map[string]string{}
+	for _, listed := range in.Declares(kind) {
+		for _, u := range listed {
+			if !s.Units[u] || s.UnitFiles[u] != nil {
+				continue
+			}
+			units := []string{u}
+			if !directUnits[u] {
+				var err error
+				if units, err = system.WithAlso(a.root, dirs, units); err != nil {
+					return err
+				}
+			}
+			s.UnitFiles[u] = map[string]string{}
+			for _, n := range units {
+				file, err := system.UnitFile(a.root, dirs, n)
+				if err != nil && !errors.Is(err, iofs.ErrPermission) {
+					return err
+				}
+				s.UnitFiles[u][n] = file
+			}
+		}
+	}
+	return nil
 }
 
 // unitTeardownInfo fills the Also= and installability metadata plan.unitRemovals

@@ -93,12 +93,27 @@ func TestLoadRejects(t *testing.T) {
 		{"absolute dir", "p", `dirs = ["/srv"]`, "dirs: \"/srv\""},
 		{"link outside home", "p", `links = { "a" = "../etc/passwd" }`, "links: \"../etc/passwd\""},
 		{"absolute link", "p", `links = { "/etc/x" = "a" }`, "links: \"/etc/x\""},
+		{"dir with ~/", "p", `dirs = ["~/d"]`, `dirs: "~/d" must be a relative path inside $HOME; write "d"`},
+		{"dir with ~/ and a slash at the end", "p", `dirs = ["~/d/"]`, `dirs: "~/d/" must be a relative path inside $HOME; write "d"`},
+		{"dir ~", "p", `dirs = ["~"]`, `dirs: "~" must be a relative path inside $HOME`},
+		{"dir with $HOME/", "p", `dirs = ["$HOME/d"]`, `dirs: "$HOME/d" must be a relative path inside $HOME; write "d"`},
+		{"dir with ${HOME}/", "p", `dirs = ["${HOME}/d"]`, `dirs: "${HOME}/d" must be a relative path inside $HOME; write "d"`},
+		{"dir $HOME", "p", `dirs = ["$HOME"]`, `dirs: "$HOME" must be a relative path inside $HOME`},
+		{"dir ${HOME}", "p", `dirs = ["${HOME}"]`, `dirs: "${HOME}" must be a relative path inside $HOME`},
+		{"link path with ~/", "p", `links = { "~/.x" = "S/a" }`, `links: "~/.x" must be a relative path inside $HOME; write ".x"`},
+		{"link target with ~/", "p", `links = { ".x" = "~/S/a" }`, `links: "~/S/a" must be a relative path inside $HOME; write "S/a"`},
+		{"link path with $HOME/", "p", `links = { "$HOME/.x" = "S/a" }`, `links: "$HOME/.x" must be a relative path inside $HOME; write ".x"`},
+		{"link target with ${HOME}/", "p", `links = { ".x" = "${HOME}/S/a" }`, `links: "${HOME}/S/a" must be a relative path inside $HOME; write "S/a"`},
+		{"link target ~", "p", `links = { ".x" = "~" }`, `links: "~" must be a relative path inside $HOME`},
 		{"link to itself", "p", `links = { "a" = "a" }`, "points at itself"},
 		{"appimage over http", "p", "[appimages.a]\nurl = \"http://x.org/a\"\nsha256 = \"" + digest + "\"", "must be an https URL"},
 		{"appimage without url", "p", "[appimages.a]\nsha256 = \"" + digest + "\"", "must be an https URL"},
 		{"appimage short digest", "p", "[appimages.a]\nurl = \"https://x.org/a\"\nsha256 = \"abc\"", "64 hex digits"},
 		{"appimage non-hex digest", "p", "[appimages.a]\nurl = \"https://x.org/a\"\nsha256 = \"" + strings.Repeat("g", 64) + "\"", "64 hex digits"},
 		{"appimage absolute path", "p", appImage(`path = "/opt/a.AppImage"`), `path "/opt/a.AppImage"`},
+		{"appimage path with ~/", "p", appImage(`path = "~/Apps/a.AppImage"`), `appimages.a: path "~/Apps/a.AppImage" must be a relative path inside $HOME; write "Apps/a.AppImage"`},
+		{"appimage path with $HOME/", "p", appImage(`path = "$HOME/Apps/a.AppImage"`), `appimages.a: path "$HOME/Apps/a.AppImage" must be a relative path inside $HOME; write "Apps/a.AppImage"`},
+		{"appimage path ~", "p", appImage(`path = "~"`), `path "~" must be a relative path inside $HOME`},
 		{"appimage path out of home", "p", appImage(`path = "../a.AppImage"`), `path "../a.AppImage"`},
 		{"appimage path through ..", "p", appImage(`path = "Applications/../../a"`), "inside $HOME"},
 		{"appimage bad name", "p", "[appimages.\"a b\"]\nurl = \"https://x.org/a\"\nsha256 = \"" + digest + "\"", "invalid name"},
@@ -116,6 +131,22 @@ func TestLoadRejects(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
 			}
 		})
+	}
+}
+
+// Only the whole first component can stand for the home directory; any other
+// name with a tilde or a dollar sign is a name like any other.
+func TestLoadNamesLikeHome(t *testing.T) {
+	dirs := []string{"~foo", "d/~", "d/~/x", "$HOMEx", "${HOME}x", "d/$HOME/x", "$HOME.d/x"}
+	m, err := Load(writeModule(t, t.TempDir(), "p", `
+dirs  = ["`+strings.Join(dirs, `", "`)+`"]
+links = { "~x" = "$HOMEx/a" }
+`+appImage(`path = "~apps/a.AppImage"`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Dirs, dirs) || m.Links["~x"] != "$HOMEx/a" || m.AppImages["a"].Path != "~apps/a.AppImage" {
+		t.Errorf("manifest = %+v", m.Manifest)
 	}
 }
 

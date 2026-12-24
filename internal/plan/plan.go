@@ -317,9 +317,14 @@ type Half struct {
 	// and collateral checks treat a partially disabled wrapper as still having
 	// enablement to undo while additions still repair it.
 	UnitIndirect map[string]bool
-	Groups       map[string]bool // system half: the main user's groups
-	Dirs         map[string]bool // user half: home directories that exist
-	Links        map[string]bool // user half: home links that point at their target
+	// UnitFiles has, for each desired unit that is enabled, the units that
+	// decide it and their files: itself, or with only Also= also those that it
+	// reaches. UnitDirs are the directories such files are in.
+	UnitFiles map[string]map[string]string
+	UnitDirs  []string
+	Groups    map[string]bool // system half: the main user's groups
+	Dirs      map[string]bool // user half: home directories that exist
+	Links     map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
 	// want to know about: an AppImage that changed since arcus installed it.
 	Note func(string)
@@ -365,8 +370,12 @@ func System(in Input, h Half) ([]Step, error) {
 	if names := slices.DeleteFunc(atRisk(in, h), func(n string) bool { return slices.Contains(adopted, n) }); len(names) > 0 {
 		steps = append(steps, Step{Stage: SystemTeardown, Op: MarkExplicit, Names: names})
 	}
+	packagesGo := h.User != nil && len(in.Removals(h.User, state.AUR, h.Installed)) > 0
 	h = afterAURRemove(in, h)
-	steps = append(steps, packageRemovals(in, h, Packages, kind, state.Local)...)
+	for _, s := range packageRemovals(in, h, Packages, kind, state.Local) {
+		packagesGo = packagesGo || len(s.Names) > 0
+		steps = append(steps, s)
+	}
 	steps = append(steps, additions(in, h.State, Install, Packages, kind, h.Installed)...)
 	local, err := localInstalls(in, h)
 	if err != nil {
@@ -374,7 +383,7 @@ func System(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, local...)
 	steps = append(steps, layers.on...)
-	enabled := maps.Clone(h.Units)
+	enabled := unitsLeft(h, layers, packagesGo)
 	maps.DeleteFunc(enabled, func(u string, _ bool) bool { return slices.Contains(in.Enable, u) })
 	steps = append(steps, additions(in, h.State, Enable, SystemSetup, state.SystemUnits, enabled)...)
 	steps = append(steps, additions(in, h.State, Join, SystemSetup, state.Groups, h.Groups)...)
@@ -471,8 +480,28 @@ func User(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, downloads...)
 	steps = append(steps, layers.on...)
-	steps = append(steps, additions(in, h.State, Enable, UserSetup, state.UserUnits, h.Units)...)
+	steps = append(steps, additions(in, h.State, Enable, UserSetup, state.UserUnits, unitsLeft(h, layers, false))...)
 	return steps, nil
+}
+
+// unitsLeft returns the enabled units without those whose file goes before the
+// setup and comes back with a layer. In between they don't count as enabled,
+// which is what root finds when it plans the setup, and the new file may ask
+// for other links. The file goes with a layer, or if packagesGo maybe with a
+// package. Whether one of those has it isn't known here, so it counts as gone.
+func unitsLeft(h Half, layers layerPlan, packagesGo bool) map[string]bool {
+	left := maps.Clone(h.Units)
+	maps.DeleteFunc(left, func(unit string, _ bool) bool {
+		for u, file := range h.UnitFiles[unit] {
+			if (packagesGo || layers.goes[file]) && slices.ContainsFunc(h.UnitDirs, func(dir string) bool {
+				return layers.comes[filepath.Join(dir, u)] || layers.comes[filepath.Join(dir, system.Template(u))]
+			}) {
+				return true
+			}
+		}
+		return false
+	})
+	return left
 }
 
 // checkHomeDirs refuses directories being created or adopted inside arcus's own data.
@@ -494,10 +523,10 @@ func checkHomeDirs(h Half, dirs []Step) error {
 }
 
 // checkHomeLinks refuses links being created or adopted when they land inside
-// arcus's own data or collide with a desired module's home/ tree or what any
-// ledger records once this run has turned layers off, and links being created
-// where something else is by then. freed lists what the run removes besides
-// layers. Only the link path is checked, never its target.
+// arcus's own data or collide with another desired module's link or home/ tree
+// or with what any ledger records once this run has turned layers off, and
+// links being created where something else is by then. freed lists what the run
+// removes besides layers. Only link paths can collide, never their targets.
 func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 	if len(links) == 0 || h.Layer == nil {
 		return nil
@@ -509,6 +538,19 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			off[name] = true
 		}
 	}
+	gone := slices.Clone(freed)
+	for name := range off {
+		l, err := h.Layer.LoadLedger(name)
+		if err != nil {
+			return err
+		}
+		if l != nil {
+			for _, e := range l.Entries {
+				gone = append(gone, e.Host)
+			}
+		}
+	}
+	declares := in.Declares(state.HomeLinks)
 	for _, s := range links {
 		if s.Op != Link && s.Op != Adopt {
 			continue
@@ -521,6 +563,20 @@ func checkHomeLinks(in Input, h Half, links []Step, freed []string) error {
 			host := filepath.Join(h.Layer.Target, p)
 			if h.Layer.OwnDataOrAncestor(host) {
 				return fmt.Errorf("module %s links ~/%s: refusing to place a link inside arcus's own data", s.Module, p)
+			}
+			for _, m := range in.Desired {
+				if m == s.Module {
+					continue
+				}
+				for _, other := range declares[m] {
+					q, otherTarget, _ := module.SplitLink(other)
+					otherHost := filepath.Join(h.Layer.Target, q)
+					inside, around := h.Layer.Inside(host, otherHost, gone), h.Layer.Inside(otherHost, host, gone)
+					same := inside && around && target == otherTarget
+					if (inside || around) && !same {
+						return fmt.Errorf("modules %s and %s link the same path, or one inside the other: ~/%s to ~/%s, and ~/%s to ~/%s; drop one of the links", s.Module, m, p, target, q, otherTarget)
+					}
+				}
 			}
 			for _, m := range in.Desired {
 				hit, err := h.Layer.TreeCollisions(m, host)
@@ -1842,7 +1898,12 @@ func localInstalls(in Input, h Half) ([]Step, error) {
 	return steps, nil
 }
 
-type layerPlan struct{ off, on []Step }
+type layerPlan struct {
+	off, on []Step
+	// goes holds the paths of the layers going off, comes those that new layers
+	// deploy and changed modules add.
+	goes, comes map[string]bool
+}
 
 // layerSteps plans the layers of one half. Layers that are no longer
 // desired go off, top first. Then the stack is brought to the desired order:
@@ -1851,7 +1912,7 @@ type layerPlan struct{ off, on []Step }
 // restack); new layers above all kept ones just go on top.
 func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (layerPlan, error) {
 	h.Layer = h.Layer.Snapshot()
-	var p layerPlan
+	p := layerPlan{goes: map[string]bool{}, comes: map[string]bool{}}
 	var kept []string
 	for i := len(h.State.Modules) - 1; i >= 0; i-- {
 		name := h.State.Modules[i]
@@ -1897,6 +1958,15 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		if err := h.Layer.Frees(s.Module, nil, freed); err != nil {
 			return p, err
 		}
+		l, err := h.Layer.LoadLedger(s.Module)
+		if err != nil {
+			return p, err
+		}
+		if l != nil {
+			for _, e := range l.Entries {
+				p.goes[e.Host] = true
+			}
+		}
 	}
 	var changes []string
 	for i, name := range kept {
@@ -1911,7 +1981,10 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 				line = fmt.Sprintf("! %s%s", c.Host, keptAsBackup)
 			}
 			changes = append(changes, line)
-			if c.Op == '-' {
+			switch c.Op {
+			case '+':
+				p.comes[c.Host] = true
+			case '-':
 				dropped = append(dropped, c.Host)
 			}
 		}
@@ -1968,6 +2041,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		}
 		var layerChanges []string
 		for _, e := range entries {
+			p.comes[e.Host] = true
 			if e.Backup != "" {
 				keptName, err := filepath.Rel(filepath.Dir(e.Host), e.Backup)
 				if err != nil {
