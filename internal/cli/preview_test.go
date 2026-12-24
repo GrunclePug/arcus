@@ -465,6 +465,29 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		})
 	}
 
+	for _, install := range []string{"", "WantedBy=multi-user.target\n"} {
+		t.Run("a default instance in a directory only root can enter, "+install, func(t *testing.T) {
+			e := newEnv(t)
+			e.systemUnit("foo.service", "[Install]\n"+install+"Also=bar@.service\n", 0o644)
+			e.systemUnit("bar@.service", "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
+			dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
+			must(t, os.MkdirAll(dir, 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "bar@x.service"), []byte("[Service]\n"), 0o644))
+			must(t, os.MkdirAll(etc, 0o755))
+			must(t, os.Symlink("/etc/secret/bar@x.service", filepath.Join(etc, "bar@x.service")))
+			must(t, os.Chmod(dir, 0))
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			run := runner(e, dir)
+			e.module("m", m, nil)
+			e.sys.SetUnits(false, "bar@x.service") // the fake systemctl doesn't
+			must(t, run("on", "-y", "m"))
+			contains(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
+			e.nothingToDo()
+			must(t, run("off", "-y", "m"))
+			lacks(t, e.sys.Units(false), "bar@x.service")
+		})
+	}
+
 	t.Run("an ordinary unit in a directory only root can enter", func(t *testing.T) {
 		e := newEnv(t)
 		dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")

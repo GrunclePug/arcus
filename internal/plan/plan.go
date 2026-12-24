@@ -1266,6 +1266,9 @@ func bringBack(pkgs, before map[string]system.Package, n string) {
 			continue
 		}
 		were := slices.DeleteFunc(satisfiers(before, dep, "", system.Package{}), func(q string) bool {
+			if _, ok := pkgs[q]; ok {
+				return true // there, but no longer provides dep
+			}
 			for by, p := range pkgs {
 				if conflicts(p, q, before[q]) || conflicts(before[q], by, p) {
 					return true

@@ -423,6 +423,16 @@ func TestLocal(t *testing.T) {
 	if got, _ := Local(in, h, []Step{user}); !reflect.DeepEqual(got, []Step{user}) {
 		t.Fatalf("no own builds: %+v", got)
 	}
+
+	// A new version that needs what the old one provided counts as it is now.
+	h.Packages = map[string]system.Package{"replacement": {Provides: []string{"libfoo", "virt"}}}
+	h.Incoming = map[string]system.Package{
+		"replacement": {Depends: []string{"libfoo"}},
+		"a":           {BuildDepends: []string{"replacement"}, Conflicts: []string{"virt"}},
+	}
+	if got, err := Local(in, h, localSteps("replacement", "a")); err != nil || len(got) != 4 {
+		t.Fatalf("upgrade: %+v, %v", got, err)
+	}
 }
 
 func TestOwnBuilds(t *testing.T) {

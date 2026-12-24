@@ -469,7 +469,7 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "tpl@x.service"))
 	writeTestFile(t, filepath.Join(etcSys, "tpl@.service"), "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
 	writeTestFile(t, filepath.Join(etcSys, "wrap.service"), "[Install]\nAlso=tpl@.service\n", 0o644)
-	if imp, err := DisableClosure(root, dirs, nil, "wrap.service"); err != nil || !slices.Equal(imp.Units, []string{"tpl@x.service"}) {
+	if imp, err := DisableClosure(root, dirs, nil, "wrap.service"); err != nil || !slices.Equal(imp.Units, []string{"tpl@x.service"}) || !slices.Equal(imp.ByEnable, imp.Units) {
 		t.Errorf("DisableClosure = %+v, %v", imp, err)
 	}
 

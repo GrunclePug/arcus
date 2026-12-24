@@ -1098,10 +1098,11 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 						// The template's [Install] counts, not that of a file
 						// of the instance's own; but a mask there does.
 						_, dst, err := unitFile(root, dirs, def)
-						if err != nil && !errors.Is(err, iofs.ErrPermission) {
+						hidden := errors.Is(err, iofs.ErrPermission)
+						if err != nil && !hidden {
 							return DisableImpact{}, err
 						}
-						if dst == unitFound && inst.installableFor(def) {
+						if (dst == unitFound || hidden) && inst.installableFor(def) {
 							byEnableSet[def] = true
 						}
 					}
