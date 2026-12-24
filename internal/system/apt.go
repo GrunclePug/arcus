@@ -529,11 +529,10 @@ func aptKept(names, install []string, check func([]string) error) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	_, kept, err := aptSplitRelease(names, unrequired, check)
-	return kept, err
+	return aptSplitRelease(names, unrequired, check)
 }
 
-func aptSplitRelease(names []string, unrequired map[string]bool, check func([]string) error) ([]string, []string, error) {
+func aptSplitRelease(names []string, unrequired map[string]bool, check func([]string) error) ([]string, error) {
 	// Autoremove can retain both providers of a dependency or protect a
 	// package based on its priority. Test each retained package with the
 	// safe group, repeating while another package joins it.
@@ -547,7 +546,7 @@ func aptSplitRelease(names []string, unrequired map[string]bool, check func([]st
 	}
 	if len(remove) > 0 {
 		if err := check(remove); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	for {
@@ -561,11 +560,11 @@ func aptSplitRelease(names []string, unrequired map[string]bool, check func([]st
 			} else if aptBrokenDependencies(err) {
 				kept = append(kept, name)
 			} else {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		if !changed || len(kept) == 0 {
-			return remove, kept, nil
+			return kept, nil
 		}
 		pending = kept
 	}

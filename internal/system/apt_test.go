@@ -384,12 +384,9 @@ func TestAptSplitReleaseFixpoint(t *testing.T) {
 		}
 		return nil
 	}
-	remove, kept, err := aptSplitRelease([]string{"a", "b", "c"}, nil, check)
+	kept, err := aptSplitRelease([]string{"a", "b", "c"}, nil, check)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !slices.Equal(remove, []string{"b", "a"}) {
-		t.Errorf("remove = %v, want [b a]", remove)
 	}
 	if !slices.Equal(kept, []string{"c"}) {
 		t.Errorf("kept = %v, want [c]", kept)
