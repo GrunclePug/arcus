@@ -592,6 +592,38 @@ func TestDetect(t *testing.T) {
 	}
 }
 
+// The package takes the version of the binary it is built from, or one below
+// every release, and finds its sources under the names the recipe gives them.
+func TestArcusPackage(t *testing.T) {
+	for _, tc := range []struct{ script, want string }{
+		{"echo arcus 0.24.0", "0.24.0"},
+		{"echo arcus dev", "0"},
+		{"exit 1", ""},
+	} {
+		got, err := packageVersion(context.Background(), []byte("#!/bin/sh\n"+tc.script+"\n"))
+		if got != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("packageVersion(%s) = %q, %v, want %q", tc.script, got, err, tc.want)
+		}
+	}
+
+	files := arcusSources("0.24.0", []byte("bin"))
+	recipe := files["PKGBUILD"]
+	if !strings.Contains(recipe, "\npkgver=0.24.0\n") {
+		t.Errorf("the recipe has another version:\n%s", recipe)
+	}
+	if files["arcus-0.24.0"] != "bin" || !strings.Contains(files["LICENSE-0.24.0"], "MIT License") {
+		t.Errorf("sources = %q", slices.Sorted(maps.Keys(files)))
+	}
+	for name := range files {
+		if stem, ok := strings.CutSuffix(name, "0.24.0"); ok && !strings.Contains(recipe, `"`+stem+"$pkgver::") {
+			t.Errorf("the recipe has no source named %s", name)
+		}
+	}
+	if got := strings.Count(recipe, "$pkgver::"); got != len(files)-1 {
+		t.Errorf("the recipe has %d sources, want %d", got, len(files)-1)
+	}
+}
+
 func TestInstallHardening(t *testing.T) {
 	t.Run("redactURL and redactPlan", func(t *testing.T) {
 		for _, tc := range []struct {

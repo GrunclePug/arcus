@@ -135,6 +135,8 @@ booted() {
 	guest "$1" "arcus doctor is clean" 'runuser -u tester -- arcus doctor'
 	guest "$1" "arcus plan is empty" 'runuser -u tester -- arcus plan | grep -qx "Nothing to do."'
 	guest "$1" "the machine module matches the system" 'runuser -u tester -- arcus machine | grep -q "up to date"'
+	guest "$1" "arcus is the package arcus-bin" 'test "$(runuser -u tester -- sh -c "command -v arcus")" = /usr/bin/arcus && test "$(pacman -Qqo /usr/bin/arcus)" = arcus-bin'
+	guest "$1" "the AUR helper is installed" 'pacman -Q yay-bin'
 	guest "$1" "tester can sudo" 'id -nG tester | grep -qw wheel && test -f /etc/sudoers.d/10-wheel && ! test -e /etc/sudoers.d/99-arcus-install'
 }
 

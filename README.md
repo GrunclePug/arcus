@@ -47,7 +47,7 @@ sha256sum -c --ignore-missing sha256sums.txt
 sudo install -m 755 arcus /usr/local/bin/arcus
 ```
 
-On the Arch ISO, download `arcus-install`, `arcus` and `sha256sums.txt` into the same directory, check them with `sha256sum -c sha256sums.txt`, and run `./arcus-install`.
+On the Arch ISO, download `arcus-install`, `arcus` and `sha256sums.txt` into the same directory, check them with `sha256sum -c sha256sums.txt`, and run `./arcus-install`. The new system gets that `arcus` as the package `arcus-bin`, which its AUR helper upgrades.
 
 ### Build
 
@@ -183,7 +183,7 @@ modules  = ["aurora"]
 | `XDG_CONFIG_HOME` | | `~/.config` | Holds `arcus/config.toml`, `arcus/profiles/` and `arcus/modules/` |
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds the host file (`arcus/host.toml`) and the user half's state and ledgers in `arcus/` |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds own builds, their packages and sources in `arcus/` |
-| `aur_helper` in `config.toml` | | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer builds yay or paru from the AUR; aurlock has to come from a module's own build. |
+| `aur_helper` in `config.toml` | | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer always builds yay or paru from the AUR; aurlock has to come from a module's own build. |
 | `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, arcus, the AUR helper. APT: apt, dpkg, sudo, sudo-rs, systemd. | Extra packages arcus never removes |
 | `module_dirs` in `config.toml` | | none | Extra directories of user modules |
 

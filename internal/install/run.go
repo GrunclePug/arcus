@@ -17,13 +17,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grunclepug/arcus"
 	"github.com/grunclepug/arcus/internal/config"
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/machine"
-	"github.com/grunclepug/arcus/internal/module"
-	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/profile"
-	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/rig/selfupdate"
 	"github.com/grunclepug/rig/tty"
 )
 
@@ -33,7 +32,7 @@ type Options struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Log    string // the install log, copied into the new system at the end
-	Arcus  string // the arcus binary copied into the new system
+	Arcus  string // the arcus binary installed into the new system
 
 	// Password and Passphrase, when set (the TUI asked for them), are used
 	// instead of asking on Stdin. They are never written anywhere.
@@ -50,7 +49,6 @@ type installer struct {
 	o              Options
 	uefi           bool
 	facts          machine.Facts
-	desired        []string
 	dotfilesCommit string
 	log            *os.File
 	out            io.Writer // the terminal and the log
@@ -60,6 +58,7 @@ type installer struct {
 	password       string            // the user's, when the plan has no hash
 	luks           string
 	arcusBin       []byte // read before anything is mounted on /mnt
+	arcusVersion   string
 }
 
 func openInstallLog(path string) (*os.File, error) {
@@ -163,6 +162,10 @@ func Run(ctx context.Context, p *Plan, m Machine, o Options) error {
 	if err != nil {
 		return fmt.Errorf("the arcus binary next to arcus-install: %w", err)
 	}
+	arcusVersion, err := packageVersion(ctx, arcusBin)
+	if err != nil {
+		return fmt.Errorf("the arcus binary next to arcus-install: %w", err)
+	}
 	log, err := openInstallLog(o.Log)
 	if err != nil {
 		return err
@@ -170,9 +173,9 @@ func Run(ctx context.Context, p *Plan, m Machine, o Options) error {
 	defer log.Close()
 	o.Log = log.Name()
 
-	x := &installer{ctx: ctx, p: p, o: o, uefi: r.UEFI, facts: MachineFacts(p, r.UEFI, m.Root), desired: r.Desired,
+	x := &installer{ctx: ctx, p: p, o: o, uefi: r.UEFI, facts: MachineFacts(p, r.UEFI, m.Root),
 		dotfilesCommit: r.DotfilesCommit, log: log, out: io.MultiWriter(o.Stdout, log),
-		in: bufio.NewReader(o.Stdin), devices: map[string]string{}, arcusBin: arcusBin}
+		in: bufio.NewReader(o.Stdin), devices: map[string]string{}, arcusBin: arcusBin, arcusVersion: arcusVersion}
 	fmt.Fprintln(log, "== plan")
 	if err := redactPlan(p).Encode(log); err != nil {
 		return err
@@ -545,9 +548,77 @@ func (x *installer) user() error {
 	return x.chroot("passwd", "--lock", "root")
 }
 
-// arcus copies the arcus binary into the new system.
+// packageVersion returns the version of the arcus binary for its package. A
+// build that is no release gets 0, which is older than every release, so the
+// first upgrade replaces it.
+func packageVersion(ctx context.Context, bin []byte) (string, error) {
+	f, err := os.CreateTemp("", "arcus-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(bin)
+	if err := errors.Join(err, f.Chmod(0o755), f.Close()); err != nil {
+		return "", err
+	}
+	out, err := exec.CommandContext(ctx, f.Name(), "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("asking for its version: %w", err)
+	}
+	version := strings.TrimPrefix(strings.TrimSpace(string(out)), "arcus ")
+	if _, ok := selfupdate.ParseVersion(version); !ok {
+		return "0", nil
+	}
+	return version, nil
+}
+
+// arcusSources returns the files makepkg builds arcus-bin from: the AUR's
+// recipe and its sources, named so that makepkg has nothing to download.
+func arcusSources(version string, bin []byte) map[string]string {
+	return map[string]string{
+		"PKGBUILD":           strings.Replace(arcus.PKGBUILD, "\npkgver=0\n", "\npkgver="+version+"\n", 1),
+		"arcus-" + version:   string(bin),
+		"LICENSE-" + version: arcus.License,
+	}
+}
+
+// arcus installs arcus as the package arcus-bin, which the AUR helper
+// upgrades.
 func (x *installer) arcus() error {
-	return write(filepath.Join(target, "usr/local/bin/arcus"), string(x.arcusBin), 0o755)
+	const build = "/var/tmp/arcus-arcus-bin"
+	defer os.RemoveAll(filepath.Join(target, build))
+	for name, content := range arcusSources(x.arcusVersion, x.arcusBin) {
+		if err := write(filepath.Join(target, build, name), content, 0o644); err != nil {
+			return err
+		}
+	}
+	if err := x.chroot("chown", "-R", x.p.User.Name+":", build); err != nil {
+		return err
+	}
+	return x.installPackage("arcus-bin", build)
+}
+
+// installPackage builds pkg with makepkg, as the user, in the new system's
+// directory build and installs it.
+func (x *installer) installPackage(pkg, build string) error {
+	if err := x.asUser("env", "--chdir="+build, "makepkg", "--noconfirm"); err != nil {
+		return err
+	}
+	files, _ := filepath.Glob(filepath.Join(target, build, "*.pkg.tar.*"))
+	files = slices.DeleteFunc(files, func(f string) bool {
+		return strings.HasSuffix(f, ".sig") || pkgArchiveName(f) != pkg
+	})
+	if len(files) != 1 {
+		return fmt.Errorf("building %s gave %d packages", pkg, len(files))
+	}
+	info, err := os.Lstat(files[0])
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", files[0])
+	}
+	return x.chroot("pacman", "-U", "--noconfirm", "--", strings.TrimPrefix(files[0], target))
 }
 
 // modules writes the arcus config of the new user (the starter config,
@@ -598,11 +669,7 @@ func (x *installer) modules() (err error) {
 	if err := x.chroot("chown", "-R", u+":", home); err != nil {
 		return err
 	}
-	set, err := module.Scan(filepath.Join(target, config, "modules"))
-	if err != nil {
-		return err
-	}
-	if err := x.aurHelper(set, filepath.Join(target, config)); err != nil {
+	if err := x.aurHelper(filepath.Join(target, config)); err != nil {
 		return err
 	}
 
@@ -646,7 +713,7 @@ func (x *installer) modules() (err error) {
 	// apply picks up where it stopped, so a failed first apply gets two
 	// more tries.
 	for attempt := 1; ; attempt++ {
-		err := x.asUser("/usr/local/bin/arcus", "apply", "-y")
+		err := x.asUser("/usr/bin/arcus", "apply", "-y")
 		if err == nil || attempt == 3 {
 			return err
 		}
@@ -673,17 +740,9 @@ func (x *installer) hostFile(config, path string) error {
 	return f.Save()
 }
 
-// aurHelper builds the configured AUR helper from the AUR when a selected
-// module lists AUR packages; apply needs it before it can install them.
-func (x *installer) aurHelper(set module.Set, configDir string) error {
-	in := plan.Input{Desired: x.desired, Modules: set}
-	needed := false
-	for _, names := range in.Declares(state.AUR) {
-		needed = needed || len(names) > 0
-	}
-	if !needed {
-		return nil
-	}
+// aurHelper builds the configured AUR helper from the AUR: apply needs it to
+// install AUR packages, and it upgrades arcus.
+func (x *installer) aurHelper(configDir string) error {
 	cfg, err := config.Load(filepath.Join(configDir, "config.toml"), filepath.Join(target, "home", x.p.User.Name))
 	if err != nil {
 		return err
@@ -702,24 +761,7 @@ func (x *installer) aurHelper(set module.Set, configDir string) error {
 	if err := x.asUser(cloneArgs...); err != nil {
 		return err
 	}
-	if err := x.asUser("env", "--chdir="+build, "makepkg", "--noconfirm"); err != nil {
-		return err
-	}
-	files, _ := filepath.Glob(filepath.Join(target, build, "*.pkg.tar.*"))
-	files = slices.DeleteFunc(files, func(f string) bool {
-		return strings.HasSuffix(f, ".sig") || pkgArchiveName(f) != pkg
-	})
-	if len(files) != 1 {
-		return fmt.Errorf("building %s gave %d packages", pkg, len(files))
-	}
-	info, err := os.Lstat(files[0])
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", files[0])
-	}
-	return x.chroot("pacman", "-U", "--noconfirm", "--", strings.TrimPrefix(files[0], target))
+	return x.installPackage(pkg, build)
 }
 
 func (x *installer) bootloader() error {

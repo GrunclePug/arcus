@@ -225,13 +225,17 @@ func locales(file string) []string {
 	return names
 }
 
-// online reports whether the Arch repositories can be reached.
+// online reports whether the Arch repositories and the AUR, which the
+// installer builds the AUR helper from, can be reached.
 func online(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "archlinux.org:443")
-	if err != nil {
-		return err
+	for _, host := range []string{"archlinux.org", "aur.archlinux.org"} {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host+":443")
+		if err != nil {
+			return err
+		}
+		conn.Close()
 	}
-	return conn.Close()
+	return nil
 }
