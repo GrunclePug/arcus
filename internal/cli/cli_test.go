@@ -3134,7 +3134,7 @@ func TestExecSystemPackagesRefusesWithoutAURRemove(t *testing.T) {
 	must(t, a.load(&opts{}))
 	in, err := a.input([]string{"b"})
 	must(t, err)
-	steps, err := a.plan(in, nil)
+	steps, err := a.plan(in, false, nil)
 	must(t, err)
 	pkgSteps := plan.Filter(steps, plan.Packages)
 	for _, s := range pkgSteps {

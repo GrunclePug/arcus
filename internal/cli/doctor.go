@@ -252,7 +252,7 @@ func (a *app) doctorHost(o *opts, r *report) {
 		r.problem("%v", err)
 		return
 	}
-	steps, err := a.plan(in, nil)
+	steps, err := a.plan(in, false, nil)
 	if err != nil {
 		r.problem("planning: %v", err)
 		return

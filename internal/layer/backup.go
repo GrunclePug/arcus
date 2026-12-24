@@ -305,19 +305,11 @@ func (s *Stacker) pruneBackupDirs(host string) {
 // buriedLoc returns the upper layer's Backup path holding e's displaced
 // deployment, or "" if e is topmost or already spliced out.
 func buriedLoc(e Entry, above []*Ledger) string {
-	for _, a := range above {
-		if a == nil {
-			continue
-		}
-		if j := a.find(e.Host); j >= 0 {
-			loc := a.Entries[j].Backup
-			if e.Backup != "" && loc == e.Backup {
-				return ""
-			}
-			return loc
-		}
+	next, i := nextAbove(above, e.Host)
+	if next == nil || next.Entries[i].Backup == e.Backup {
+		return ""
 	}
-	return ""
+	return next.Entries[i].Backup
 }
 
 // checkEntryPaths verifies e.Host, e.Backup, and any buried deployment path

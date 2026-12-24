@@ -8,7 +8,7 @@ Run a command with `--help` for its flags. Flags go before arguments; `on` and `
 |------|---------|-------------|
 | `-y` | off | Don't ask for confirmation |
 | `-n` | off | Only show the plan |
-| `-f` | off | `off`: also turn off modules that require it; `off`, `apply`: move files edited since deployment aside to `<dir>/.arcus/<file>/foreign` |
+| `-f` | off | `off`: also turn off modules that require it; `off`, `apply`, `rollback`: move files edited since deployment aside to `<dir>/.arcus/<file>/foreign` |
 | `--json` | off | `status` emits JSON. `apply`, `on`, `off` and `rollback` emit a JSON plan when used with `-n`. |
 | `--probe-sudo` | off | `status` checks passwordless sudo access to root stages |
 | `--plan-hash <sha256>` | | Refuse execution if the live plan differs from the reviewed JSON plan |

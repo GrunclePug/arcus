@@ -1399,7 +1399,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, currentStack []
 	}
 	if len(symlinkHits) > 0 || len(lookupErrs) > 0 || len(problems) > 0 {
 		all := slices.Concat(formatSymlinkGroups(symlinkHits, activateSymlinkAdvice), dedupeStrings(lookupErrs), problems)
-		return nil, fmt.Errorf("pre-flight failed for %q, nothing was changed:\n  %s", module, strings.Join(all, "\n  "))
+		return nil, fmt.Errorf("pre-flight failed for %q, none of its %s files were deployed:\n  %s", module, s.Subdir, strings.Join(all, "\n  "))
 	}
 
 	// Pass 2: assign backup names avoiding planned hosts/ancestors, surviving
@@ -1448,6 +1448,20 @@ type step struct {
 	finished bool   // a previous interrupted run already completed this step
 }
 
+// nextAbove returns the lowest layer of above that deploys host, with the index
+// of its entry, or nil if none does.
+func nextAbove(above []*Ledger, host string) (*Ledger, int) {
+	for _, l := range above {
+		if l == nil {
+			continue
+		}
+		if i := l.find(host); i >= 0 {
+			return l, i
+		}
+	}
+	return nil, 0
+}
+
 // planStep classifies one entry. It is written so that re-running teardown
 // after a crash at any point converges instead of misreporting state. Only
 // ErrNotExist and ENOTDIR count as absent; any other lookup or read error is
@@ -1460,16 +1474,7 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 func (s *Stacker) planStepIn(left leftovers, l *Ledger, idx int, above []*Ledger) (step, error) {
 	e := l.Entries[idx]
 	st := step{idx: idx}
-	for _, a := range above {
-		if a == nil {
-			continue
-		}
-		if j := a.find(e.Host); j >= 0 {
-			st.next, st.nextIdx = a, j
-			break
-		}
-	}
-
+	st.next, st.nextIdx = nextAbove(above, e.Host)
 	if st.next == nil {
 		st.loc = e.Host
 		if loc, ok := left[e.Host]; ok {
@@ -1571,39 +1576,69 @@ func (left leftovers) link(host string) (link string, changes bool) {
 	return link, changes
 }
 
-// CheckTeardown reports what stops Deactivate from taking off the layers of
-// activeStack from the top down to module, before the first of them goes. It
-// stops at the first one that can't go, since those below it are judged by what
-// it would leave.
-func (s *Stacker) CheckTeardown(module string, activeStack []string, force bool) error {
-	pos := slices.Index(activeStack, module)
-	if pos < 0 {
-		return fmt.Errorf("module %q is not in the active stack", module)
-	}
-	stack, err := s.loadStack(activeStack)
-	if err != nil {
-		return err
-	}
-	left := leftovers{}
-	for i := len(stack) - 1; i >= pos; i-- {
-		if err := s.checkTeardown(activeStack[i], stack[i], nil, left, force); err != nil {
+// CheckTeardown reports what stops Deactivate from taking the layers in off out
+// of activeStack, one after the other, before the first of them goes. It names
+// the changed files of all of them, but stops at a layer that -f can't take off
+// either, since the next ones are judged by what it would leave.
+func (s *Stacker) CheckTeardown(off, activeStack []string, force bool) error {
+	return s.checkTeardowns(off, activeStack, force, false)
+}
+
+// PreviewTeardown is CheckTeardown for a plan. Of the system half, a user who
+// isn't root sees only what they can read; root checks the rest.
+func (s *Stacker) PreviewTeardown(off, activeStack []string, force bool) error {
+	return s.checkTeardowns(off, activeStack, force, s.Copy && os.Geteuid() != 0)
+}
+
+func (s *Stacker) checkTeardowns(off, activeStack []string, force, unpriv bool) error {
+	// Read afresh, as what goes is taken out of these below.
+	stack := make([]*Ledger, len(activeStack))
+	for i, name := range activeStack {
+		var err error
+		if stack[i], err = s.readLedger(name); err != nil {
 			return err
 		}
 	}
-	return nil
+	left := leftovers{}
+	var errs []error
+	for _, name := range off {
+		pos := slices.Index(activeStack, name)
+		if pos < 0 {
+			return fmt.Errorf("module %q is not in the active stack", name)
+		}
+		l, above := stack[pos], stack[pos+1:]
+		err := s.checkTeardown(name, l, above, left, force, unpriv)
+		errs = append(errs, err)
+		if err != nil && !errors.Is(err, ErrForeign) {
+			break
+		}
+		for _, e := range l.Entries {
+			if next, i := nextAbove(above, e.Host); next != nil {
+				next.Entries[i].Backup = e.Backup // as teardownEntry splices it
+			}
+		}
+		stack[pos] = nil
+	}
+	return errors.Join(errs...)
 }
 
 // checkTeardown refuses to take module's ledger l off if a path or backup dir
 // lies below a symlinked parent, is obstructed, or cannot be looked up (none of
 // which is overridden by -f), or if unforced and foreign. It changes nothing on
 // disk. left describes the layers that go first; module's own leftovers are
-// added.
-func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left leftovers, force bool) error {
+// added. With unpriv, what only root can look up or write to is passed over.
+func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left leftovers, force, unpriv bool) error {
 	if l == nil {
 		return fmt.Errorf("module %q is on but has no ledger; run 'arcus doctor'", module)
 	}
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
+	problem := func(err error) {
+		if !unpriv || !errors.Is(err, iofs.ErrPermission) {
+			lookupErrs = append(lookupErrs, err.Error())
+		}
+	}
+	checkOwner := s.Copy && !unpriv
 	for i, e := range l.Entries {
 		if dir, changes := left.link(e.Host); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
@@ -1611,46 +1646,46 @@ func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left 
 		} else if changes {
 			continue // the directory e.Host was in is gone
 		}
-		if dir, affected, perr := s.checkEntryPaths(e, above, s.Copy); dir != "" {
+		if dir, affected, perr := s.checkEntryPaths(e, above, checkOwner); dir != "" {
 			symlinkHits = append(symlinkHits, symlinkHit{dir, affected})
 			continue
 		} else if perr != nil {
-			lookupErrs = append(lookupErrs, perr.Error())
+			problem(perr)
 			continue
 		}
 		st, perr := s.planStepIn(left, l, i, above)
 		if perr != nil {
-			lookupErrs = append(lookupErrs, perr.Error())
+			problem(perr)
 			continue
 		}
 		if st.finished {
 			continue
 		}
-		if st.remove || st.cache || (st.foreign && force) {
+		if !unpriv && (st.remove || st.cache || (st.foreign && force)) {
 			if werr := verifyRenameDir(st.loc); werr != nil {
-				lookupErrs = append(lookupErrs, werr.Error())
+				problem(werr)
 				continue
 			}
 		}
-		if st.remove || st.cache || st.foreign {
+		if st.next == nil && (st.remove || st.cache || st.foreign) {
 			left[e.Host] = ""
 		}
 		if st.next == nil && e.Backup != "" {
 			backupExists, berr := statExists(e.Backup)
 			if berr != nil {
-				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
+				problem(fmt.Errorf("inspecting backup %s: %w", e.Backup, berr))
 				continue
 			}
 			if backupExists {
 				left[e.Host] = e.Backup
 			}
-			if backupExists && !(st.foreign && !force) {
+			if backupExists && !unpriv && !(st.foreign && !force) {
 				if werr := verifyRenameDir(e.Backup); werr != nil {
-					lookupErrs = append(lookupErrs, werr.Error())
+					problem(werr)
 					continue
 				}
 				if werr := verifyRenameDir(e.Host); werr != nil {
-					lookupErrs = append(lookupErrs, werr.Error())
+					problem(werr)
 					continue
 				}
 			}
@@ -1662,7 +1697,7 @@ func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left 
 						lookupErrs = append(lookupErrs, msg)
 						continue
 					} else if uerr != nil {
-						lookupErrs = append(lookupErrs, uerr.Error())
+						problem(uerr)
 						continue
 					}
 				}
@@ -1670,16 +1705,18 @@ func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left 
 					lookupErrs = append(lookupErrs, fmt.Sprintf("%s: refusing to place backups inside arcus's own data", backupRoot(e.Host)))
 					continue
 				}
-				if dir, berr := s.checkBackupDirs(e.Host, s.Copy); dir != "" {
+				if dir, berr := s.checkBackupDirs(e.Host, checkOwner); dir != "" {
 					symlinkHits = append(symlinkHits, symlinkHit{dir, backupBucket(e.Host)})
 					continue
 				} else if berr != nil {
-					lookupErrs = append(lookupErrs, berr.Error())
+					problem(berr)
 					continue
 				}
-				if werr := verifyExistingDirForRename(backupPath(e.Host, ForeignTag)); werr != nil {
-					lookupErrs = append(lookupErrs, werr.Error())
-					continue
+				if !unpriv {
+					if werr := verifyExistingDirForRename(backupPath(e.Host, ForeignTag)); werr != nil {
+						problem(werr)
+						continue
+					}
 				}
 			}
 			foreign = append(foreign, st.loc)
@@ -1690,7 +1727,7 @@ func (s *Stacker) checkTeardown(module string, l *Ledger, above []*Ledger, left 
 		return fmt.Errorf("cannot turn off %q, nothing was changed in its %s files:\n  %s", module, s.Subdir, strings.Join(all, "\n  "))
 	}
 	if len(foreign) > 0 && !force {
-		return fmt.Errorf("%w: these paths changed since %q was turned on, nothing was changed (use -f to move them aside):\n  %s",
+		return fmt.Errorf("%w: these paths changed since %q was turned on (use -f with 'off', 'apply' or 'rollback' to move them aside):\n  %s",
 			ErrForeign, module, strings.Join(foreign, "\n  "))
 	}
 	return nil
@@ -1712,7 +1749,7 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		return err
 	}
 	l, above := stack[pos], stack[pos+1:]
-	if err := s.checkTeardown(module, l, above, leftovers{}, force); err != nil {
+	if err := s.checkTeardown(module, l, above, leftovers{}, force, false); err != nil {
 		return err
 	}
 

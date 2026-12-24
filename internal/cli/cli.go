@@ -51,8 +51,8 @@ const usage = `usage: arcus <command> [flags] [arguments]
 Flags (before arguments, or anywhere for on and off):
   -y                       don't ask for confirmation
   -n                       only show the plan
-  -f                       off: also turn off modules that require it; off, apply: move
-                        files edited since deployment aside to <dir>/.arcus/<file>/foreign
+  -f                       off: also turn off modules that require it; off, apply, rollback:
+                        move files edited since deployment aside to <dir>/.arcus/<file>/foreign
   --json                   machine-readable output (status; apply/on/off/rollback with -n)
   --probe-sudo             status: check passwordless sudo for root stages
   --plan-hash <sha256>     refuse execution if the live plan differs from the reviewed JSON plan

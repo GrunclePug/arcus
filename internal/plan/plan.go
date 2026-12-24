@@ -1573,7 +1573,7 @@ func CheckBatch(h Half, steps []Step, rebuild []string) error {
 		}
 		for _, n := range s.Names {
 			if _, ok := h.Incoming[n]; !ok {
-				return fmt.Errorf("own build %s has no package to install; nothing was done, run the command again", n)
+				return fmt.Errorf("own build %s has no package to install; this batch was not installed, run the command again", n)
 			}
 		}
 	}

@@ -535,7 +535,7 @@ func (a *app) cmdStatus(args []string) error {
 			out.Plan.Error = ierr.Error()
 		} else {
 			var notes []string
-			steps, perr := a.plan(in, func(n string) { notes = append(notes, n) })
+			steps, perr := a.plan(in, false, func(n string) { notes = append(notes, n) })
 			if perr != nil {
 				out.Plan.Error = perr.Error()
 			} else {

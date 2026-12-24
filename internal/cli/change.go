@@ -308,7 +308,7 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		return err
 	}
 	var notes []string
-	steps, err := a.plan(in, func(n string) { notes = append(notes, n) })
+	steps, err := a.plan(in, o.force, func(n string) { notes = append(notes, n) })
 	if err != nil {
 		return err
 	}
@@ -988,13 +988,14 @@ func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 }
 
 // plan computes the steps of both halves. The system half is read without a
-// lock; root re-plans under the exclusive system lock before acting. note, if
-// not nil, receives what the user plan leaves alone that is worth saying,
-// as plan.Half.Note describes.
-func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
-	sh := a.systemHalf()
+// lock; root re-plans under the exclusive system lock before acting. It refuses
+// if a layer can't go off, which files edited since only do without force. note,
+// if not nil, receives what the user plan leaves alone that is worth saying, as
+// plan.Half.Note describes.
+func (a *app) plan(in plan.Input, force bool, note func(string)) ([]plan.Step, error) {
+	uh, sh := a.userHalf(), a.systemHalf()
 
-	us, err := a.situation(in, a.userHalf())
+	us, err := a.situation(in, uh)
 	if err != nil {
 		return nil, err
 	}
@@ -1007,8 +1008,34 @@ func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Both halves at once, as -f is for both.
+	if err := errors.Join(
+		uh.layer.PreviewTeardown(layersOff(usr, us.State.Modules), us.State.Modules, force),
+		sh.layer.PreviewTeardown(layersOff(sys, sit.State.Modules), sit.State.Modules, force),
+	); err != nil {
+		return nil, err
+	}
 	steps := plan.Merge(sys, usr)
 	return plan.Local(in, sit, steps)
+}
+
+// layersOff returns the layers of stack that steps of one half take off, in
+// that order.
+func layersOff(steps []plan.Step, stack []string) []string {
+	var off []string
+	for _, s := range steps {
+		switch s.Op {
+		case plan.LayerOff:
+			off = append(off, s.Module)
+		case plan.Restack:
+			for _, name := range slices.Backward(stack[max(slices.Index(stack, s.Module), 0):]) {
+				if !slices.Contains(off, name) {
+					off = append(off, name)
+				}
+			}
+		}
+	}
+	return off
 }
 
 // missingHostPackagesNote returns a compact one-line note when a module lists
@@ -1180,9 +1207,17 @@ func describe(s plan.Step) string {
 }
 
 // execute runs the steps stage by stage: user stages in this process, root
-// stages through one sudo call each.
+// stages through one sudo call each. An error names the stages before it, whose
+// changes stay.
 func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 	uh := a.userHalf()
+	var done []string
+	failed := func(stage plan.Stage, err error) error {
+		if len(done) == 0 {
+			return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+		}
+		return fmt.Errorf("%s steps failed (already done: %s): %w", stage.Name(), strings.Join(done, ", "), err)
+	}
 	for _, group := range plan.ByStage(steps) {
 		if err := a.ctx.Err(); err != nil {
 			return fmt.Errorf("interrupted before %s steps: %w", group[0].Stage.Name(), err)
@@ -1204,8 +1239,9 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
 			args = append(args, in.Desired...)
 			if err := a.sudo(args); err != nil {
-				return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+				return failed(stage, err)
 			}
+			done = append(done, stage.Name())
 			continue
 		}
 
@@ -1223,15 +1259,20 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		if o.nonInteractive {
 			r.Stdin = nil
 		}
-		if err := a.runSteps(uh, st, group, in, r, o.force); err != nil {
-			return fmt.Errorf("%s steps failed: %w", stage.Name(), err)
+		// Files may have changed since the plan checked them.
+		if err := uh.layer.CheckTeardown(layersOff(group, st.Modules), st.Modules, o.force); err != nil {
+			return failed(stage, err)
 		}
+		if err := a.runSteps(uh, st, group, in, r, o.force); err != nil {
+			return failed(stage, err)
+		}
+		done = append(done, stage.Name())
 	}
 	return nil
 }
 
 // runSteps carries out the steps of one stage in one half, saving the state
-// after every change.
+// after every change. CheckTeardown must have passed the layers they take off.
 func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Input, r *system.Runner, force bool) error {
 	save := func() error { return st.Save(h.statePath()) }
 	off := func(name string) error {
@@ -1277,9 +1318,6 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return fmt.Errorf("module %q has no %s layer to redeploy", s.Module, h.name)
 			}
 			upper := slices.Clone(st.Modules[pos:])
-			if err := h.layer.CheckTeardown(s.Module, st.Modules, force); err != nil {
-				return err
-			}
 			if err := h.layer.Hold(); err != nil {
 				return err
 			}

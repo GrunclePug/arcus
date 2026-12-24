@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/grunclepug/arcus/internal/layer"
+	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/state"
 )
 
@@ -322,4 +325,215 @@ func TestRestackChecksEveryLayerFirst(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A file edited since it was deployed stops every command that would remove it
+// before anything changes and before it asks, whichever half it's in.
+func TestEditedFileRefusesInThePlan(t *testing.T) {
+	const manifest = "[units]\nuser = [\"half.service\"]\nsystem = [\"half.service\"]\n"
+	const unit, conf, rc = "home/u/.config/systemd/user/half.service", "etc/half.conf", "home/u/.halfrc"
+	files := map[string]string{
+		"home/.config/systemd/user/half.service": "[Install]\nWantedBy=default.target\n",
+		"home/.halfrc":                           "rc",
+		"system/etc/half.conf":                   "conf",
+		"system/etc/other.conf":                  "other",
+	}
+	for _, edited := range [][]string{{unit}, {rc}, {conf}, {unit, conf}} {
+		for _, tc := range []struct {
+			name    string
+			prepare func(e *env)
+			args    []string
+			force   []string // what gets past it
+		}{
+			{"off", nil, []string{"off", "half"}, []string{"off", "-y", "-f", "half"}},
+			{"apply without it", func(e *env) {
+				must(e.t, os.WriteFile(e.hostPath(), []byte("modules = [\"above\"]\n"), 0o644))
+			}, []string{"apply"}, []string{"apply", "-y", "-f"}},
+			{"apply redeploys it", func(e *env) {
+				e.module("half", manifest, map[string]string{"home/.new": "new", "system/etc/new.conf": "new"})
+			}, []string{"apply"}, []string{"apply", "-y", "-f"}},
+			{"on swaps it out", func(e *env) {
+				e.module("rival", "conflicts = [\"half\"]\n", map[string]string{"home/.rival": "rival"})
+			}, []string{"on", "rival"}, []string{"off", "-y", "-f", "half"}},
+		} {
+			t.Run(tc.name+", "+strings.Join(edited, " and "), func(t *testing.T) {
+				e := newEnv(t)
+				e.module("half", manifest, files)
+				e.module("above", "", map[string]string{"home/.above": "above", "system/etc/half.conf": "above's"})
+				must(t, e.run("on", "-y", "half"))
+				must(t, e.run("on", "-y", "above"))
+				// Another layer is above, so half's own half.conf is below it.
+				at := func(rel string) string {
+					if rel == conf {
+						rel = "etc/.arcus/half.conf/half"
+					}
+					return filepath.Join(e.root, rel)
+				}
+				for _, rel := range edited {
+					must(t, os.Remove(at(rel)))
+					must(t, os.WriteFile(at(rel), []byte("mine"), 0o644))
+				}
+				if tc.prepare != nil {
+					tc.prepare(e)
+				}
+				before, hostFile, sudos := e.snapshot(), e.read("home/u/.local/state/arcus/host.toml"), e.sudos
+
+				for _, how := range []string{"", "-n", "-y"} {
+					args := slices.Clone(tc.args)
+					if how != "" {
+						args = slices.Insert(args, 1, how)
+					}
+					e.out.Reset()
+					err := e.app("y\n").run(args)
+					if !errors.Is(err, layer.ErrForeign) {
+						t.Fatalf("%v = %v, want a refusal", args, err)
+					}
+					for _, rel := range edited {
+						if !strings.Contains(err.Error(), at(rel)) {
+							t.Errorf("%v = %v, want it to name %s", args, err, at(rel))
+						}
+					}
+					if strings.Contains(e.out.String(), "Proceed?") {
+						t.Errorf("%v asked first:\n%s", args, e.out.String())
+					}
+				}
+				assertSame(t, before, e.snapshot())
+				if got := e.read("home/u/.local/state/arcus/host.toml"); got != hostFile || e.sudos != sudos {
+					t.Errorf("host file = %q, want %q; %d sudo calls", got, hostFile, e.sudos-sudos)
+				}
+				contains(t, e.sys.Units(true), "half.service")
+				contains(t, e.sys.Units(false), "half.service")
+
+				must(t, e.run(tc.force...))
+				for _, rel := range edited {
+					aside := filepath.Join(filepath.Dir(rel), ".arcus", filepath.Base(rel), "foreign")
+					if got := e.read(aside); got != "mine" {
+						t.Errorf("%s = %q, want the edited file", aside, got)
+					}
+				}
+				if got := e.read(conf); got != "above's" {
+					t.Errorf("%s = %q, want the layer above untouched", conf, got)
+				}
+				if tc.name == "on swaps it out" {
+					must(t, e.run("on", "-y", "rival"))
+				}
+				must(t, e.run("doctor"))
+				e.nothingToDo()
+			})
+		}
+	}
+}
+
+// Only the layers that go off are checked.
+func TestEditedFileOfALayerThatStays(t *testing.T) {
+	e := newEnv(t)
+	for _, m := range []string{"a", "b"} {
+		e.module(m, "", map[string]string{"home/." + m: m, "system/etc/" + m + ".conf": m})
+		must(t, e.run("on", "-y", m))
+	}
+	must(t, os.Remove(filepath.Join(e.home, ".a")))
+	must(t, os.WriteFile(filepath.Join(e.home, ".a"), []byte("mine"), 0o644))
+	must(t, os.WriteFile(filepath.Join(e.root, "etc/a.conf"), []byte("mine"), 0o644))
+
+	e.module("b", "", map[string]string{"home/.new": "b", "system/etc/new.conf": "b"})
+	must(t, e.run("apply", "-y"))
+	must(t, e.run("off", "-y", "b"))
+	if rc, conf := e.read("home/u/.a"), e.read("etc/a.conf"); rc != "mine" || conf != "mine" {
+		t.Errorf(".a = %q, a.conf = %q, want the edited files", rc, conf)
+	}
+}
+
+// A file edited while the steps run stops the redeploy before any layer is off.
+func TestEditedFileDuringTheRun(t *testing.T) {
+	e := newEnv(t)
+	for _, m := range []string{"a", "b"} {
+		e.module(m, "", map[string]string{"home/." + m: m, "system/etc/" + m + ".conf": m})
+		must(t, e.run("on", "-y", m))
+	}
+	e.module("a", "", map[string]string{"home/.new": "a", "system/etc/new.conf": "a"})
+	err := e.onStage(plan.SystemSetup, nil, func() {
+		must(t, os.Remove(filepath.Join(e.home, ".a")))
+		must(t, os.WriteFile(filepath.Join(e.home, ".a"), []byte("mine"), 0o644))
+	}, "apply", "-y")
+	if !errors.Is(err, layer.ErrForeign) || !strings.Contains(err.Error(), "user setup steps failed (already done: system setup): ") {
+		t.Errorf("apply = %v, want a refusal that says what was done", err)
+	}
+	if got := e.state(false).Modules; !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("home layers = %v, want both still on", got)
+	}
+	if got := e.read("home/u/.b"); got != "b" {
+		t.Errorf(".b = %q, want it still deployed", got)
+	}
+}
+
+// What only root can read stops the first root step, and the error says which
+// steps before it have run.
+func TestEditedFileThatOnlyRootReads(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file mode bits")
+	}
+	e := newEnv(t)
+	const manifest = "groups = [\"video\"]\n[units]\nuser = [\"m.service\"]\nsystem = [\"m.service\"]\n"
+	e.module("m", manifest, map[string]string{
+		"home/.mrc": "rc", "system/etc/private/a.conf": "a", "system/etc/b.conf": "b",
+	})
+	must(t, e.run("on", "-y", "m"))
+	private := filepath.Join(e.root, "etc/private")
+	must(t, os.WriteFile(filepath.Join(private, "a.conf"), []byte("mine"), 0o644))
+	must(t, os.Chmod(private, 0))
+	t.Cleanup(func() { _ = os.Chmod(private, 0o755) })
+	run := func(args ...string) error {
+		e.out.Reset()
+		a := e.app("")
+		sudo := a.sudo
+		a.sudo = func(args []string) error {
+			must(t, os.Chmod(private, 0o755))
+			return errors.Join(sudo(args), os.Chmod(private, 0))
+		}
+		return a.run(args)
+	}
+
+	err := run("off", "-y", "m")
+	if !errors.Is(err, layer.ErrForeign) {
+		t.Fatalf("off = %v, want a refusal", err)
+	}
+	for _, want := range []string{"system teardown steps failed (already done: user teardown): ", filepath.Join(private, "a.conf")} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("off = %v, want %q in it", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "nothing was changed") {
+		t.Errorf("off = %v, but the home half is off", err)
+	}
+	if got := e.read("home/u/.mrc"); got != "<missing>" {
+		t.Errorf(".mrc = %q, want it gone", got)
+	}
+	lacks(t, e.sys.Units(true), "m.service")
+	contains(t, e.sys.Units(false), "m.service")
+	contains(t, e.sys.Groups(), "video")
+	if got := e.read("etc/b.conf"); got != "b" {
+		t.Errorf("b.conf = %q, want it still deployed", got)
+	}
+
+	// The host file still lists m, so apply puts back what went.
+	must(t, run("apply", "-y"))
+	if got := e.read("home/u/.mrc"); got != "rc" {
+		t.Errorf(".mrc = %q after apply", got)
+	}
+	contains(t, e.sys.Units(true), "m.service")
+
+	// A redeploy comes after the packages, but stops before them.
+	e.module("m", manifest+"[packages]\npacman = [\"foo\"]\n", map[string]string{"system/etc/b.conf": "new"})
+	if err := run("apply", "-y"); !errors.Is(err, layer.ErrForeign) || strings.Contains(err.Error(), "already done") {
+		t.Errorf("apply = %v, want a refusal with nothing done", err)
+	}
+	lacks(t, e.sys.Packages(), "foo")
+
+	must(t, run("off", "-y", "-f", "m"))
+	must(t, os.Chmod(private, 0o755))
+	if got := e.read("etc/private/.arcus/a.conf/foreign"); got != "mine" {
+		t.Errorf("aside = %q, want the edited file", got)
+	}
+	lacks(t, e.sys.Units(false), "m.service")
+	e.nothingToDo()
 }

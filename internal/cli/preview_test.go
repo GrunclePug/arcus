@@ -67,7 +67,7 @@ func TestPreviewProjectsDepartingLayers(t *testing.T) {
 		must(t, e.run("on", "-y", "a"))
 		e.module("b", "conflicts = [\"a\"]\n", map[string]string{"system/etc/foo/rc": "b"})
 		for _, flag := range []string{"-n", "-y"} {
-			if err := e.run("on", flag, "b"); err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+			if err := e.run("on", flag, "b"); err == nil || !strings.Contains(err.Error(), "were deployed") {
 				t.Fatalf("on %s b = %v", flag, err)
 			}
 		}
