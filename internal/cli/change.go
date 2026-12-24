@@ -285,12 +285,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		return err
 	}
 
-	// A restack interrupted in either half must be released by doctor before
-	// any layer changes; checked before planning, so plan and -n say so too.
-	for _, h := range []*half{a.systemHalf(), a.userHalf()} {
-		if err := h.layer.CheckHold(); err != nil {
-			return err
-		}
+	// Before planning, so plan and -n say so too.
+	if err := a.checkInterrupted(); err != nil {
+		return err
 	}
 
 	beforeProfiles, beforeModules := slices.Clone(f.Profiles), slices.Clone(f.Modules)
@@ -420,6 +417,17 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			return err
 		}
 		fmt.Fprintf(a.stdout, "Updated %s.\n", path)
+	}
+	return nil
+}
+
+// checkInterrupted reports a restack or rename that was interrupted in
+// either half. It must be sorted out before any layer or module changes.
+func (a *app) checkInterrupted() error {
+	for _, h := range []*half{a.systemHalf(), a.userHalf()} {
+		if err := h.layer.CheckInterrupted(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

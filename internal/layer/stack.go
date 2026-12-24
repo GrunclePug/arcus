@@ -70,9 +70,9 @@ type Stacker struct {
 	// restack left on disk is released by doctor, never by a turn-off.
 	holding bool
 
-	// crashHook, when set, runs between the individual changes of an
+	// CrashHook, when set, runs between the individual changes of an
 	// operation. Tests panic from it to simulate a crash at that point.
-	crashHook func()
+	CrashHook func()
 	// saveHook, when set, runs before a ledger is saved. Tests fail a save
 	// through it.
 	saveHook func(module string) error
@@ -99,8 +99,8 @@ func warn(format string, args ...any) {
 }
 
 func (s *Stacker) crashPoint() {
-	if s.crashHook != nil {
-		s.crashHook()
+	if s.CrashHook != nil {
+		s.CrashHook()
 	}
 }
 
@@ -1894,70 +1894,11 @@ func verifyExistingDirForRename(path string) error {
 	}
 }
 
-// sameRenamedLedger reports whether newL is the exact result of renaming oldL
-// from oldDir to newDir (an interrupted rename between saveLedger(new) and
-// removeLedger(old)).
-func (s *Stacker) sameRenamedLedger(oldL, newL *Ledger, oldDir, newDir string) bool {
-	if oldL == nil || newL == nil || len(oldL.Entries) != len(newL.Entries) || !slices.Equal(oldL.CreatedDirs, newL.CreatedDirs) {
-		return false
-	}
-	oldRoot, newRoot := filepath.Join(oldDir, s.Subdir), filepath.Join(newDir, s.Subdir)
-	for i, oe := range oldL.Entries {
-		ne := newL.Entries[i]
-		wantSrc := newRoot + strings.TrimPrefix(oe.Src, oldRoot)
-		if ne.Host != oe.Host || ne.Kind != oe.Kind || ne.Backup != oe.Backup ||
-			ne.SHA256 != oe.SHA256 || ne.Mode != oe.Mode || ne.UID != oe.UID || ne.GID != oe.GID ||
-			ne.Src != wantSrc {
-			return false
-		}
-	}
-	return true
-}
-
-// ledgerPointsUnder reports whether every entry in l has Src beneath
-// filepath.Join(dir, s.Subdir).
-func (s *Stacker) ledgerPointsUnder(l *Ledger, dir string) bool {
-	if l == nil {
-		return false
-	}
-	prefix := filepath.Join(dir, s.Subdir) + string(filepath.Separator)
-	for _, e := range l.Entries {
-		if !strings.HasPrefix(e.Src, prefix) {
-			return false
-		}
-	}
-	return true
-}
-
-// renameRecovery reports whether oldName/newName are mid-commit from an
-// interrupted Rename in this half:
-//   - removeOldOnly (Window A): new.json was saved matching old.json rewritten
-//     to newDir, before old.json was removed and state.json updated.
-//   - saveStateOnly (Window B): old.json was removed after saving new.json
-//     pointing under newDir, before state.json was updated.
-func (s *Stacker) renameRecovery(oldL, newL *Ledger, pos, newPos int, oldDir, newDir string) (removeOldOnly, saveStateOnly bool) {
-	if pos < 0 || newPos >= 0 || newL == nil || newL.Status != StatusActive {
-		return false, false
-	}
-	if oldL != nil && oldL.Status == StatusActive && s.sameRenamedLedger(oldL, newL, oldDir, newDir) {
-		return true, false
-	}
-	if oldL == nil && s.ledgerPointsUnder(newL, newDir) {
-		return false, true
-	}
-	return false, false
-}
-
 // CheckRenameLedgers verifies that renaming oldName to newName in this half
 // will not leave behind an orphan/interrupted ledger, collide with a ledger
 // already at newName, or miss an orphan/interrupted ledger referencing backups
-// of oldName. Interrupted rename commit windows (new ledger already saved
-// before old ledger removal or state save) are recognized so retrying mv
-// converges cleanly. When allowCoherentNew is true (used by mv's unprivileged
-// system preflight on a retry after the system half was already renamed), an
-// active newName ledger that is in activeStack is permitted; orphan,
-// interrupted, and missing-ledger anomalies are still refused.
-func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, activeStack []string, allowCoherentNew bool) error {
+// of oldName. It is for a rename that hasn't begun.
+func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []string) error {
 	if err := s.CheckHold(); err != nil {
 		return err
 	}
@@ -1971,28 +1912,25 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 	}
 	pos := slices.Index(activeStack, oldName)
 	newPos := slices.Index(activeStack, newName)
-	removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir)
 
-	if !removeOldOnly && !saveStateOnly {
-		switch {
-		case oldL != nil && pos < 0:
-			return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", oldName, s.Subdir, oldL.Status)
-		case oldL != nil && oldL.Status != StatusActive:
-			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, oldName, oldL.Status)
-		case oldL == nil && pos >= 0:
-			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", oldName, s.Subdir)
-		}
+	switch {
+	case oldL != nil && pos < 0:
+		return fmt.Errorf("%s has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", oldName, s.Subdir, oldL.Status)
+	case oldL != nil && oldL.Status != StatusActive:
+		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, oldName, oldL.Status)
+	case oldL == nil && pos >= 0:
+		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", oldName, s.Subdir)
+	}
 
-		switch {
-		case newL != nil && newPos < 0:
-			return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", newName, s.Subdir, newL.Status)
-		case newL != nil && newL.Status != StatusActive:
-			return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, newName, newL.Status)
-		case newL == nil && newPos >= 0:
-			return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", newName, s.Subdir)
-		case newL != nil && !allowCoherentNew:
-			return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
-		}
+	switch {
+	case newL != nil && newPos < 0:
+		return fmt.Errorf("%s already has an orphaned %s ledger (status %q); run 'arcus doctor --fix' first", newName, s.Subdir, newL.Status)
+	case newL != nil && newL.Status != StatusActive:
+		return fmt.Errorf("the %s layer of %s was interrupted (%s); run 'arcus doctor --fix' first", s.Subdir, newName, newL.Status)
+	case newL == nil && newPos >= 0:
+		return fmt.Errorf("%s is in the %s stack without a ledger; run 'arcus doctor --fix' first", newName, s.Subdir)
+	case newL != nil:
+		return fmt.Errorf("%s already has an active %s ledger; cannot rename %q onto it", newName, s.Subdir, oldName)
 	}
 
 	names, err := s.ListLedgers()
@@ -2020,7 +1958,7 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 		if !refsOld {
 			continue
 		}
-		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil || removeOldOnly {
+		if !slices.Contains(activeStack, name) || other.Status != StatusActive || oldL == nil {
 			return fmt.Errorf("%s ledger (%s) still references backups of %q; run 'arcus doctor --fix' first", name, other.Status, oldName)
 		}
 	}
@@ -2029,30 +1967,37 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName, oldDir, newDir string, ac
 
 // CheckRename verifies that renaming oldName to newName in this half has
 // consistent ledgers and won't follow a symlinked parent or hit a lookup error
-// when relinking home links or retagging other ledgers' backups.
+// when relinking home links or retagging other ledgers' backups. For a rename
+// that was interrupted it checks what is left to do.
 func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeStack []string) error {
-	if err := s.CheckRenameLedgers(oldName, newName, oldDir, newDir, activeStack, false); err != nil {
-		return err
+	_, _, err := s.planRename(oldName, newName, oldDir, newDir, activeStack)
+	return err
+}
+
+// planRename runs CheckRename's checks and returns the rename's record: the
+// one on disk (begun is true) if the rename was interrupted, else a new one.
+func (s *Stacker) planRename(oldName, newName, oldDir, newDir string, activeStack []string) (r *Renaming, begun bool, err error) {
+	if r, err = s.LoadRenaming(); err != nil {
+		return nil, false, err
 	}
-	oldL, err := s.LoadLedger(oldName)
-	if err != nil {
-		return err
-	}
-	newL, err := s.LoadLedger(newName)
-	if err != nil {
-		return err
-	}
-	pos := slices.Index(activeStack, oldName)
-	newPos := slices.Index(activeStack, newName)
-	if removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir); removeOldOnly || saveStateOnly {
-		return nil
+	switch {
+	case r == nil:
+		if err := s.CheckRenameLedgers(oldName, newName, activeStack); err != nil {
+			return nil, false, err
+		}
+		r = &Renaming{Old: oldName, New: newName, OldDir: oldDir, NewDir: newDir, Backups: map[string]string{}}
+	case r.Old != oldName || r.New != newName || r.OldDir != oldDir || r.NewDir != newDir:
+		return nil, false, s.CheckRenaming()
+	default:
+		begun = true
 	}
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
+	pos := slices.Index(activeStack, oldName)
 	if pos < 0 || stack[pos] == nil {
-		return nil
+		return r, begun, nil // no layer here, or the interrupted run already moved it
 	}
 	l, above := stack[pos], stack[pos+1:]
 
@@ -2083,6 +2028,7 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 			}
 		}
 	}
+	reserved := map[string]bool{}
 	for _, other := range stack {
 		if other == nil || other == l {
 			continue
@@ -2118,44 +2064,55 @@ func (s *Stacker) CheckRename(oldName, newName, oldDir, newDir string, activeSta
 					lookupErrs = append(lookupErrs, werr.Error())
 				}
 			}
-			if _, uerr := uniquePath(retagBackupBase(e.Host, e.Backup, newName), nil); uerr != nil {
-				lookupErrs = append(lookupErrs, uerr.Error())
+			if !begun {
+				to, uerr := uniquePath(retagBackupBase(e.Host, e.Backup, newName), reserved)
+				if uerr != nil {
+					lookupErrs = append(lookupErrs, uerr.Error())
+					continue
+				}
+				r.Backups[e.Backup], reserved[to] = to, true
+				continue
+			}
+			// Once begun, the planned path is taken only by the backup itself.
+			to, planned := r.Backups[e.Backup]
+			if !planned {
+				lookupErrs = append(lookupErrs, fmt.Sprintf("backup %s is not in the rename record %s", e.Backup, s.RenamingPath()))
+				continue
+			}
+			toExists, terr := statExists(to)
+			if terr != nil {
+				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting %s: %v", to, terr))
+			} else if toExists && backupExists {
+				lookupErrs = append(lookupErrs, fmt.Sprintf("%s is where the backup %s goes; move it away", to, e.Backup))
 			}
 		}
 	}
 	if len(symlinkHits) > 0 || len(lookupErrs) > 0 {
 		all := append(formatSymlinkGroups(symlinkHits, teardownSymlinkAdvice), dedupeStrings(lookupErrs)...)
-		return fmt.Errorf("cannot rename %q, nothing was changed in its %s files:\n  %s", oldName, s.Subdir, strings.Join(all, "\n  "))
+		what := "nothing was changed"
+		if begun {
+			what = "nothing more was changed"
+		}
+		return nil, false, fmt.Errorf("cannot rename %q, %s in its %s files:\n  %s", oldName, what, s.Subdir, strings.Join(all, "\n  "))
 	}
-	return nil
+	return r, begun, nil
 }
 
 // Rename moves a layer's ledger and live symlinks from oldName to newName
 // with module directory moving from oldDir to newDir. activeStack uses the old
-// name.
+// name. It records the rename first, and FinishRename ends it once the caller
+// has saved the new name too. Every step is one an interrupted run may have
+// done already: running it again finishes the rest.
 func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []string) error {
-	if err := s.CheckRename(oldName, newName, oldDir, newDir, activeStack); err != nil {
-		return err
-	}
-	oldL, err := s.LoadLedger(oldName)
+	r, err := s.BeginRename(oldName, newName, oldDir, newDir, activeStack)
 	if err != nil {
 		return err
-	}
-	newL, err := s.LoadLedger(newName)
-	if err != nil {
-		return err
-	}
-	pos := slices.Index(activeStack, oldName)
-	newPos := slices.Index(activeStack, newName)
-	if removeOldOnly, saveStateOnly := s.renameRecovery(oldL, newL, pos, newPos, oldDir, newDir); removeOldOnly {
-		return s.removeLedger(oldName)
-	} else if saveStateOnly {
-		return nil
 	}
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
 		return err
 	}
+	pos := slices.Index(activeStack, oldName)
 	if pos < 0 || stack[pos] == nil {
 		return nil
 	}
@@ -2174,6 +2131,7 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				if err := symlinkReplace(newSrc, st.loc); err != nil {
 					return fmt.Errorf("relinking %q: %w", st.loc, err)
 				}
+				s.crashPoint()
 			}
 		}
 		e.Src = newSrc
@@ -2191,25 +2149,24 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 			if tag, _, ok := parseBackupPath(e.Host, e.Backup); !ok || tag != oldName {
 				continue
 			}
-			fresh, err := uniquePath(retagBackupBase(e.Host, e.Backup, newName), nil)
-			if err != nil {
-				return err
-			}
+			to := r.Backups[e.Backup]
 			backupExists, err := statExists(e.Backup)
 			if err != nil {
 				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
 			}
 			if backupExists {
-				if err := renameDurable(e.Backup, fresh); err != nil {
+				if err := renameDurable(e.Backup, to); err != nil {
 					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
 				}
+				s.crashPoint()
 			}
-			e.Backup, dirty = fresh, true
+			e.Backup, dirty = to, true
 		}
 		if dirty {
 			if err := s.saveLedger(other); err != nil {
 				return err
 			}
+			s.crashPoint()
 		}
 	}
 
@@ -2217,5 +2174,10 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 	if err := s.saveLedger(l); err != nil {
 		return err
 	}
-	return s.removeLedger(oldName)
+	s.crashPoint()
+	if err := s.removeLedger(oldName); err != nil {
+		return err
+	}
+	s.crashPoint()
+	return nil
 }

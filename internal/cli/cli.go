@@ -105,6 +105,16 @@ type app struct {
 	actionTarget   string   // target module/profile or rollback ref for JSON output
 	rollbackRev    string   // full 40-char commit hash for rollback (bound into PlanDigest)
 	hostChanges    []string // structured host.toml change lines for JSON preview
+
+	// crashHook, when set, runs between the individual changes of mv, in the
+	// layers too. Tests panic from it to simulate a crash at that point.
+	crashHook func()
+}
+
+func (a *app) crashPoint() {
+	if a.crashHook != nil {
+		a.crashHook()
+	}
 }
 
 // Run runs one arcus command; version is the running arcus's.
@@ -345,6 +355,7 @@ func (a *app) dirs() map[string]string {
 
 func (a *app) userHalf() *half {
 	st := layer.NewHome(a.paths.Home, a.paths.UserState, a.dirs())
+	st.CrashHook = a.crashHook
 	st.ProtectedDirs = []string{a.paths.Config, a.paths.Cache}
 	if a.cfg != nil {
 		st.ProtectedDirs = append(st.ProtectedDirs, a.paths.ModuleDirs(a.cfg)...)
@@ -365,6 +376,7 @@ func (a *app) userHalf() *half {
 
 func (a *app) systemHalf() *half {
 	st := layer.NewSystem(a.root, a.paths.SystemState, a.dirs())
+	st.CrashHook = a.crashHook
 	st.ProtectedDirs = []string{a.paths.Machine}
 	if a.cfg != nil {
 		st.ProtectedDirs = append(st.ProtectedDirs, a.paths.ModuleDirs(a.cfg)...)

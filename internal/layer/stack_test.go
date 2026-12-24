@@ -404,7 +404,7 @@ func TestCancelledActivationRollsBack(t *testing.T) {
 					cancel()
 				} else {
 					var n int
-					sb.s.crashHook = func() {
+					sb.s.CrashHook = func() {
 						if n++; n == 3 { // after the first file is deployed
 							cancel()
 						}
@@ -428,13 +428,13 @@ type crash struct{}
 // reports whether it crashed.
 func runUntilCrash(sb *sandbox, n int, op func() error) (crashed bool, err error) {
 	count := 0
-	sb.s.crashHook = func() {
+	sb.s.CrashHook = func() {
 		if count++; count == n {
 			panic(crash{})
 		}
 	}
 	defer func() {
-		sb.s.crashHook = nil
+		sb.s.CrashHook = nil
 		if r := recover(); r != nil {
 			if _, ok := r.(crash); !ok {
 				panic(r)
@@ -1589,13 +1589,13 @@ func TestTeardownRechecksForASymlinkedParent(t *testing.T) {
 		sb.moduleFile("p", "foo/rc", "from p")
 		must(t, sb.activate("p"))
 		sync := filepath.Join(sb.root, "sync", "foo")
-		sb.s.crashHook = func() {
-			sb.s.crashHook = nil
+		sb.s.CrashHook = func() {
+			sb.s.CrashHook = nil
 			sb.moveAndLink("foo", sync)
 		}
 		before := sb.snapshot()
 		wantSymlinkRefusal(t, sb.deactivate("p", false))
-		if sb.s.crashHook != nil {
+		if sb.s.CrashHook != nil {
 			t.Fatal("the hook never ran")
 		}
 		sb.moveBack("foo", sync)
@@ -1942,7 +1942,7 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 		}
 	})
 
-	t.Run("destination ledger checks, interrupted new ledger, and allowCoherentNew", func(t *testing.T) {
+	t.Run("destination ledger checks", func(t *testing.T) {
 		sb := newSandbox(t, halves[0])
 		sb.moduleFile("old", "a", "from old")
 		sb.moduleFile("new", "b", "from new")
@@ -1956,62 +1956,23 @@ func TestCheckRenameRefusesLedgerAnomalies(t *testing.T) {
 			t.Fatalf("CheckRename onto active new ledger err = %v", err)
 		}
 
-		// Coherent active new ledger with old absent is allowed only when allowCoherentNew is true.
+		// Also with old gone: only a rename that has begun may find it there.
 		must(t, sb.deactivate("old", false))
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, false); err == nil {
-			t.Fatal("CheckRenameLedgers(allowCoherentNew=false) succeeded with active new ledger")
-		}
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err != nil {
-			t.Fatalf("CheckRenameLedgers(allowCoherentNew=true) err = %v, want nil", err)
+		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack); err == nil {
+			t.Fatal("CheckRenameLedgers succeeded with active new ledger")
 		}
 
-		// Orphan new ledger is refused even when allowCoherentNew is true.
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, nil, true); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+		// Orphan and interrupted new ledgers are refused with the repair.
+		if err := sb.s.CheckRenameLedgers("old", "new", nil); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 			t.Fatalf("CheckRenameLedgers orphan new err = %v, want doctor --fix refusal", err)
 		}
-
-		// Interrupted new ledger in activeStack is refused even when allowCoherentNew is true.
 		newL, err := sb.s.LoadLedger("new")
 		must(t, err)
 		newL.Status = StatusActivating
 		must(t, sb.s.saveLedger(newL))
-		if err := sb.s.CheckRenameLedgers("old", "new", oldDir, newDir, sb.stack, true); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
+		if err := sb.s.CheckRenameLedgers("old", "new", sb.stack); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 			t.Fatalf("CheckRenameLedgers interrupted new err = %v, want doctor --fix refusal", err)
 		}
-	})
-
-	t.Run("interrupted rename commit windows recover cleanly", func(t *testing.T) {
-		eachHalf(t, func(t *testing.T, sb *sandbox) {
-			sb.moduleFile("old", "rc", "from old")
-			must(t, sb.activate("old"))
-			oldDir := sb.s.Dirs["old"]
-			newDir := filepath.Join(filepath.Dir(oldDir), "new")
-
-			// Window A: new.json already saved matching old.json rewritten to newDir, old.json not removed yet.
-			oldL, err := sb.s.LoadLedger("old")
-			must(t, err)
-			dup := *oldL
-			dup.Module = "new"
-			dup.Entries = slices.Clone(oldL.Entries)
-			oldRoot, newRoot := filepath.Join(oldDir, sb.s.Subdir), filepath.Join(newDir, sb.s.Subdir)
-			for i := range dup.Entries {
-				dup.Entries[i].Src = newRoot + strings.TrimPrefix(dup.Entries[i].Src, oldRoot)
-			}
-			must(t, sb.s.saveLedger(&dup))
-
-			must(t, sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack))
-			must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
-			if l, err := sb.s.LoadLedger("old"); err != nil || l != nil {
-				t.Fatalf("Window A recovery left old ledger behind: %v %v", l, err)
-			}
-			if l, err := sb.s.LoadLedger("new"); err != nil || l == nil {
-				t.Fatalf("Window A recovery lost new ledger: %v %v", l, err)
-			}
-
-			// Window B: old.json already removed, activeStack still lists old, new.json points under newDir.
-			must(t, sb.s.CheckRename("old", "new", oldDir, newDir, sb.stack))
-			must(t, sb.s.Rename("old", "new", oldDir, newDir, sb.stack))
-		})
 	})
 
 	t.Run("orphan other ledger referencing old backup refused", func(t *testing.T) {

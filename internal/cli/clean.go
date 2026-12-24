@@ -34,6 +34,9 @@ func (a *app) cmdClean(args []string) (err error) {
 	defer lock.Close()
 	defer func() { a.record(err != nil) }()
 
+	if err := a.checkInterrupted(); err != nil {
+		return err
+	}
 	in, err := a.hostSelection(&o)
 	if err != nil {
 		return err
