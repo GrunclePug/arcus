@@ -34,7 +34,7 @@ The project is in early development: until 1.0, commands and file formats may st
 * Arch Linux, Debian or Ubuntu with sudo. The APT backend is tested on Debian 13, Ubuntu 24.04 and Ubuntu 26.04.
 * On Arch: yay, paru or aurlock for AUR packages and `base-devel` for own builds
 * git for the state history (without it, arcus works and records nothing)
-* To build from source: Go 1.27.4 or newer and Make
+* To build from source: Go 1.27.5 or newer and Make
 
 ### Download
 
@@ -213,6 +213,7 @@ When `~/.config/arcus` is in a git repository, as with a dotfiles repository, ea
 * `make test`: run the test suite; it never touches the real system.
 * `make fmt`: format the code.
 * `make lint`: `go vet`, staticcheck, and a check that `arcus` doesn't depend on the TUI packages.
+* `make vuln`: check the code against the Go vulnerability database with govulncheck (needs network access).
 * `make build`: build `bin/arcus` and `bin/arcus-install`.
 * `make release`: build both and write `bin/sha256sums.txt`. Pushing a `v*` tag that matches `VERSION` in `config.mk` makes CI publish them as a GitHub release.
 * `make apt-test`: run the manager in Ubuntu 24.04, Ubuntu 26.04 and Debian 13 containers (needs Docker and network access for the images and packages; set `IMAGES` to override).

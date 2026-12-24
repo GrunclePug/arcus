@@ -41,6 +41,10 @@ lint:
 		echo "lint: cmd/arcus must not depend on the TUI packages" >&2; exit 1; \
 	fi
 
+# Known vulnerabilities in what the code calls. Not in go.mod: only this uses it.
+vuln:
+	${GO} run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
 # Runs the manager in disposable Ubuntu and Debian containers. Needs Docker.
 apt-test: bin/arcus
 	IMAGES="${IMAGES}" test/apt/smoke.sh
@@ -67,4 +71,4 @@ install: bin/arcus
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/arcus
 
-.PHONY: all build release run test fmt lint apt-test vm-test vm-try clean install uninstall
+.PHONY: all build release run test fmt lint vuln apt-test vm-test vm-try clean install uninstall
