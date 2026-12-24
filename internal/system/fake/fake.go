@@ -35,8 +35,8 @@ type System struct {
 // needs to build) and pkgdepends (the package's own depends, which only
 // installing it needs). Like pacman, -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
-// -Rns refuses to remove a package that another one still needs and also
-// removes the dependencies nothing needs any more. -Rdd refuses to remove a
+// -Rns also removes the dependencies nothing else needs, then refuses if a
+// package that stays needs one that goes. Neither -Rns nor -Rdd removes a
 // package that isn't installed.
 // Every call is appended to $dir/log. If $dir/slow exists, a package
 // transaction writes $dir/started, sleeps that many seconds and writes
@@ -93,12 +93,14 @@ case $op in
       grep -qx "$p" "$dir/pkgs" || { echo "error: package '$p' was not found" >&2; exit 1; }
       by=$(while read -r q d; do [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" && printf '%s  ' "$q"; done < "$dir/requires")
       info "$p"
-      printf 'Required By     : %s\n\n' "${by:-None}"
+      reason='Explicitly installed'
+      grep -qx "$p" "$dir/deps" && reason='Installed as a dependency for another package'
+      printf 'Required By     : %s\nInstall Reason  : %s\n\n' "${by:-None}" "$reason"
     done
     exit 0 ;;
   -Si|-Qip) for p in $names; do info "$p"; echo; done; exit 0 ;;
 esac
-if [ -f "$dir/fail" ] && grep -qx "$(basename "$0")" "$dir/fail"; then exit 1; fi
+if [ -f "$dir/fail" ] && grep -qx -e "$(basename "$0")" -e "$(basename "$0") $op" "$dir/fail"; then exit 1; fi
 if [ -f "$dir/slow" ]; then touch "$dir/started"; sleep "$(cat "$dir/slow")"; fi
 if [ "$op" = -U ]; then
   for p in $names; do
@@ -123,23 +125,32 @@ case $op in
     for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
     for p in $names; do drop "$p"; done ;;
   -Rns)
-    for p in $names; do
-      while read -r q d; do
-        [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" || continue
-        case " $names " in *" $q "*) ;; *) echo "error: $q requires $p" >&2; exit 1 ;; esac
-      done < "$dir/requires"
-    done
-    removed=" $names "
-    for p in $names; do drop "$p"; done
+    for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
+    # As libalpm does: take every dependency along that isn't explicitly
+    # installed, then leave those that a package that stays needs.
+    gone=" $names "
     changed=1
     while [ -n "$changed" ]; do
       changed=
       while read -r q d; do
-        case $removed in *" $q "*) ;; *) continue ;; esac
-        grep -qx "$d" "$dir/deps" && ! required | grep -qx "$d" || continue
-        drop "$d"; removed="$removed$d "; changed=1
+        case $gone in *" $q "*) ;; *) continue ;; esac
+        case $gone in *" $d "*) continue ;; esac
+        grep -qx "$d" "$dir/deps" && grep -qx "$d" "$dir/pkgs" || continue
+        gone="$gone$d "; changed=1
       done < "$dir/requires"
-    done ;;
+    done
+    changed=1
+    while [ -n "$changed" ]; do
+      changed=
+      while read -r q d; do
+        case $gone in *" $d "*) ;; *) continue ;; esac
+        case $gone in *" $q "*) continue ;; esac
+        grep -qx "$q" "$dir/pkgs" || continue
+        case " $names " in *" $d "*) echo "error: $q requires $d" >&2; exit 1 ;; esac
+        gone=$(echo "$gone" | sed "s/ $d / /"); changed=1
+      done < "$dir/requires"
+    done
+    for p in $gone; do drop "$p"; done ;;
 esac
 if [ -f "$dir/slow" ]; then touch "$dir/done"; fi
 `
@@ -725,7 +736,8 @@ func (s *System) SetPrimaryGroup(group string) { s.set("primary", []string{group
 // Log returns every changing or querying call made so far, in order.
 func (s *System) Log() []string { return s.lines("log") }
 
-// Fail makes the named tool (pacman, yay, ...) fail its next transactions.
+// Fail makes the named tool (pacman, yay, ...) fail its next transactions, or
+// only those of one operation ("pacman -Rns").
 func (s *System) Fail(tool string) { s.set("fail", []string{tool}) }
 
 // FailDisable makes fake systemctl disable fail when invoked on any of units.

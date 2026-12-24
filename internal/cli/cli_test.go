@@ -2511,8 +2511,9 @@ func TestRemovalCascadeKeepsAdopted(t *testing.T) {
 	})
 }
 
-// AURRemove runs before Packages, so planning projects direct AUR removals out
-// of Conflicts and RequiredBy while SystemTeardown skips conflict queries.
+// AURRemove runs before Packages, so the plan counts what it removes as gone for
+// conflicts and for what still needs a package. SystemTeardown skips conflict
+// queries.
 func TestAURRemoveProjectedInPackages(t *testing.T) {
 	t.Run("conflicts and SystemTeardown skips conflict queries", func(t *testing.T) {
 		e := newEnv(t)
@@ -2551,7 +2552,7 @@ func TestAURRemoveProjectedInPackages(t *testing.T) {
 		}
 		must(t, a.run([]string{"on", "-y", "b"}))
 		for _, line := range teardownLog {
-			if line == "pacman -Qi" || strings.HasPrefix(line, "pacman -Si ") {
+			if strings.HasPrefix(line, "pacman -Si ") {
 				t.Errorf("SystemTeardown ran conflict query %q", line)
 			}
 		}

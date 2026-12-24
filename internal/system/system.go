@@ -382,6 +382,7 @@ func Unrequired() (map[string]bool, error) {
 // constraints ("foo=1.2", "bar<2").
 type Package struct {
 	Provides, Conflicts, RequiredBy []string
+	Explicit                        bool     // installed explicitly, not as a dependency
 	Depends                         []string // what it needs installed
 	// BuildDepends, only from a PKGBUILD, is what makepkg --syncdeps
 	// needs installed to build it: see SrcInfo.
@@ -411,25 +412,8 @@ func Info(op string, names ...string) (map[string]Package, error) {
 	return parseInfo(stdout.String()), nil
 }
 
-// RequiredBy returns, for each of the installed packages named, the
-// installed packages that depend on it, as pacman -Qi lists them.
-func RequiredBy(names []string) (map[string][]string, error) {
-	out := map[string][]string{}
-	if len(names) == 0 {
-		return out, nil
-	}
-	info, err := Info("-Qi", names...)
-	if err != nil {
-		return nil, err
-	}
-	for name, p := range info {
-		out[name] = p.RequiredBy
-	}
-	return out, nil
-}
-
-// parseInfo reads the Name, Provides, Conflicts With and Required By fields
-// of pacman -Qi or -Si output. A long value may go on over indented lines.
+// parseInfo reads the fields that Package has from pacman -Qi or -Si output.
+// A long value may go on over indented lines.
 func parseInfo(info string) map[string]Package {
 	out := map[string]Package{}
 	var name, field string
@@ -449,6 +433,9 @@ func parseInfo(info string) map[string]Package {
 			continue
 		}
 		p := out[name]
+		if field == "Install Reason" {
+			p.Explicit = strings.TrimSpace(value) == "Explicitly installed"
+		}
 		for _, f := range strings.Fields(value) {
 			if f == "None" {
 				continue
