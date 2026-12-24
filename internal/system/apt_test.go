@@ -228,10 +228,12 @@ func TestAptCheckKeepsIncomingDependencies(t *testing.T) {
 		"apt-mark": `test "$1" = -f && test "$*" = "-f $2 -o APT::Cmd::Pattern-Only=true auto -- library:native other:native protected:native" || exit 1
 printf 'temporary marks\n' > "$2"`,
 		"apt-get": `case "$*" in
-  *' install -- incoming:native library:native- other:native- protected:native-'|*' install -- incoming:native other:native- library:native-'|*' install -- incoming:native other:native- protected:native- library:native-')
-    printf 'The following packages have unmet dependencies:\n incoming : Depends: library\n'
+  *' install -- incoming:native recommended:native library:native- other:native- protected:native-'|\
+  *' install -- incoming:native recommended:native other:native- library:native-'|\
+  *' install -- incoming:native recommended:native other:native- protected:native- library:native-')
+    printf 'The following packages have unmet dependencies:\n recommended : Depends: library\n'
     exit 100 ;;
-  *' --auto-remove '*' install -- incoming:native')
+  *' --auto-remove '*' install -- incoming:native recommended:native')
     marks=
     for option; do
       case $option in Dir::State::extended_states=*) marks=${option#*=} ;; esac
@@ -239,11 +241,16 @@ printf 'temporary marks\n' > "$2"`,
     grep -qx 'temporary marks' "$marks" || exit 1
     printf 'Remv other [1]\nInst incoming (1)\n' ;;
   *' install -- incoming:native')
-    printf 'Inst incoming (1)\n' ;;
-  *' install -- incoming:native other:native-')
+    printf 'Inst incoming (1)\nInst recommended (1)\n%s' "$APT_TEST_RESOLVED" ;;
+  *' install -- incoming:native recommended:native other:native-')
+    if [ -n "$APT_TEST_RESOLVED" ]; then
+      printf 'The following packages have unmet dependencies:\n incoming : Conflicts: helper\n'
+      exit 100
+    fi
     printf 'Remv other [1]\nInst incoming (1)\n' ;;
+  *' install -- incoming:native recommended:native other:native- protected:native-'|\
   *' install -- incoming:native other:native- protected:native-')
-    printf 'Remv other [1]\nRemv protected [1]\nInst incoming (1)\n%s' "$APT_TEST_EXTRA" ;;
+    printf 'Remv other [1]\nRemv protected [1]\nInst incoming (1)\nInst recommended (1)\n%s' "$APT_TEST_EXTRA" ;;
   *) echo 'unexpected APT transaction' >&2; exit 1 ;;
 esac`,
 	} {
@@ -253,6 +260,7 @@ esac`,
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("APT_TEST_EXTRA", "")
+	t.Setenv("APT_TEST_RESOLVED", "")
 
 	install, remove := []string{"incoming"}, []string{"library", "other", "protected"}
 	a := Apt{}
@@ -262,6 +270,10 @@ esac`,
 	t.Setenv("APT_TEST_EXTRA", "Remv extra [1]\n")
 	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove extra") {
 		t.Fatalf("install retry with unplanned removal: %v", err)
+	}
+	t.Setenv("APT_TEST_RESOLVED", "Remv helper [1]\n")
+	if _, err := a.Check(install, remove); err == nil || !strings.Contains(err.Error(), "would also remove helper") {
+		t.Fatalf("install that conflicts with a package that stays: %v", err)
 	}
 }
 

@@ -296,7 +296,8 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 	if len(release) > 0 {
 		closure, removed, err := aptClosure(install, nil)
 		if err == nil {
-			kept, err = aptKept(release, install, func(remove []string) error {
+			// The whole closure, because recommended packages come along too.
+			kept, err = aptKept(release, aptWithout(closure, release), func(remove []string) error {
 				return checkInstall(install, closure, remove)
 			})
 		}

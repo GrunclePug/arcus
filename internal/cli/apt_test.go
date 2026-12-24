@@ -403,7 +403,7 @@ func TestAptSwapRefusesUnplannedRemoval(t *testing.T) {
 			e.sys.SetPackages("base-files", "mawk", "tool", "rival")
 			e.sys.SetMeta("mawk provides awk", "gawk provides awk", "gawk conflicts rival")
 		}},
-		{"conflict with a package that has to stay", "remove is disabled", func(e *env) {
+		{"conflict with a package that has to stay", "checking installation of gawk", func(e *env) {
 			e.sys.SetRequires("base-files mawk")
 			e.sys.SetMeta("gawk conflicts mawk")
 		}},
