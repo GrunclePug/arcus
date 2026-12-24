@@ -23,7 +23,7 @@ import (
 func TestStatusJSONOfflineAndBusy(t *testing.T) {
 	e := newEnv(t)
 	e.version = "0.20.0-test"
-	e.exe = standardArcusBin
+	e.exe = "/usr/local/bin/arcus"
 	e.history = true
 
 	// Point releases at a server that fails the test if contacted: status must stay offline.
@@ -77,6 +77,15 @@ func TestStatusJSONOfflineAndBusy(t *testing.T) {
 	}
 	if len(st.History) == 0 || st.History[0].ArcusVersion != "0.20.0-test" {
 		t.Fatalf("expected history entry with arcus version, got %+v", st.History)
+	}
+
+	// So does a packaged arcus.
+	e.exe = "/usr/bin/arcus"
+	must(t, e.run("status", "-json", "-probe-sudo"))
+	st = statusJSON{}
+	must(t, json.Unmarshal(e.out.Bytes(), &st))
+	if !st.SudoProbed || !st.SudoReady {
+		t.Fatalf("expected sudo_ready=true for a packaged arcus, got %+v", st)
 	}
 
 	// Non-standard exe path must report sudo_ready=false even if probe would succeed.

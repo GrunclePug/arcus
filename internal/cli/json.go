@@ -25,10 +25,11 @@ import (
 	"github.com/grunclepug/arcus/internal/state"
 )
 
-const (
-	jsonSchemaVersion = 1
-	standardArcusBin  = "/usr/local/bin/arcus"
-)
+const jsonSchemaVersion = 1
+
+// standardArcusBins are where a package and a standalone install put arcus:
+// the paths a sudoers rule for unattended runs names.
+var standardArcusBins = []string{"/usr/bin/arcus", "/usr/local/bin/arcus"}
 
 type hostListsJSON struct {
 	Profiles []string `json:"profiles"`
@@ -419,7 +420,7 @@ func (a *app) cmdStatus(args []string) error {
 	}
 	if o.probe {
 		out.SudoProbed = true
-		if out.Exe == standardArcusBin {
+		if slices.Contains(standardArcusBins, out.Exe) {
 			out.SudoReady = a.probeRootStage(plan.SystemTeardown) == nil
 		}
 	}
