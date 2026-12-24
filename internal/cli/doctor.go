@@ -292,6 +292,7 @@ func (a *app) doctorHostWithPlan(in plan.Input, steps []plan.Step, r *report) {
 func (a *app) doctorMachine(o *opts, r *report) {
 	if a.packages.Name() == state.Pacman {
 		a.doctorMachineModule(r)
+		a.doctorPackage(r)
 	}
 	if apt, ok := a.packages.(system.Apt); ok {
 		a.doctorAptUnfinished(apt, r)
@@ -303,6 +304,51 @@ func (a *app) doctorMachine(o *opts, r *report) {
 	a.doctorDanglingUnitLinks(r)
 	a.doctorApprovals(r)
 	a.doctorBinary(r)
+}
+
+// doctorPackage reports an arcus on PATH that hides the packaged one behind
+// it, which no upgrade of the package would reach. Without a packaged one it
+// notes that arcus belongs to no package.
+func (a *app) doctorPackage(r *report) {
+	var hiding []string
+	for _, dir := range filepath.SplitList(a.getenv("PATH")) {
+		path := filepath.Join(dir, "arcus")
+		if slices.Contains(hiding, path) {
+			continue // PATH lists the directory twice
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		pkg, err := packageOf(path)
+		if err != nil {
+			r.problem("finding the package of %s: %v", path, err)
+			return
+		}
+		if pkg == "" {
+			hiding = append(hiding, path)
+			continue
+		}
+		if len(hiding) > 0 {
+			r.problem("%s belongs to no package and hides %s, from the package %s", strings.Join(hiding, " "), path, pkg)
+			fmt.Fprintf(r.w, "    → sudo rm %s\n", strings.Join(hiding, " "))
+		}
+		return
+	}
+	if exe, err := a.binaryPath(); err == nil {
+		if pkg, err := packageOf(exe); err == nil && pkg == "" {
+			r.note("arcus belongs to no package; installed from the AUR as arcus-bin, your AUR helper upgrades it")
+		}
+	}
+}
+
+// packageOf returns the package that owns what path leads to, or "" when
+// none does.
+func packageOf(path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return system.Owner(real)
 }
 
 // doctorBinary notes when the running arcus binary or its parent directory is
@@ -319,7 +365,7 @@ func (a *app) doctorBinary(r *report) {
 		exe = real
 	}
 	if syscall.Access(exe, accessW) == nil || syscall.Access(filepath.Dir(exe), accessW) == nil {
-		r.note("arcus binary %s (or its directory) is writable by the current user; install it root-owned in /usr/local/bin", exe)
+		r.note("arcus binary %s (or its directory) is writable by the current user; install it root-owned", exe)
 	}
 }
 

@@ -190,6 +190,76 @@ func TestDoctorVersion(t *testing.T) {
 	}
 }
 
+// On Arch, doctor flags every arcus that comes before the packaged one on
+// PATH, and leaves a packaged one's upgrades to the AUR helper.
+func TestDoctorPackage(t *testing.T) {
+	const newer, unpackaged = "arcus 0.2.0 is out", "arcus belongs to no package"
+	for _, tt := range []struct {
+		name, id     string
+		path         string // the PATH directories, below the root
+		running      string
+		want, wantNo []string
+		problem      bool
+	}{
+		{name: "packaged", id: "arch", path: "usr/bin", running: "usr/bin",
+			wantNo: []string{newer, unpackaged, "hides"}},
+		{name: "standalone", id: "arch", path: "usr/local/bin", running: "usr/local/bin",
+			want: []string{newer, unpackaged}, wantNo: []string{"hides"}},
+		{name: "hidden", id: "arch", path: "opt:usr/local/bin:opt:usr/bin", running: "usr/local/bin", problem: true,
+			want: []string{newer, "opt/arcus ROOT/usr/local/bin/arcus belongs to no package and hides ROOT/usr/bin/arcus, from the package arcus-bin", "→ sudo rm ROOT/opt/arcus ROOT/usr/local/bin/arcus"}},
+		{name: "hidden, packaged one running", id: "arch", path: "usr/local/bin:usr/bin", running: "usr/bin", problem: true,
+			want: []string{"→ sudo rm ROOT/usr/local/bin/arcus\n"}, wantNo: []string{newer}},
+		{name: "packaged first", id: "arch", path: "usr/bin:usr/local/bin", running: "usr/bin",
+			wantNo: []string{newer, unpackaged, "hides"}},
+		{name: "link to the packaged one first", id: "arch", path: "links:usr/bin", running: "usr/bin",
+			wantNo: []string{newer, unpackaged, "hides"}},
+		{name: "Debian", id: "debian", path: "usr/local/bin:usr/bin", running: "usr/local/bin",
+			want: []string{newer}, wantNo: []string{unpackaged, "hides"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := updateEnv(t, "0.1.0", releaseServer(t, "v0.2.0", "new", ""))
+			e.module("a", "", nil)
+			must(t, os.WriteFile(filepath.Join(e.root, "etc/os-release"), []byte("ID="+tt.id+"\n"), 0o644))
+			for _, dir := range []string{"usr/bin", "opt", "links"} {
+				must(t, os.MkdirAll(filepath.Join(e.root, dir), 0o755))
+			}
+			packaged := filepath.Join(e.root, "usr/bin/arcus")
+			must(t, os.WriteFile(packaged, []byte("old"), 0o755))
+			must(t, os.WriteFile(filepath.Join(e.root, "opt/arcus"), []byte("old"), 0o755))
+			must(t, os.Symlink(packaged, filepath.Join(e.root, "links/arcus")))
+			e.sys.SetOwners(packaged + " arcus-bin")
+			must(t, e.run("on", "-y", "a"))
+
+			// The fakes come first; the machine's own arcus, if any, last.
+			dirs := strings.Split(tt.path, ":")
+			for i, dir := range dirs {
+				dirs[i] = filepath.Join(e.root, dir)
+			}
+			fakes, rest, _ := strings.Cut(os.Getenv("PATH"), ":")
+			t.Setenv("PATH", strings.Join(append(append([]string{fakes}, dirs...), rest), ":"))
+			e.exe = filepath.Join(e.root, tt.running, "arcus")
+
+			if err := e.run("doctor"); (err != nil) != tt.problem {
+				t.Fatalf("doctor = %v, want a problem: %v\n%s", err, tt.problem, e.out.String())
+			}
+			out := strings.ReplaceAll(e.out.String(), e.root, "ROOT")
+			for _, want := range tt.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("doctor lacks %q:\n%s", want, out)
+				}
+			}
+			for _, no := range tt.wantNo {
+				if strings.Contains(out, no) {
+					t.Errorf("doctor says %q:\n%s", no, out)
+				}
+			}
+			if tt.id != "arch" && strings.Contains(strings.Join(e.sys.Log(), "\n"), "pacman") {
+				t.Errorf("asked pacman on %s: %q", tt.id, e.sys.Log())
+			}
+		})
+	}
+}
+
 func TestUpdateHardening(t *testing.T) {
 	t.Run("rejects redirect to non-HTTPS URL", func(t *testing.T) {
 		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -189,13 +189,22 @@ func (a *app) installUpdate(hash, file string) error {
 }
 
 // doctorVersion notes a newer release. It says nothing when GitHub can't be
-// reached or arcus isn't a release build.
+// reached, arcus isn't a release build or a pacman package brought it.
 func (a *app) doctorVersion(r *report) {
 	if a.releases == "" {
 		return
 	}
 	if _, ok := selfupdate.ParseVersion(a.version); !ok {
 		return
+	}
+	if a.packages.Name() == state.Pacman {
+		exe, err := a.binaryPath()
+		if err != nil {
+			return
+		}
+		if pkg, err := packageOf(exe); err != nil || pkg != "" {
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
 	defer cancel()
