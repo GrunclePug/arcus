@@ -32,7 +32,7 @@ type Stage int
 
 const (
 	UserTeardown   Stage = iota + 1 // user units disabled, home layers off
-	SystemTeardown                  // groups left, system units disabled, system layers off, adopted packages marked explicit
+	SystemTeardown                  // groups left, system units disabled, system layers off, packages marked explicit
 	AURRemove                       // AUR packages removed
 	Packages                        // pacman packages and own builds removed, pacman packages installed
 	Build                           // own builds of one batch made from their recipes (makepkg, as the user)
@@ -97,6 +97,7 @@ const (
 	MarkAdopted = "mark-adopted"
 
 	// arcus clean: install reasons follow the modules, the rest is removed.
+	// Before a removal, MarkExplicit keeps listed packages from going along.
 	MarkExplicit   = "mark-explicit"
 	MarkDeps       = "mark-deps"
 	RemoveUnlisted = "remove-unlisted"
@@ -297,10 +298,7 @@ type Half struct {
 	State     *state.State
 	Layer     *layer.Stacker
 	Installed map[string]bool // installed packages
-	// RequiredBy lists, for the installed packages this half owns, the
-	// installed packages that depend on each.
-	RequiredBy map[string][]string
-	Units      map[string]bool // enabled units of this half
+	Units     map[string]bool // enabled units of this half
 	// UnitAlso lists, for each desired unit, the concrete units its [Install]
 	// Also= reaches when enabled (excluding itself).
 	UnitAlso map[string][]string
@@ -326,15 +324,16 @@ type Half struct {
 	// want to know about: an AppImage that changed since arcus installed it.
 	Note func(string)
 
-	// Conflicts checks need these, when the half installs packages: every
-	// installed package (Packages), and the packages to install (Incoming).
-	// An own build not built yet may be missing from Incoming in the root
-	// process; it is only installed in a later root stage, after the build.
+	// Packages is every installed package, when packages are removed (what
+	// needs them, and what goes along) or installed (what conflicts).
+	// Incoming is the packages to install, for the conflicts. An own build
+	// not built yet may be missing from it in the root process; it is only
+	// installed in a later root stage, after the build.
 	Packages, Incoming map[string]system.Package
 
-	// Marking the packages taken over needs these, in the system half: the
-	// user half's state, for the AUR packages it takes over, and the
-	// packages installed explicitly. Each is nil when it can't matter.
+	// The system half also needs the user half's state on Arch, for the AUR
+	// packages it takes over or removes, and to mark the packages taken over
+	// the ones installed explicitly, which is nil when it can't matter.
 	User     *state.State
 	Explicit map[string]bool
 }
@@ -358,9 +357,14 @@ func System(in Input, h Half) ([]Step, error) {
 		return nil, err
 	}
 	steps = append(steps, layers.off...)
-	if names := slices.DeleteFunc(Adopted(in, h), func(n string) bool { return h.Explicit[n] }); len(names) > 0 {
+	adopted := Adopted(in, h)
+	if names := slices.DeleteFunc(slices.Clone(adopted), func(n string) bool { return h.Explicit[n] }); len(names) > 0 {
 		steps = append(steps, Step{Stage: SystemTeardown, Op: MarkAdopted, Names: names})
 	}
+	if names := slices.DeleteFunc(atRisk(in, h), func(n string) bool { return slices.Contains(adopted, n) }); len(names) > 0 {
+		steps = append(steps, Step{Stage: SystemTeardown, Op: MarkExplicit, Names: names})
+	}
+	h = afterAURRemove(in, h)
 	steps = append(steps, packageRemovals(in, h, Packages, kind, state.Local)...)
 	steps = append(steps, additions(in, h.State, Install, Packages, kind, h.Installed)...)
 	local, err := localInstalls(in, h)
@@ -981,9 +985,9 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 
 // packageRemovals plans the removal of the packages of kinds that
 // reconciling releases, one step per kind; one transaction carries them all
-// out. Those that an installed package outside the removal still needs stay,
-// marked as dependencies, so pacman removes them with the last package that
-// needs them; removing them would fail the whole transaction.
+// out. Those that a package which stays still needs stay too, marked as
+// dependencies, so pacman removes them with the last package that needs
+// them; removing them would fail the whole transaction.
 func packageRemovals(in Input, h Half, stage Stage, kinds ...string) []Step {
 	var steps []Step
 	var released []string
@@ -1000,16 +1004,22 @@ func packageRemovals(in Input, h Half, stage Stage, kinds ...string) []Step {
 			released = append(released, s.Names...)
 		}
 	}
-	needed := Needed(released, h.RequiredBy)
+	gone := cascade(released, h.Packages, in.Listed())
+	along := slices.DeleteFunc(slices.Sorted(maps.Keys(gone)), func(n string) bool { return slices.Contains(released, n) })
 	for i := range steps {
 		s := &steps[i]
 		for _, n := range s.Names {
-			if slices.Contains(needed, n) {
+			if !gone[n] {
+				by := slices.DeleteFunc(slices.Clone(h.Packages[n].RequiredBy), func(b string) bool { return gone[b] })
 				s.Kept = append(s.Kept, n)
-				s.Changes = append(s.Changes, fmt.Sprintf("= %s: needed by %s", n, strings.Join(h.RequiredBy[n], " ")))
+				s.Changes = append(s.Changes, fmt.Sprintf("= %s: needed by %s", n, strings.Join(by, " ")))
 			}
 		}
-		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return slices.Contains(needed, n) })
+		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return !gone[n] })
+		if len(s.Names) > 0 && len(along) > 0 {
+			s.Changes = append(s.Changes, "- with the dependencies nothing else needs: "+strings.Join(along, " "))
+			along = nil // once for the transaction
+		}
 		if s.Op != RemoveLocal {
 			continue
 		}
@@ -1024,25 +1034,81 @@ func packageRemovals(in Input, h Half, stage Stage, kinds ...string) []Step {
 	return steps
 }
 
-// Needed returns the packages of remove that an installed package needs
-// which isn't being removed, directly or through another needed one.
-func Needed(remove []string, requiredBy map[string][]string) []string {
-	needed := map[string]bool{}
-	for changed := true; changed; {
-		changed = false
-		for _, n := range remove {
-			if needed[n] {
-				continue
-			}
-			for _, by := range requiredBy[n] {
-				if !slices.Contains(remove, by) || needed[by] {
-					needed[n], changed = true, true
-					break
-				}
+// cascade returns what goes when arcus removes packages: those of them that
+// no package which stays needs, and like pacman -Rns the dependencies, not
+// installed explicitly, that nothing else needs. None of keep goes along.
+func cascade(remove []string, installed map[string]system.Package, keep map[string]bool) map[string]bool {
+	needs := map[string][]string{}
+	for n, p := range installed {
+		for _, by := range p.RequiredBy {
+			needs[by] = append(needs[by], n)
+		}
+	}
+	gone := map[string]bool{}
+	for _, n := range remove {
+		gone[n] = true
+	}
+	for queue := slices.Clone(remove); len(queue) > 0; queue = queue[1:] {
+		for _, n := range needs[queue[0]] {
+			if !gone[n] && !keep[n] && !installed[n].Explicit {
+				gone[n] = true
+				queue = append(queue, n)
 			}
 		}
 	}
-	return slices.DeleteFunc(slices.Clone(remove), func(n string) bool { return !needed[n] })
+	for changed := true; changed; {
+		changed = false
+		for n := range gone {
+			if slices.ContainsFunc(installed[n].RequiredBy, func(by string) bool { return !gone[by] }) {
+				delete(gone, n)
+				changed = true
+			}
+		}
+	}
+	return gone
+}
+
+// atRisk returns the listed and protected packages that are marked as
+// dependencies and would go along with the packages that both halves remove.
+func atRisk(in Input, h Half) []string {
+	var released []string
+	if h.User != nil {
+		released = in.Removals(h.User, state.AUR, h.Installed)
+	}
+	for _, kind := range []string{in.RepositoryKind(), state.Local} {
+		released = append(released, in.Removals(h.State, kind, h.Installed)...)
+	}
+	gone, listed := cascade(released, h.Packages, nil), in.Listed()
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(gone)), func(n string) bool { return !listed[n] })
+}
+
+// afterAURRemove returns the system half as the AURRemove stage leaves it. In
+// the root process that stage has run by the time this matters.
+func afterAURRemove(in Input, h Half) Half {
+	if h.User == nil {
+		return h
+	}
+	released := in.Removals(h.User, state.AUR, h.Installed)
+	if len(released) == 0 {
+		return h
+	}
+	gone := cascade(released, h.Packages, in.Listed())
+	installed, packages := map[string]bool{}, map[string]system.Package{}
+	for n := range h.Installed {
+		if !gone[n] {
+			installed[n] = true
+		}
+	}
+	for n, p := range h.Packages {
+		if gone[n] {
+			continue
+		}
+		p.RequiredBy = slices.DeleteFunc(slices.Clone(p.RequiredBy), func(by string) bool { return gone[by] })
+		p.Explicit = p.Explicit && !slices.Contains(released, n) // kept as a dependency
+		packages[n] = p
+	}
+	h.Installed, h.Packages = installed, packages
+	return h
 }
 
 // Conflicts adds, before the packages a root stage installs, the removal of
@@ -1112,7 +1178,11 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 				}
 				names = append(names, q)
 				line := fmt.Sprintf("x %s: conflicts with %s", q, t)
-				if by := h.Packages[q].RequiredBy; len(by) > 0 {
+				by := slices.DeleteFunc(slices.Clone(h.Packages[q].RequiredBy), func(n string) bool {
+					_, ok := h.Packages[n]
+					return !ok // an earlier stage removes it
+				})
+				if len(by) > 0 {
 					line += neededBy + strings.Join(by, " ")
 				}
 				changes = append(changes, line)
@@ -1303,10 +1373,11 @@ func nextBatch(pending []Step, incoming, installed map[string]system.Package) ([
 //
 // It doesn't cover everything a batch boundary can break: a removal in a
 // later batch can break an own build installed in an earlier one, a build
-// can miss a package an earlier batch removed, two consumers that block
-// each other's satisfier, or two builds that need each other, can be
-// refused although another order works, and a versioned dependency waits
-// for a pending provider even when the installed one would do.
+// can miss a package an earlier batch removed or a removal before it took
+// along, two consumers that block each other's satisfier, or two builds
+// that need each other, can be refused although another order works, and a
+// versioned dependency waits for a pending provider even when the
+// installed one would do.
 func localNeeds(steps []Step, incoming, installed map[string]system.Package) map[string][]need {
 	pending := map[string]bool{}
 	for _, s := range steps {

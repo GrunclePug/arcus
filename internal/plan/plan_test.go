@@ -504,23 +504,46 @@ func TestOwnBuilds(t *testing.T) {
 	}
 }
 
-func TestNeeded(t *testing.T) {
-	tests := []struct {
-		remove     []string
-		requiredBy map[string][]string
-		want       []string
+// What stays installed decides what goes with the packages to remove, as with
+// pacman -Rns: "a b" means that a needs b.
+func TestCascade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		remove   []string
+		requires []string
+		explicit []string
+		keep     []string
+		want     []string
 	}{
-		{[]string{"a", "b"}, nil, []string{}},
-		{[]string{"a", "b"}, map[string][]string{"a": {"steam"}}, []string{"a"}},
-		// b needs a, and both go: nothing outside needs either.
-		{[]string{"a", "b"}, map[string][]string{"a": {"b"}}, []string{}},
-		// steam needs b, which needs a: both stay.
-		{[]string{"a", "b"}, map[string][]string{"a": {"b"}, "b": {"steam"}}, []string{"a", "b"}},
-	}
-	for _, tt := range tests {
-		if got := Needed(tt.remove, tt.requiredBy); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("Needed(%v, %v) = %v, want %v", tt.remove, tt.requiredBy, got, tt.want)
-		}
+		{"nothing needs them", []string{"a", "b"}, nil, nil, nil, []string{"a", "b"}},
+		{"needed by one that stays", []string{"a", "b"}, []string{"steam a"}, nil, nil, []string{"b"}},
+		{"needed by one that goes", []string{"a", "b"}, []string{"b a"}, nil, nil, []string{"a", "b"}},
+		{"needed through one that stays", []string{"a", "b"}, []string{"b a", "steam b"}, nil, nil, nil},
+		{"dependency", []string{"a"}, []string{"a x", "x y"}, nil, nil, []string{"a", "x", "y"}},
+		{"explicit dependency", []string{"a"}, []string{"a x", "x y"}, []string{"x"}, nil, []string{"a"}},
+		{"kept dependency", []string{"a"}, []string{"a x", "x y"}, nil, []string{"x"}, []string{"a"}},
+		{"dependency needed elsewhere", []string{"a"}, []string{"a x", "x y", "steam y"}, nil, nil, []string{"a", "x"}},
+		{"needed by a dependency that goes along", []string{"a", "b"}, []string{"a x", "x b"}, []string{"b"}, nil, []string{"a", "b", "x"}},
+		{"needed by a dependency that stays", []string{"a", "b"}, []string{"a x", "x b", "steam x"}, nil, nil, []string{"a"}},
+		{"dependencies that need each other", []string{"a"}, []string{"a x", "x y", "y x"}, nil, nil, []string{"a", "x", "y"}},
+		{"orphan of something else", []string{"a"}, []string{"y x"}, nil, nil, []string{"a"}},
+		{"dependency of one that stays", []string{"a", "b"}, []string{"steam a", "a x"}, nil, nil, []string{"b"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			installed := map[string]system.Package{}
+			for _, n := range []string{"a", "b", "x", "y", "steam"} {
+				installed[n] = system.Package{Explicit: n == "steam" || slices.Contains(tt.explicit, n)}
+			}
+			for _, r := range tt.requires {
+				by, n, _ := strings.Cut(r, " ")
+				p := installed[n]
+				p.RequiredBy = append(p.RequiredBy, by)
+				installed[n] = p
+			}
+			if got := slices.Sorted(maps.Keys(cascade(tt.remove, installed, set(tt.keep...)))); !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

@@ -270,9 +270,6 @@ func (a *app) execRootStage(args []string) error {
 		}
 		defer os.RemoveAll(stageDir)
 	}
-	// Root never projects unexecuted AUR removals: SystemTeardown only inspects
-	// Adopted (packages being taken over or moving to/from local, all disjoint
-	// from AURRemove), and later stages verify the live system.
 	sit, steps, err := a.systemPlan(in, h, stage, batch, nil)
 	if err != nil {
 		return err

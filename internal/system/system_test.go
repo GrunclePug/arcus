@@ -128,16 +128,18 @@ Required By     : steam  arandr
                   autorandr
 Optional For    : None
 Conflicts With  : None
+Install Reason  : Installed as a dependency for another package
 
 Name            : waylock-arcus
 Provides        : waylock
 Conflicts With  : waylock  swaylock<2
 Required By     : None
+Install Reason  : Explicitly installed
 `
 	got := parseInfo(info)
 	want := map[string]Package{
 		"xorg-xrandr":   {Provides: []string{"xrandr=1.5.3"}, RequiredBy: []string{"steam", "arandr", "autorandr"}},
-		"waylock-arcus": {Provides: []string{"waylock"}, Conflicts: []string{"waylock", "swaylock<2"}},
+		"waylock-arcus": {Provides: []string{"waylock"}, Conflicts: []string{"waylock", "swaylock<2"}, Explicit: true},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("parseInfo = %v, want %v", got, want)
