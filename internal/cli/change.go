@@ -1279,9 +1279,11 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			return err
 		}
 		s := steps[i]
-		// Consecutive steps of one operation run together.
+		// Consecutive steps of one operation run together, and so do the
+		// removals of repository packages and own builds: either can need
+		// the other, and pacman refuses to remove what a package still needs.
 		j := i + 1
-		for j < len(steps) && steps[j].Op == s.Op {
+		for j < len(steps) && (steps[j].Op == s.Op || s.Op == plan.Remove && steps[j].Op == plan.RemoveLocal) {
 			j++
 		}
 
@@ -1580,34 +1582,26 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	return errors.Join(runErr, save())
 }
 
-// remove uninstalls, disables or leaves what reconciling ownership releases.
-// It refuses if that is no longer exactly what the plan showed.
+// remove uninstalls or leaves what reconciling ownership releases, each step
+// one kind. It refuses if that is no longer exactly what the plan showed.
 func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *system.Runner, save func() error) error {
-	kind := steps[0].Kind()
-	present, err := a.present(kind)
+	present, err := a.present(steps[0].Kind()) // all package kinds share one set
 	if err != nil {
 		return err
 	}
-	var want, remove, kept []string
+	var remove, kept []string
 	for _, s := range steps {
+		got := in.Removals(st, s.Kind(), present)
+		if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(slices.Concat(s.Names, s.Kept)))) {
+			return fmt.Errorf("the %s to remove changed since the plan was shown (now %v); run the command again", s.Kind(), got)
+		}
 		remove = append(remove, s.Names...)
 		kept = append(kept, s.Kept...)
-	}
-	if op := steps[0].Op; op == plan.Remove || op == plan.RemoveLocal {
-		// The removal before this one may have taken a package along: it was
-		// a dependency, or recorded as an own build too.
-		gone := func(n string) bool { return !present[n] }
-		remove, kept = slices.DeleteFunc(remove, gone), slices.DeleteFunc(kept, gone)
-	}
-	want = slices.Concat(remove, kept)
-	got := in.Removals(st, kind, present)
-	if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
-		return fmt.Errorf("the %s to remove changed since the plan was shown (now %v); run the command again", kind, got)
 	}
 
 	switch steps[0].Op {
 	case plan.Remove, plan.RemoveLocal:
-		repo := kind != state.AUR
+		repo := steps[0].Kind() != state.AUR
 		if len(kept) > 0 {
 			if repo {
 				err = a.packages.Mark(r, false, kept)
@@ -1623,7 +1617,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 			}
 		}
 	case plan.Leave:
-		for _, g := range want {
+		for _, g := range remove {
 			if err = r.LeaveGroup(a.user, g); err != nil {
 				break
 			}
@@ -1633,7 +1627,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		// there now is the user's. Unsafe legacy records inside OwnData are
 		// skipped so off forgets them without touching protected files.
 		uh := a.userHalf()
-		for _, n := range want {
+		for _, n := range remove {
 			p, target, _ := module.SplitLink(n)
 			host := filepath.Join(a.paths.Home, p)
 			if uh.layer.OwnDataOrAncestor(host) {
@@ -1666,7 +1660,7 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		// Only empty real directories go; non-empty directories, files,
 		// symlinks, and unsafe legacy OwnData records are left alone.
 		uh := a.userHalf()
-		for _, d := range want {
+		for _, d := range remove {
 			host := filepath.Join(a.paths.Home, d)
 			if uh.layer.OwnData(host) {
 				continue
@@ -1685,7 +1679,9 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 		// The record stays; the next run sees what is gone and converges.
 		return err
 	}
-	in.Reconcile(st, kind, present)
+	for _, s := range steps {
+		in.Reconcile(st, s.Kind(), present)
+	}
 	return save()
 }
 

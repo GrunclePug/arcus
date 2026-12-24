@@ -361,8 +361,7 @@ func System(in Input, h Half) ([]Step, error) {
 	if names := slices.DeleteFunc(Adopted(in, h), func(n string) bool { return h.Explicit[n] }); len(names) > 0 {
 		steps = append(steps, Step{Stage: SystemTeardown, Op: MarkAdopted, Names: names})
 	}
-	steps = append(steps, packageRemovals(in, h, Remove, Packages, kind)...)
-	steps = append(steps, packageRemovals(in, h, RemoveLocal, Packages, state.Local)...)
+	steps = append(steps, packageRemovals(in, h, Packages, kind, state.Local)...)
 	steps = append(steps, additions(in, h.State, Install, Packages, kind, h.Installed)...)
 	local, err := localInstalls(in, h)
 	if err != nil {
@@ -449,7 +448,7 @@ func User(in Input, h Half) ([]Step, error) {
 	steps = append(steps, unlinks...)
 	steps = append(steps, appImageRemovals(in, h)...)
 	steps = append(steps, removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)...)
-	steps = append(steps, packageRemovals(in, h, Remove, AURRemove, state.AUR)...)
+	steps = append(steps, packageRemovals(in, h, AURRemove, state.AUR)...)
 	steps = append(steps, additions(in, h.State, Install, AURInstall, state.AUR, h.Installed)...)
 	steps = append(steps, mkdirs...)
 	steps = append(steps, links...)
@@ -955,33 +954,44 @@ func unitRemovals(in Input, h Half, stage Stage, kind string) ([]Step, error) {
 	return steps, nil
 }
 
-// packageRemovals plans the removal of the packages of kind that
-// reconciling releases. Those that an installed package outside the removal
-// still needs stay, marked as dependencies, so pacman removes them with the
-// last package that needs them; removing them would fail the whole
-// transaction.
-func packageRemovals(in Input, h Half, op string, stage Stage, kind string) []Step {
-	steps := removals(in, h.State, op, stage, kind, h.Installed)
-	if len(steps) != 1 || steps[0].Op != op {
-		return steps // nothing to remove, or only a hand-over
-	}
-	s := &steps[0]
-	if kind == state.Apt {
-		s.Of = kind
-	}
-	kept := Needed(s.Names, h.RequiredBy)
-	if len(kept) > 0 {
-		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return slices.Contains(kept, n) })
-		s.Kept = kept
-		for _, n := range kept {
-			s.Changes = append(s.Changes, fmt.Sprintf("= %s: needed by %s", n, strings.Join(h.RequiredBy[n], " ")))
+// packageRemovals plans the removal of the packages of kinds that
+// reconciling releases, one step per kind; one transaction carries them all
+// out. Those that an installed package outside the removal still needs stay,
+// marked as dependencies, so pacman removes them with the last package that
+// needs them; removing them would fail the whole transaction.
+func packageRemovals(in Input, h Half, stage Stage, kinds ...string) []Step {
+	var steps []Step
+	var released []string
+	for _, kind := range kinds {
+		op := Remove
+		if kind == state.Local {
+			op = RemoveLocal
+		}
+		for _, s := range removals(in, h.State, op, stage, kind, h.Installed) {
+			if kind == state.Apt {
+				s.Of = kind
+			}
+			steps = append(steps, s)
+			released = append(released, s.Names...)
 		}
 	}
-	if kind == state.Local {
-		for _, owner := range slices.Sorted(maps.Keys(h.State.Owned[kind])) {
-			for _, n := range h.State.Owned[kind][owner] {
-				if dst := in.keptForKinds(kind, n); h.Installed[n] && len(dst) > 0 {
-					s.Changes = append(s.Changes, "= "+crossKindMessage(kind, n, owner, slices.Contains(in.protected(kind), n), dst))
+	needed := Needed(released, h.RequiredBy)
+	for i := range steps {
+		s := &steps[i]
+		for _, n := range s.Names {
+			if slices.Contains(needed, n) {
+				s.Kept = append(s.Kept, n)
+				s.Changes = append(s.Changes, fmt.Sprintf("= %s: needed by %s", n, strings.Join(h.RequiredBy[n], " ")))
+			}
+		}
+		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return slices.Contains(needed, n) })
+		if s.Op != RemoveLocal {
+			continue
+		}
+		for _, owner := range slices.Sorted(maps.Keys(h.State.Owned[state.Local])) {
+			for _, n := range h.State.Owned[state.Local][owner] {
+				if dst := in.keptForKinds(state.Local, n); h.Installed[n] && len(dst) > 0 {
+					s.Changes = append(s.Changes, "= "+crossKindMessage(state.Local, n, owner, slices.Contains(in.protected(state.Local), n), dst))
 				}
 			}
 		}

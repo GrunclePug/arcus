@@ -54,6 +54,52 @@ func TestOffRemovesAPackageOwnedTwiceOnce(t *testing.T) {
 	}
 }
 
+// Repository packages and own builds that need each other, either way round,
+// go together: pacman removes neither first.
+func TestOffRemovesRepositoryPackagesWithOwnBuilds(t *testing.T) {
+	for _, tc := range []struct {
+		name, packages string
+		others         []string // installed besides, all as dependencies but stay
+		requires       []string
+		left, kept     []string // what stays, and what the plan says stays
+	}{
+		{"own build that a repository package needs", `pacman = ["app"]`, nil, []string{"app foo"}, nil, nil},
+		{"repository package that an own build needs", `pacman = ["lib"]`, nil, []string{"foo lib"}, nil, nil},
+		{"both ways", `pacman = ["app", "lib"]`, nil, []string{"app foo", "foo lib"}, nil, nil},
+		{"through a dependency", `pacman = ["app"]`, []string{"mid"}, []string{"app mid", "mid foo"}, nil, []string{"foo"}},
+		{"through an AUR package", "pacman = [\"app\"]\naur = [\"mid\"]", nil, []string{"app mid", "mid foo"}, nil, []string{"foo", "mid"}},
+		{"needed by one that stays", `pacman = ["app", "lib"]`, []string{"stay"}, []string{"app foo", "foo lib", "stay foo"}, []string{"foo", "lib", "stay"}, []string{"foo", "lib"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			t.Setenv("XDG_CACHE_HOME", "")
+			e.module("a", "[packages]\nlocal = [\"foo\"]\n"+tc.packages+"\n", map[string]string{
+				"pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+			})
+			must(t, e.run("on", "-y", "a"))
+			e.sys.SetPackages(append(e.sys.Packages(), tc.others...)...)
+			e.sys.SetDeps(slices.DeleteFunc(slices.Clone(tc.others), func(n string) bool { return n == "stay" })...)
+			e.sys.SetRequires(tc.requires...)
+
+			must(t, e.run("off", "-y", "a"))
+			for _, n := range []string{"app", "foo", "lib", "mid"} {
+				if got := strings.Contains(e.out.String(), "= "+n+": needed by"); got != slices.Contains(tc.kept, n) {
+					t.Errorf("the plan keeps %s: %v, want %v:\n%s", n, got, !got, e.out.String())
+				}
+			}
+			if got := e.sys.Packages(); !slices.Equal(got, tc.left) {
+				t.Errorf("installed: %v, want %v", got, tc.left)
+			}
+			for _, system := range []bool{true, false} {
+				if st := e.state(system); len(st.Owned) != 0 || len(st.Built) != 0 {
+					t.Errorf("still recorded: owned=%v built=%v", st.Owned, st.Built)
+				}
+			}
+			e.nothingToDo()
+		})
+	}
+}
+
 // What stops a lower layer from going off stops the redeploy before the layers
 // above it are off.
 func TestRestackChecksEveryLayerFirst(t *testing.T) {
