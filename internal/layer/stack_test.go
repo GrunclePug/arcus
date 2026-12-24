@@ -425,11 +425,14 @@ func TestCancelledActivationRollsBack(t *testing.T) {
 type crash struct{}
 
 // runUntilCrash runs op with a crash injected at the n-th crash point and
-// reports whether it crashed.
+// reports whether it crashed. A panic runs deferred functions, which a real
+// crash doesn't, so they must not change the disk.
 func runUntilCrash(sb *sandbox, n int, op func() error) (crashed bool, err error) {
 	count := 0
+	var disk map[string]string
 	sb.s.CrashHook = func() {
 		if count++; count == n {
+			disk = sb.snapshot()
 			panic(crash{})
 		}
 	}
@@ -440,6 +443,7 @@ func runUntilCrash(sb *sandbox, n int, op func() error) (crashed bool, err error
 				panic(r)
 			}
 			crashed = true
+			assertSame(sb.t, disk, sb.snapshot())
 		}
 	}()
 	return false, op()
@@ -562,17 +566,19 @@ func TestCrashAtAnyPointConverges(t *testing.T) {
 	}
 }
 
-// A file that appears where a link goes, after the last check, is kept.
+// A file that appears where a module's file goes, after the last check, is
+// kept.
 func TestActivationKeepsAFileThatAppears(t *testing.T) {
-	sb := newSandbox(t, halves[0])
-	sb.moduleFile("p", "f", "module")
-	sb.s.CrashHook = func() { sb.hostFile("f", "the user's") }
-	if err := sb.activate("p"); !errors.Is(err, iofs.ErrExist) {
-		t.Fatalf("Activate = %v, want a refusal", err)
-	}
-	if got := sb.read("f"); got != "the user's" {
-		t.Errorf("f = %q, want the user's file", got)
-	}
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.moduleFile("p", "f", "module")
+		sb.s.CrashHook = func() { sb.hostFile("f", "the user's") }
+		if err := sb.activate("p"); !errors.Is(err, iofs.ErrExist) {
+			t.Fatalf("Activate = %v, want a refusal", err)
+		}
+		if got := sb.read("f"); got != "the user's" {
+			t.Errorf("f = %q, want the user's file", got)
+		}
+	})
 }
 
 func TestDirectoryCollisionRejected(t *testing.T) {

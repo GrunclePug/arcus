@@ -465,7 +465,7 @@ func (s *Stacker) deployEntry(tree string, e Entry) error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteOwned(e.Host, data, mode, e.UID, e.GID)
+	return s.createCopy(e.Host, data, mode, e.UID, e.GID)
 }
 
 // Preview returns what activating module on top of activeStack would do,

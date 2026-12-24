@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/rig/atomicfile"
@@ -368,6 +369,73 @@ func removeDurable(path string) error {
 		return err
 	}
 	return atomicfile.SyncDir(filepath.Dir(path))
+}
+
+const (
+	oTmpfile        = 0o20000000 | syscall.O_DIRECTORY // Linux O_TMPFILE for open(2)
+	atFdcwd         = -0x64                            // Linux AT_FDCWD for linkat(2)
+	atSymlinkFollow = 0x400                            // Linux AT_SYMLINK_FOLLOW for linkat(2)
+)
+
+// createCopy writes a new file at path, whose directory must exist. The file
+// has no name until it is complete, so a run that is cut short leaves
+// nothing behind, and linking it in refuses to replace a file that appeared
+// at path. Where the file system has no unnamed files (NFS, for one), it gets
+// a temporary name, which a crash can leave behind.
+func (s *Stacker) createCopy(path string, data []byte, mode os.FileMode, uid, gid int) error {
+	dir := filepath.Dir(path)
+	f, err := os.OpenFile(dir, os.O_WRONLY|oTmpfile, 0o600)
+	if errors.Is(err, syscall.EOPNOTSUPP) {
+		if f, err = os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp"); err == nil {
+			defer os.Remove(f.Name())
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chown(uid, gid); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	s.crashPoint()
+	if err := linkFile(f, path); err != nil {
+		return err
+	}
+	// Again, now that it has a name: btrfs doesn't log a file without one.
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return atomicfile.SyncDir(dir)
+}
+
+// linkFile gives the open file f, which may have no name yet, the name path.
+// It never replaces anything.
+func linkFile(f *os.File, path string) error {
+	from := fmt.Sprintf("/proc/self/fd/%d", f.Fd())
+	oldp, err := syscall.BytePtrFromString(from)
+	if err != nil {
+		return err
+	}
+	newp, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	cwd := atFdcwd
+	_, _, errno := syscall.Syscall6(syscall.SYS_LINKAT, uintptr(cwd), uintptr(unsafe.Pointer(oldp)),
+		uintptr(cwd), uintptr(unsafe.Pointer(newp)), atSymlinkFollow, 0)
+	if errno != 0 {
+		return &os.LinkError{Op: "link", Old: from, New: path, Err: errno}
+	}
+	return nil
 }
 
 // symlinkReplace points the symlink at link to target. The new link is made
