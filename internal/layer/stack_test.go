@@ -1699,6 +1699,135 @@ func TestTeardownRefusalLeavesTheLayerWhole(t *testing.T) {
 	})
 }
 
+// The check goes by what the layers above leave behind, not by what they still
+// have in place.
+func TestCheckTeardownLooksPastTheLayersAbove(t *testing.T) {
+	all := []string{"home", "system"}
+	for _, tc := range []struct {
+		name    string
+		prepare func(sb *sandbox)
+		refuses []string // halves in which layer a can't go off
+		force   bool
+	}{
+		{"a link of b's where a had a directory", func(sb *sandbox) {
+			sb.moduleFile("a", "d/x", "a")
+			must(sb.t, sb.activate("a"))
+			must(sb.t, os.RemoveAll(filepath.Join(sb.host, "d")))
+			sb.moduleFile("b", "d", "b")
+			must(sb.t, sb.activate("b"))
+		}, nil, false},
+		{"the owner's link that b covers comes back", func(sb *sandbox) {
+			sb.moduleFile("a", "d/x", "a")
+			must(sb.t, sb.activate("a"))
+			sb.moveAndLink("d", filepath.Join(sb.root, "moved"))
+			sb.moduleFile("b", "d", "b")
+			must(sb.t, sb.activate("b"))
+		}, all, false},
+		{"the owner's link comes back above a path of c's", func(sb *sandbox) {
+			sb.moduleFile("a", "d/e/x", "a")
+			must(sb.t, sb.activate("a"))
+			sb.moveAndLink("d", filepath.Join(sb.root, "moved"))
+			sb.moduleFile("b", "d", "b")
+			must(sb.t, sb.activate("b"))
+			must(sb.t, os.Remove(filepath.Join(sb.host, "d")))
+			sb.moduleFile("c", "d/e", "c")
+			must(sb.t, sb.activate("c"))
+		}, all, true},
+		// b's copy stays when its backup is gone, and then it is in a's way.
+		{"b's backup is gone", func(sb *sandbox) {
+			sb.moduleFile("a", "f", "a")
+			sb.moduleFile("b", "f", "b")
+			must(sb.t, sb.activate("a"))
+			must(sb.t, sb.activate("b"))
+			must(sb.t, os.RemoveAll(filepath.Join(sb.host, ".arcus")))
+		}, []string{"system"}, false},
+		{"a file of a's that b covers was replaced", func(sb *sandbox) {
+			sb.moduleFile("a", "f", "a")
+			sb.moduleFile("b", "f", "b")
+			must(sb.t, sb.activate("a"))
+			must(sb.t, os.Remove(filepath.Join(sb.host, "f")))
+			sb.hostFile("f", "mine")
+			must(sb.t, sb.activate("b"))
+		}, all, false},
+		{"an edited file of a's in a directory that isn't safe for a backup", func(sb *sandbox) {
+			sb.moduleFile("a", "d/f", "a")
+			sb.moduleFile("b", "g", "b")
+			must(sb.t, sb.activate("a"))
+			must(sb.t, os.Remove(filepath.Join(sb.host, "d/f")))
+			sb.hostFile("d/f", "mine")
+			must(sb.t, sb.activate("b"))
+			must(sb.t, os.Chmod(filepath.Join(sb.host, "d"), 0o777))
+		}, []string{"system"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachHalf(t, func(t *testing.T, sb *sandbox) {
+				tc.prepare(sb)
+				refuses := slices.Contains(tc.refuses, sb.s.Subdir)
+				before := sb.snapshot()
+				if err := sb.s.CheckTeardown("a", sb.stack, tc.force); (err != nil) != refuses {
+					t.Errorf("check = %v, want a refusal: %v", err, refuses)
+				}
+				assertSame(t, before, sb.snapshot())
+
+				for len(sb.stack) > 1 {
+					must(t, sb.deactivate(sb.stack[len(sb.stack)-1], tc.force))
+				}
+				if err := sb.deactivate("a", tc.force); (err != nil) != refuses {
+					t.Errorf("a's teardown = %v, want a refusal: %v", err, refuses)
+				}
+			})
+		})
+	}
+
+	t.Run("after an interrupted turn-off", func(t *testing.T) {
+		for _, h := range halves {
+			for n := 1; ; n++ {
+				sb := newSandbox(t, h)
+				for _, m := range []string{"a", "b", "c"} {
+					sb.moduleFile(m, "f", m)
+					sb.moduleFile(m, "only-"+m, m)
+					must(t, sb.activate(m))
+				}
+				crashed, err := runUntilCrash(sb, n, func() error { return sb.deactivate("b", false) })
+				must(t, err)
+				if !crashed {
+					break
+				}
+				if l, err := sb.s.LoadLedger("b"); err != nil || l == nil {
+					must(t, err)
+					continue // b was off, only the caller didn't hear of it
+				}
+				check := sb.s.CheckTeardown("a", sb.stack, false)
+				for _, m := range []string{"c", "b", "a"} {
+					if err = sb.deactivate(m, false); err != nil {
+						break
+					}
+				}
+				if (check != nil) != (err != nil) {
+					t.Errorf("%s, crash %d: check = %v, teardown = %v", h.name, n, check, err)
+				}
+			}
+		}
+	})
+
+	// A lower layer is judged by what is left once the upper ones are gone, so
+	// it can't be when one of them can't go.
+	t.Run("stops at the first layer that can't go", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			for _, m := range []string{"a", "b"} {
+				sb.moduleFile(m, "f", m)
+				must(t, sb.activate(m))
+			}
+			sb.moveAndLink(".arcus", filepath.Join(sb.root, "moved"))
+			err := sb.s.CheckTeardown("a", sb.stack, false)
+			wantSymlinkRefusal(t, err)
+			if strings.Contains(err.Error(), `"a"`) {
+				t.Errorf("check = %v, want only b's problem", err)
+			}
+		})
+	})
+}
+
 func TestTeardownRefusesLookupError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory mode bits")

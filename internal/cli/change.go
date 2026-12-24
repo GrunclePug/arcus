@@ -1299,6 +1299,9 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return fmt.Errorf("module %q has no %s layer to redeploy", s.Module, h.name)
 			}
 			upper := slices.Clone(st.Modules[pos:])
+			if err := h.layer.CheckTeardown(s.Module, st.Modules, force); err != nil {
+				return err
+			}
 			if err := h.layer.Hold(); err != nil {
 				return err
 			}
@@ -1588,6 +1591,12 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 	for _, s := range steps {
 		remove = append(remove, s.Names...)
 		kept = append(kept, s.Kept...)
+	}
+	if op := steps[0].Op; op == plan.Remove || op == plan.RemoveLocal {
+		// The removal before this one may have taken a package along: it was
+		// a dependency, or recorded as an own build too.
+		gone := func(n string) bool { return !present[n] }
+		remove, kept = slices.DeleteFunc(remove, gone), slices.DeleteFunc(kept, gone)
 	}
 	want = slices.Concat(remove, kept)
 	got := in.Removals(st, kind, present)
