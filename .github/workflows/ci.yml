@@ -19,7 +19,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: make lint test
+      # In memory: the tests sync thousands of files, which is slow on disk.
+      - run: TMPDIR=/dev/shm make lint test
 
   # A release doesn't wait for this: a new entry in the vulnerability database
   # is in the previous release too, and mustn't hold up a fix.

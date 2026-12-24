@@ -28,8 +28,21 @@ release: ${BIN}
 run:
 	${GO} run ./cmd/arcus ${ARGS}
 
+# The tests of internal/cli take the longest, and can't run in parallel in one
+# process because they change its environment. So they run in several, split by
+# name; test-cli-rest takes every test the others don't.
 test:
-	${GO} test -v ./...
+	@${MAKE} --no-print-directory -j7 -O test-other test-cli-A-B test-cli-C-E \
+		test-cli-F-K test-cli-L-M test-cli-N-O test-cli-rest
+
+test-other:
+	${GO} test -v $$(${GO} list ./... | grep -v '/internal/cli$$')
+
+test-cli-rest:
+	${GO} test -v -skip '^Test[A-O]' ./internal/cli
+
+test-cli-%:
+	${GO} test -v -run '^Test[$*]' ./internal/cli
 
 fmt:
 	${GO} fmt ./...
@@ -71,4 +84,4 @@ install: bin/arcus
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/arcus
 
-.PHONY: all build release run test fmt lint vuln apt-test vm-test vm-try clean install uninstall
+.PHONY: all build release run test test-other test-cli-rest fmt lint vuln apt-test vm-test vm-try clean install uninstall
