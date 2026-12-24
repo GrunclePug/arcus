@@ -359,3 +359,21 @@ func TestAppImageOffWhenTheRemoveFails(t *testing.T) {
 		t.Errorf("records left: %+v", st)
 	}
 }
+
+// The directory of an AppImage goes with it when the module that listed the
+// directory went first.
+func TestAppImageInAListedDirectory(t *testing.T) {
+	e := newEnv(t)
+	r := e.serveAppImages(map[string]string{"/app": "app"})
+	e.module("base", `dirs = ["Applications"]`, nil)
+	e.appImageModule(r, "/app", "app", "")
+	must(t, e.run("on", "-y", "base"))
+	must(t, e.run("on", "-y", "desk"))
+	for _, step := range []struct{ off, want string }{{"base", "Applications " + appRel}, {"desk", ""}} {
+		must(t, e.run("off", "-y", step.off))
+		if got := e.homeTree(); got != step.want {
+			t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+		}
+		e.plans("Nothing to do.")
+	}
+}

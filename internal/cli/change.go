@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/grunclepug/arcus/internal/appimage"
 	"github.com/grunclepug/arcus/internal/history"
@@ -1326,11 +1325,21 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 		return save()
 	}
 
+	going, err := a.homeGoing(h, st, steps, in)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < len(steps); i++ {
 		if err := a.ctx.Err(); err != nil {
 			return err
 		}
 		s := steps[i]
+		if g, ok := going[s.Kind()]; ok {
+			if err := a.removeHome(h, st, s, g, in, save); err != nil {
+				return err
+			}
+			continue
+		}
 		// Consecutive steps of one operation run together, and so do the
 		// removals of repository packages and own builds: either can need
 		// the other, and pacman refuses to remove what a package still needs.
@@ -1422,7 +1431,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			} else {
 				i = j - 1
 			}
-		case plan.Remove, plan.RemoveLocal, plan.Leave, plan.Rmdir, plan.Unlink, plan.RemoveAppImage:
+		case plan.Remove, plan.RemoveLocal, plan.Leave, plan.RemoveAppImage:
 			if err := a.remove(st, steps[i:j], in, r, save); err != nil {
 				return err
 			}
@@ -1451,8 +1460,8 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			if err != nil {
 				return err
 			}
-			if got := in.Removals(st, s.Kind(), present); len(got) > 0 {
-				return fmt.Errorf("the %s to remove changed since the plan was shown (now %v); run the command again", s.Kind(), got)
+			if err := asShown(st, s, in, present); err != nil {
+				return err
 			}
 			in.Reconcile(st, s.Kind(), present)
 			if err := save(); err != nil {
@@ -1631,6 +1640,89 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	return errors.Join(runErr, save())
 }
 
+// asShown refuses a removal step if what reconciling ownership releases is no
+// longer exactly what the plan showed.
+func asShown(st *state.State, s plan.Step, in plan.Input, present map[string]bool) error {
+	got := in.Removals(st, s.Kind(), present)
+	if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(slices.Concat(s.Names, s.Kept)))) {
+		return fmt.Errorf("the %s to remove changed since the plan was shown (now %v); run the command again", s.Kind(), got)
+	}
+	return nil
+}
+
+// homeRemoval is what a step removes, or hands over, of one kind in $HOME.
+type homeRemoval struct {
+	present map[string]bool   // what of the kind was there
+	at      map[string]string // where each link or directory that goes is
+}
+
+// homeGoing checks and finds the links and directories that the teardown in
+// steps removes from $HOME, by kind, before its first step: a link that goes can
+// be the way to another one. It also tells the layers which directories to keep.
+func (a *app) homeGoing(h *half, st *state.State, steps []plan.Step, in plan.Input) (map[string]homeRemoval, error) {
+	if h.name != "user" {
+		return nil, nil
+	}
+	all := map[string]homeRemoval{}
+	var unlinked []string
+	for _, s := range steps {
+		if k := s.Kind(); s.Stage != plan.UserTeardown || k != state.HomeLinks && k != state.HomeDirs {
+			continue
+		}
+		present, err := a.present(s.Kind())
+		if err != nil {
+			return nil, err
+		}
+		if err := asShown(st, s, in, present); err != nil {
+			return nil, err
+		}
+		g := homeRemoval{present, map[string]string{}}
+		for _, n := range s.Names {
+			p := n
+			if s.Kind() == state.HomeLinks {
+				p, _, _ = module.SplitLink(n)
+				unlinked = append(unlinked, filepath.Join(a.paths.Home, p))
+			}
+			g.at[n] = h.layer.Place(filepath.Join(a.paths.Home, p))
+		}
+		all[s.Kind()] = g
+	}
+	kept, err := in.KeptDirs(h.layer, st.Modules, unlinked)
+	h.layer.Keep = slices.Collect(maps.Values(kept))
+	return all, err
+}
+
+// removeHome removes the links that still point at their target, or the
+// directories that are empty, and records it. Anything else there now is the
+// user's. What an unsafe legacy record names inside arcus's own data is only
+// forgotten.
+func (a *app) removeHome(h *half, st *state.State, s plan.Step, g homeRemoval, in plan.Input, save func() error) error {
+	var dirs []string
+	for _, n := range s.Names {
+		host := g.at[n]
+		if s.Kind() == state.HomeDirs {
+			if !h.layer.OwnData(host) {
+				dirs = append(dirs, host)
+			}
+			continue
+		}
+		_, target, _ := module.SplitLink(n)
+		if h.layer.OwnDataOrAncestor(host) {
+			continue
+		}
+		if got, err := os.Readlink(host); err == nil && got == filepath.Join(a.paths.Home, target) {
+			if err := os.Remove(host); err != nil {
+				return err // the record stays, for the next run
+			}
+		}
+	}
+	if err := h.layer.RemoveDirs(dirs, st.Modules); err != nil {
+		return err
+	}
+	in.Reconcile(st, s.Kind(), g.present)
+	return save()
+}
+
 // remove uninstalls or leaves what reconciling ownership releases, each step
 // one kind. It refuses if that is no longer exactly what the plan showed.
 func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *system.Runner, save func() error) error {
@@ -1640,9 +1732,8 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 	}
 	var remove, kept []string
 	for _, s := range steps {
-		got := in.Removals(st, s.Kind(), present)
-		if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(slices.Concat(s.Names, s.Kept)))) {
-			return fmt.Errorf("the %s to remove changed since the plan was shown (now %v); run the command again", s.Kind(), got)
+		if err := asShown(st, s, in, present); err != nil {
+			return err
 		}
 		remove = append(remove, s.Names...)
 		kept = append(kept, s.Kept...)
@@ -1673,23 +1764,6 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 				break
 			}
 		}
-	case plan.Unlink:
-		// Only links that still point at their target go; anything else
-		// there now is the user's. Unsafe legacy records inside OwnData are
-		// skipped so off forgets them without touching protected files.
-		uh := a.userHalf()
-		for _, n := range remove {
-			p, target, _ := module.SplitLink(n)
-			host := filepath.Join(a.paths.Home, p)
-			if uh.layer.OwnDataOrAncestor(host) {
-				continue
-			}
-			if got, rerr := os.Readlink(host); rerr == nil && got == filepath.Join(a.paths.Home, target) {
-				if err = os.Remove(host); err != nil {
-					break
-				}
-			}
-		}
 	case plan.RemoveAppImage:
 		// Only the names the plan removes, each once more as arcus
 		// recorded it; anything else stays. Turning off never stops here:
@@ -1705,24 +1779,6 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 			}
 			if err := os.Remove(path); err != nil {
 				fmt.Fprintf(a.stderr, "warning: removing ~/%s: %v; it stays\n", p, err)
-			}
-		}
-	case plan.Rmdir:
-		// Only empty real directories go; non-empty directories, files,
-		// symlinks, and unsafe legacy OwnData records are left alone.
-		uh := a.userHalf()
-		for _, d := range remove {
-			host := filepath.Join(a.paths.Home, d)
-			if uh.layer.OwnData(host) {
-				continue
-			}
-			if rmErr := syscall.Rmdir(host); rmErr != nil &&
-				!errors.Is(rmErr, syscall.ENOTEMPTY) &&
-				!errors.Is(rmErr, syscall.EEXIST) &&
-				!errors.Is(rmErr, syscall.ENOENT) &&
-				!errors.Is(rmErr, syscall.ENOTDIR) {
-				err = &os.PathError{Op: "rmdir", Path: host, Err: rmErr}
-				break
 			}
 		}
 	}

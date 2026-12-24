@@ -63,6 +63,9 @@ type Stacker struct {
 	// tree before reading it.
 	SourceReadable func(path string, info os.FileInfo) error
 
+	// Keep are the directories, with symlinks resolved, that stay although a
+	// layer created them, because a module that is on needs them.
+	Keep []string
 	// Warn receives non-fatal diagnostics. Defaults to slog.
 	Warn func(format string, args ...any)
 
@@ -764,16 +767,30 @@ func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 	real := resolveHost(host, clearedDir, s.followSymlinks)
 	if real != host {
 		out = append(out, real)
-		realTarget := s.followSymlinks(s.Target)
-		if realTarget != s.Target && isWithin(real, realTarget) {
-			if rel, err := filepath.Rel(realTarget, real); err == nil {
-				if norm := filepath.Join(s.Target, rel); norm != host && norm != real {
-					out = append(out, norm)
-				}
-			}
+		if norm := s.belowTarget(real); norm != host && norm != real {
+			out = append(out, norm)
 		}
 	}
 	return out
+}
+
+// belowTarget maps real, a path with its symlinks resolved, back under Target
+// when Target itself resolves through a symlink.
+func (s *Stacker) belowTarget(real string) string {
+	if rel, err := filepath.Rel(s.followSymlinks(s.Target), real); err == nil && filepath.IsLocal(rel) {
+		return filepath.Join(s.Target, rel)
+	}
+	return real
+}
+
+// Place returns where host is, with the symlinks above it resolved, so that it
+// is still found when they are gone.
+func (s *Stacker) Place(host string) string {
+	return s.belowTarget(resolveHost(host, "", s.followSymlinks))
+}
+
+func (s *Stacker) keeps(dir string) bool {
+	return slices.Contains(s.Keep, s.followSymlinks(dir))
 }
 
 func collidesAny(a, b []string) bool {
@@ -1135,7 +1152,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 		returning := off[name] && restacked[name] && name != module
 		if deactivating {
 			for _, d := range l.CreatedDirs {
-				inv.departingDirs[d] = true
+				inv.departingDirs[d] = !s.keeps(d)
 			}
 			for _, e := range l.Entries {
 				inv.offHosts[e.Host] = true
@@ -2006,7 +2023,8 @@ func (s *Stacker) yieldHeldDirs(module string) error {
 // goes; handing it to one alone would lose it if that one were rolled back.
 // The error lists the hand-overs that failed to save and the empty
 // directories no ledger took that could not be removed; a non-empty
-// directory no ledger took (other programs' files) is left, as before.
+// directory no ledger took (other programs' files) is left, as before. One in
+// Keep counts as not empty.
 func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 	dirs := slices.Clone(l.CreatedDirs)
 	slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
@@ -2019,7 +2037,10 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 			errs = append(errs, perr)
 			continue
 		}
-		err := syscall.Rmdir(dir)
+		err := error(syscall.ENOTEMPTY)
+		if !s.keeps(dir) {
+			err = syscall.Rmdir(dir)
+		}
 		if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
@@ -2053,6 +2074,17 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 		errs = append(errs, fmt.Errorf("removing %s: %w", dir, err))
 	}
 	return errors.Join(errs...)
+}
+
+// RemoveDirs removes dirs, given as Place returns them, the way a layer of
+// activeStack that goes removes those it created. One that holds files of a
+// layer goes with that layer.
+func (s *Stacker) RemoveDirs(dirs, activeStack []string) error {
+	stack, err := s.loadStack(activeStack)
+	if err != nil {
+		return err
+	}
+	return s.removeCreatedDirs(&Ledger{CreatedDirs: dirs}, stack)
 }
 
 // Rollback undoes a module's layer as if it were the top of the stack. It is

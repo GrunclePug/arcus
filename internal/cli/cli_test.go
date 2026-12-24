@@ -1600,11 +1600,11 @@ func TestNestedHomeDirs(t *testing.T) {
 		plan string   // what the first of them shows
 		left []string // of code and code/go, after each run
 	}{
-		{name: "outer first", a: both, runs: []string{"off a"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "outer first", a: both, runs: []string{"off a"}, plan: "remove home directories that are empty: code code/go", left: []string{""}},
 		{name: "inner first", a: `dirs = ["code/go", "code"]`, runs: []string{"off a"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
 		{name: "a file in the outer", a: both, file: "code/notes", runs: []string{"off a"}, left: []string{"code"}},
 		{name: "a file in the inner", a: both, file: "code/go/notes", runs: []string{"off a"}, left: []string{"code code/go"}},
-		{name: "two modules at once", a: code, b: `dirs = ["code/go"]`, runs: []string{"on c"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "two modules at once", a: code, b: `dirs = ["code/go"]`, runs: []string{"on c"}, plan: "remove home directories that are empty: code code/go", left: []string{""}},
 		{name: "the module of the outer first", a: code, b: `dirs = ["code/go"]`, runs: []string{"off a", "off b"}, plan: "code: a → b", left: []string{"code code/go", ""}},
 		{name: "the module of the inner first", a: code, b: `dirs = ["code/go"]`, runs: []string{"off b", "off a"}, plan: "remove home directories that are empty: code/go\n", left: []string{"code", ""}},
 		{name: "the module of both first", a: both, b: `dirs = ["code/go"]`, runs: []string{"off a", "off b"}, plan: "code: a → b", left: []string{"code code/go", ""}},
@@ -1649,6 +1649,256 @@ func TestNestedHomeDirs(t *testing.T) {
 		})
 	}
 }
+
+// What the plan shows is there after the run, also when a layer or a link that
+// goes has a listed directory of its own in it, and nothing is left behind. In
+// the trees, x>y is a link to ~/y.
+func TestHomeDirsInOneRun(t *testing.T) {
+	const swap = "conflicts = [\"a\"]\n"
+	pic := map[string]string{"Pictures/w.png": "w"}
+	for _, tc := range []struct {
+		name string
+		mine string            // the user's directory from before
+		a    string            // a's manifest
+		home map[string]string // a's files in home/
+		edit string            // a's manifest from then on
+		drop string            // what goes from a's home/ then
+		b    string            // b's manifest
+		file string            // b's file in home/
+		want []string          // each run, and what is in $HOME after it
+	}{
+		{name: "a directory that the files made", home: pic, edit: `dirs = ["Pictures"]`, want: []string{"apply: Pictures Pictures/w.png", "off a: "}},
+		{name: "one below others that the files made", home: map[string]string{"p/q/w": "w"}, edit: `dirs = ["p/q"]`, want: []string{"apply: p p/q p/q/w", "off a: "}},
+		{name: "one in a link", a: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\" }", edit: "dirs = [\"S\", \"x/y\"]\nlinks = { \"x\" = \"S\" }", want: []string{"apply: S S/y x>S", "off a: "}},
+		{name: "one in a link to a longer name", a: "dirs = [\"long/name\"]\nlinks = { \"x\" = \"long/name\" }", edit: "dirs = [\"long/name\", \"x/y\"]\nlinks = { \"x\" = \"long/name\" }", want: []string{"apply: long long/name long/name/y x>long/name", "off a: long"}},
+		{name: "a link in a link", a: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\" }", edit: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\", \"x/y\" = \"T\" }", want: []string{"apply: S S/y>T x>S", "off a: "}},
+
+		{name: "a link in one that the files made", home: pic, edit: `links = { "Pictures/x" = "S" }`, want: []string{"apply: Pictures Pictures/w.png Pictures/x>S", "off a: "}},
+
+		{name: "a swap of listed ones", home: pic, edit: `dirs = ["Pictures"]`, b: swap + `dirs = ["Pictures"]`, want: []string{"apply: Pictures Pictures/w.png", "on b: Pictures", "off b: "}},
+		{name: "a swap of files for a listed one", home: pic, b: swap + `dirs = ["Pictures"]`, want: []string{"on b: Pictures", "off b: "}},
+		{name: "files that go from one that stays listed", home: pic, b: `dirs = ["Pictures"]`, want: []string{"on b: Pictures Pictures/w.png", "off a: Pictures", "off b: "}},
+		{name: "a file that its module drops for a listed one", home: map[string]string{"Pictures/.keep": "", ".rc": "a"}, edit: `dirs = ["Pictures"]`, drop: "Pictures", want: []string{"apply: .rc Pictures", "off a: "}},
+		{name: "a link that its module drops for a listed one", mine: "S", a: `links = { "P" = "S" }`, edit: `dirs = ["P"]`, want: []string{"apply: P S", "off a: S"}},
+		{name: "a swap of a link for a listed one", mine: "S", a: `links = { "P" = "S" }`, b: swap + `dirs = ["P/y"]`, want: []string{"on b: P P/y S"}},
+
+		{name: "a link to one that its own module drops", a: "dirs = [\"T\"]\nlinks = { \"P\" = \"T\" }", edit: "dirs = [\"P/y\"]\nlinks = { \"P\" = \"T\" }", want: []string{"apply: P>T T T/y"}},
+		{name: "one at a link to another module's", mine: "data", a: `links = { "P" = "data" }`, edit: "dirs = [\"P\"]\nlinks = { \"P\" = \"data\" }", b: `dirs = ["data"]`, want: []string{"on b: P>data data", "off b: P>data data", "off a: data"}},
+		{name: "one with another module's file", a: `dirs = ["Apps"]`, file: "Apps/x", want: []string{"on b: Apps Apps/x", "off a: Apps Apps/x", "off b: "}},
+		{name: "one with another module's link", a: `dirs = ["Apps"]`, b: `links = { "Apps/x" = "S" }`, want: []string{"on b: Apps Apps/x>S", "off a: Apps Apps/x>S", "off b: "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			must(t, os.MkdirAll(filepath.Join(e.home, tc.mine), 0o755))
+			files := map[string]string{}
+			for p, content := range tc.home {
+				files["home/"+p] = content
+			}
+			dir := e.module("a", tc.a, files)
+			if tc.file == "" {
+				e.module("b", tc.b, nil)
+			} else {
+				e.module("b", tc.b, map[string]string{"home/" + tc.file: "b"})
+			}
+			must(t, e.run("on", "-y", "a"))
+			if tc.edit != "" {
+				e.module("a", tc.edit, nil)
+			}
+			if tc.drop != "" {
+				must(t, os.RemoveAll(filepath.Join(dir, "home", tc.drop)))
+			}
+			for _, want := range tc.want {
+				run, tree, _ := strings.Cut(want, ": ")
+				must(t, e.run(append(strings.Fields(run), "-y")...))
+				if got := e.homeTree(); got != tree {
+					t.Errorf("%s left %q, want %q; it showed:\n%s", run, got, tree, e.out.String())
+				}
+				e.plans("Nothing to do.")
+			}
+			if len(e.hostModules()) == 0 {
+				if got := e.state(false).Owned; len(got) != 0 {
+					t.Errorf("still recorded: %v", got)
+				}
+			}
+		})
+	}
+}
+
+// A directory that was only there through a link among another module's files is
+// made anew when those go.
+func TestHomeDirForADeployedLink(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.Mkdir(filepath.Join(e.home, "S"), 0o755))
+	dir := e.module("a", "", map[string]string{"home/.rc": "a"})
+	must(t, os.Symlink(filepath.Join(e.home, "S"), filepath.Join(dir, "home/P")))
+	e.module("b", "conflicts = [\"a\"]\ndirs = [\"P\"]", nil)
+	must(t, e.run("on", "-y", "a"))
+	must(t, e.run("on", "-y", "b"))
+	if got := e.homeTree(); got != "P S" {
+		t.Errorf("on b left %q", got)
+	}
+	e.plans("Nothing to do.")
+}
+
+// The plan knows that a directory stays for a module that lists it, also under
+// another name, so another module's file can't take its place.
+func TestHomeDirKeptFromAFile(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.Mkdir(filepath.Join(e.home, "S"), 0o755))
+	must(t, os.Symlink("S", filepath.Join(e.home, "x")))
+	e.module("a", "", map[string]string{"home/S/y/w": "a"})
+	e.module("b", `dirs = ["x/y"]`, nil)
+	e.module("c", `conflicts = ["a"]`, map[string]string{"home/S/y": "c"})
+	must(t, e.run("on", "-y", "a"))
+	must(t, e.run("on", "-y", "b"))
+	before := e.snapshot()
+	if err := e.run("on", "-y", "c"); err == nil {
+		t.Error("on c put a file where b lists a directory")
+	}
+	assertSame(t, before, e.snapshot())
+}
+
+// $HOME can be a link itself: what another module has in a listed directory is
+// recorded under its name in there.
+func TestHomeDirsBelowALinkedHome(t *testing.T) {
+	e := newEnv(t)
+	real := filepath.Join(e.root, "data")
+	must(t, os.Rename(e.home, real))
+	must(t, os.Symlink(real, e.home))
+	link := e.home
+	e.module("a", "dirs = [\"Apps\", \"S\"]\nlinks = { \"x\" = \"S\" }", nil)
+	e.module("b", "", map[string]string{"home/Apps/x": "b", "home/p/w": "b"})
+	e.module("c", `dirs = ["p"]`, nil)
+	for _, m := range []string{"a", "b", "c"} {
+		must(t, e.run("on", "-y", m))
+	}
+	for _, step := range []struct{ off, want string }{{"a", "Apps Apps/x p p/w"}, {"b", "p"}, {"c", ""}} {
+		must(t, e.run("off", "-y", step.off))
+		e.home = real // where homeTree looks
+		if got := e.homeTree(); got != step.want {
+			t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+		}
+		e.home = link
+		e.plans("Nothing to do.")
+	}
+}
+
+// homeTree lists what is in $HOME besides arcus's own data, links outside a
+// module as path>target.
+func (e *env) homeTree() string {
+	e.t.Helper()
+	var tree []string
+	must(e.t, filepath.WalkDir(e.home, func(p string, d iofs.DirEntry, err error) error {
+		rel, _ := filepath.Rel(e.home, p)
+		switch {
+		case err != nil || rel == ".":
+			return err
+		case rel == ".config" || rel == ".local" || rel == ".cache":
+			return iofs.SkipDir
+		}
+		if to, err := os.Readlink(p); err == nil && !strings.Contains(to, "/arcus/modules/") {
+			rel += ">" + strings.TrimPrefix(to, e.home+"/")
+		}
+		tree = append(tree, rel)
+		return nil
+	}))
+	return strings.Join(tree, " ")
+}
+
+// What changed between the plan and the run stops the run before it changes
+// anything. What changes later on is the user's, and stays.
+func TestHomeDirsChangedSinceThePlan(t *testing.T) {
+	const refused = "to remove changed since the plan was shown"
+	for _, tc := range []struct {
+		name   string
+		a      string // a's manifest, if not the usual one
+		change func(home string) error
+		during bool   // change it only once the run has begun
+		want   string // the refusal, or "" if it runs
+		tree   string // what is in $HOME after the run, if it runs
+	}{
+		{name: "a directory that the plan didn't show", change: func(home string) error { return os.Mkdir(filepath.Join(home, "gone"), 0o755) }, want: "home-dirs " + refused},
+		{name: "a directory that is gone", change: func(home string) error { return os.Remove(filepath.Join(home, "d")) }, want: "home-dirs " + refused},
+		{name: "a link that leads elsewhere", change: func(home string) error {
+			return errors.Join(os.Remove(filepath.Join(home, "x")), os.Symlink("/elsewhere", filepath.Join(home, "x")))
+		}, want: "home-links " + refused},
+		{name: "a directory that comes back when the others stay", a: `dirs = ["gone"]`, change: func(home string) error { return os.Mkdir(filepath.Join(home, "gone"), 0o755) }, want: "home-dirs " + refused},
+		{name: "a file in a directory", change: func(home string) error { return os.WriteFile(filepath.Join(home, "d/mine"), nil, 0o644) }, tree: "d d/mine"},
+
+		{name: "a directory that comes back during the run", during: true, change: func(home string) error { return os.Mkdir(filepath.Join(home, "gone"), 0o755) }, tree: "gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.a == "" {
+				tc.a = "dirs = [\"d\", \"gone\"]\nlinks = { \"x\" = \"S\" }"
+			}
+			e.module("a", tc.a, map[string]string{"home/.rc": "a"})
+			must(t, e.run("on", "-y", "a"))
+			must(t, os.Remove(filepath.Join(e.home, "gone")))
+
+			var before map[string]string
+			change := func() {
+				if before == nil {
+					must(t, tc.change(e.home))
+					before = e.snapshot()
+				}
+			}
+			a := e.app("y\n")
+			if tc.during {
+				a.crashHook = change
+			}
+			answer := a.stdin
+			a.stdin = readerFunc(func(p []byte) (int, error) {
+				if !tc.during {
+					change()
+				}
+				return answer.Read(p)
+			})
+			err := a.run([]string{"off", "a"})
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("off a = %v, want %q", err, tc.want)
+				}
+				assertSame(t, before, e.snapshot())
+				must(t, e.run("off", "-y", "a"))
+				return
+			}
+			must(t, err)
+			if got := e.homeTree(); got != tc.tree {
+				t.Errorf("off a left %q, want %q", got, tc.tree)
+			}
+			if got := e.state(false).Owned; len(got) != 0 {
+				t.Errorf("still recorded: %v", got)
+			}
+		})
+	}
+}
+
+// So does a link that changes right before its step.
+func TestHomeLinkChangedBeforeItsStep(t *testing.T) {
+	e := newEnv(t)
+	e.module("a", `links = { "x" = "S", "y" = "S" }`, nil)
+	must(t, e.run("on", "-y", "a"))
+	a := e.app("")
+	must(t, a.load(&opts{}))
+	h := a.userHalf()
+	st, err := h.loadState()
+	must(t, err)
+	in := plan.Input{Modules: a.modules}
+	s := plan.Step{Stage: plan.UserTeardown, Op: plan.Unlink, Names: []string{"x -> S", "y -> S"}}
+	going, err := a.homeGoing(h, st, []plan.Step{s}, in)
+	must(t, err)
+	must(t, os.Remove(filepath.Join(e.home, "x")))
+	must(t, os.Symlink("/elsewhere", filepath.Join(e.home, "x")))
+	must(t, a.removeHome(h, st, s, going[state.HomeLinks], in, func() error { return nil }))
+	if got := e.homeTree(); got != "x>/elsewhere" {
+		t.Errorf("left %q", got)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // ssh and gpg expect their directories to be private and don't tighten one
 // that exists, so arcus creates them that way, whichever resource needs them.
@@ -2044,9 +2294,6 @@ func TestHomeLinkInTheWay(t *testing.T) {
 			want: "module b links ~/app, a directory that has files of a in it", move: "app"},
 		{name: "a directory a created, with a user's file", files: map[string]string{"home/app/rc": "a"}, then: file("app/data"), links: `"app" = "Sync/app"`,
 			want: "module b links ~/app, a directory that has files of a in it", move: "app"},
-		{name: "a directory a created, with a link that goes after it", files: map[string]string{"home/app/rc": "a"},
-			then: change(`links = { "app/data" = "Sync/data" }`), links: `"app" = "Sync/app"`,
-			want: "module b links ~/app, a directory that has files of a in it", move: "app"},
 		{name: "a directory a lists, with a user's file", a: `dirs = ["app"]`, then: file("app/data"), links: `"app" = "Sync/app"`,
 			want: "module b links ~/app, which already exists", move: "app"},
 		{name: "a directory a lists, with a user's file further down", a: `dirs = ["app/sub", "app"]`, then: file("app/sub/data"), links: `"app" = "Sync/app"`,
@@ -2080,6 +2327,8 @@ func TestHomeLinkInTheWay(t *testing.T) {
 		{name: "a's own file", files: map[string]string{"home/foo": "a"}, links: `"foo" = "Sync/foo"`},
 		{name: "a's own file above", setup: aLinksDir, links: `"foo/bar" = "Sync/bar"`},
 		{name: "a directory a created", files: map[string]string{"home/app/rc": "a"}, links: `"app" = "Sync/app"`},
+		{name: "a directory a created, with a link that goes too", files: map[string]string{"home/app/rc": "a"},
+			then: change(`links = { "app/data" = "Sync/data" }`), links: `"app" = "Sync/app"`},
 		{name: "a directory a lists", a: `dirs = ["app"]`, links: `"app" = "Sync/app"`},
 		{name: "a directory a lists, with what goes with a", a: "dirs = [\"app\", \"app/sub\"]\nlinks = { \"app/sub/data\" = \"Sync/data\" }",
 			files: map[string]string{"home/app/rc": "a", "home/app/more/rc": "a"}, links: `"app" = "Sync/app"`},
@@ -2365,6 +2614,21 @@ func TestHomeDirForDroppedFile(t *testing.T) {
 	must(t, e.run("apply", "-y"))
 	e.module("a", `dirs = [".x/z"]`, nil)
 	must(t, e.run("apply", "-y"))
+}
+
+// A module can't list a directory where it has a file now, also while the
+// directory that its old files made is still there.
+func TestHomeDirForAFile(t *testing.T) {
+	e := newEnv(t)
+	dir := e.module("a", "", map[string]string{"home/.x/y": "a"})
+	must(t, e.run("on", "-y", "a"))
+	must(t, os.RemoveAll(filepath.Join(dir, "home/.x")))
+	e.module("a", `dirs = [".x"]`, map[string]string{"home/.x": "a"})
+	before := e.snapshot()
+	if err := e.run("apply", "-y"); err == nil || err.Error() != "module a lists ~/.x in dirs, but module a deploys the file ~/.x from its home/; drop one of the two" {
+		t.Fatalf("apply = %v", err)
+	}
+	assertSame(t, before, e.snapshot())
 }
 
 // A symlink that goes in the same run no longer leads its path elsewhere, so what

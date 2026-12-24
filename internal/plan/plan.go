@@ -306,24 +306,61 @@ func (in Input) Reconcile(st *state.State, kind string, present map[string]bool)
 		return nil
 	}
 	if kind == state.HomeDirs {
-		// A recorded directory can't go while a module lists one inside it, so
-		// that module keeps the record.
-		for name, dirs := range declares {
-			declares[name] = withParents(dirs)
-		}
+		// A recorded directory can't go while a module needs it, so that module
+		// keeps the record.
+		declares = in.neededDirs()
 	}
 	return st.Reconcile(kind, in.Desired, declares, in.keepOnRelease(kind), present)
 }
 
-// withParents returns dirs and every directory above them in $HOME.
-func withParents(dirs []string) []string {
-	all := slices.Clone(dirs)
-	for _, d := range dirs {
-		for p := filepath.Dir(d); p != "."; p = filepath.Dir(p) {
-			all = append(all, p)
+// neededDirs returns the directories in $HOME that each desired module needs:
+// those it lists, and all above them, its links and its AppImages. Those of its
+// home/ files are recorded with its layer.
+func (in Input) neededDirs() map[string][]string {
+	needed := make(map[string][]string, len(in.Desired))
+	for _, name := range in.Desired {
+		m := in.Modules[name]
+		if m == nil {
+			continue
+		}
+		all := slices.Clone(m.Dirs)
+		for _, p := range slices.Concat(m.Dirs, slices.Sorted(maps.Keys(m.Links)), m.AppImagePaths()) {
+			for p = filepath.Dir(p); p != "."; p = filepath.Dir(p) {
+				all = append(all, p)
+			}
+		}
+		needed[name] = all
+	}
+	return needed
+}
+
+// KeptDirs returns where each directory in $HOME that the desired modules need
+// is once the links at unlinked and the layers of stack that aren't desired are
+// gone (see layer.Later.Dirs).
+func (in Input) KeptDirs(l *layer.Stacker, stack, unlinked []string) (map[string]string, error) {
+	later, err := l.Later(nil, stack, in.off(stack), unlinked, nil)
+	if err != nil {
+		return nil, err
+	}
+	var dirs, links []string
+	for name, needed := range in.neededDirs() {
+		for _, d := range needed {
+			dirs = append(dirs, filepath.Join(l.Target, d))
+		}
+		for p := range in.Modules[name].Links {
+			links = append(links, filepath.Join(l.Target, p))
 		}
 	}
-	return all
+	return later.Dirs(dirs, links), nil
+}
+
+// off returns which modules of stack go.
+func (in Input) off(stack []string) map[string]bool {
+	off := map[string]bool{}
+	for _, name := range stack {
+		off[name] = !slices.Contains(in.Desired, name)
+	}
+	return off
 }
 
 // Half is the current situation of one half.
@@ -480,7 +517,19 @@ func User(in Input, h Half) ([]Step, error) {
 	}
 	images := appImageRemovals(in, h)
 	rmdirs := removals(in, h.State, Rmdir, UserTeardown, state.HomeDirs, h.Dirs)
-	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, h.Dirs)
+	kept, err := in.KeptDirs(h.Layer, h.State.Modules, unlinked)
+	if err != nil {
+		return nil, err
+	}
+	h.Layer = h.Layer.Snapshot()
+	h.Layer.Keep = slices.Collect(maps.Values(kept))
+	// A listed directory that is only there through a link that goes is made anew.
+	left := maps.Clone(h.Dirs)
+	maps.DeleteFunc(left, func(d string, _ bool) bool {
+		at, ok := kept[filepath.Join(h.Layer.Target, d)]
+		return ok && at == ""
+	})
+	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, left)
 	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
 	var steps []Step
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
@@ -494,18 +543,22 @@ func User(in Input, h Half) ([]Step, error) {
 			units = append(append(units, u), along.Units...)
 		}
 	}
-	// What these say about a link that clashes helps more than the errors above.
+	// What these say about what clashes helps more than the errors above.
+	if err := checkListedDirs(in); err != nil {
+		return nil, err
+	}
 	if err := checkHomeSteps(in, h, mkdirs, links, units, slices.Concat(unlinked, homePaths(h, images)), homePaths(h, rmdirs)); err != nil {
 		return nil, err
 	}
 	if err != nil {
 		return nil, err
 	}
-	steps = append(steps, layers.off...)
-	// After the layers, so a directory that held only deployed files is empty.
 	steps = append(steps, unlinks...)
 	steps = append(steps, images...)
 	steps = append(steps, rmdirs...)
+	// Last, as they remove the directories that they created once those are empty,
+	// and those above that still hold their files.
+	steps = append(steps, layers.off...)
 	steps = append(steps, packageRemovals(in, h, AURRemove, state.AUR)...)
 	steps = append(steps, additions(in, h.State, Install, AURInstall, state.AUR, h.Installed)...)
 	steps = append(steps, mkdirs...)
@@ -652,18 +705,32 @@ func homePaths(h Half, steps []Step) []string {
 	return paths
 }
 
+// checkListedDirs refuses a directory that a desired module lists where one
+// deploys a file, or below that.
+func checkListedDirs(in Input) error {
+	declares := in.Declares(state.HomeDirs)
+	for _, name := range in.Desired {
+		for _, d := range declares[name] {
+			for _, m := range in.Desired {
+				for p := d; p != "." && in.Modules[m] != nil; p = filepath.Dir(p) {
+					if info, err := os.Stat(filepath.Join(in.Modules[m].Dir, "home", p)); err == nil && !info.IsDir() {
+						return fmt.Errorf("%s, but module %s deploys the file ~/%s from its home/; drop one of the two", dirOf(name, d), m, p)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // checkHomeSteps checks the directories and links being created or adopted, in
 // the order they are made. The rest lists what the run removes besides layers:
 // the links of units, links and files, and directories if they are empty.
 func checkHomeSteps(in Input, h Half, mkdirs, links []Step, units, gone, rmdirs []string) error {
-	if len(mkdirs)+len(links) == 0 || h.Layer == nil {
+	if len(mkdirs)+len(links) == 0 {
 		return nil
 	}
-	h.Layer = h.Layer.Snapshot()
-	off := map[string]bool{}
-	for _, name := range h.State.Modules {
-		off[name] = !slices.Contains(in.Desired, name)
-	}
+	off := in.off(h.State.Modules)
 	later, err := h.Layer.Later(units, h.State.Modules, off, gone, rmdirs)
 	if err != nil {
 		return err
@@ -719,8 +786,7 @@ func tilde(h Half, path string) string {
 }
 
 // checkHomeDirs refuses directories being created or adopted inside arcus's own
-// data, and those being created that can't be, or that would be in the way of a
-// desired module's file. It makes them in later.
+// data, and those being created that can't be. It makes them in later.
 func checkHomeDirs(in Input, h Half, dirs []Step, off map[string]bool, later *layer.Later) error {
 	for _, s := range dirs {
 		if s.Op != Mkdir && s.Op != Adopt {
@@ -733,13 +799,6 @@ func checkHomeDirs(in Input, h Half, dirs []Step, off map[string]bool, later *la
 			}
 			if s.Op == Adopt {
 				continue
-			}
-			for _, m := range in.Desired {
-				for p := d; p != "."; p = filepath.Dir(p) {
-					if info, err := os.Stat(filepath.Join(in.Modules[m].Dir, "home", p)); err == nil && !info.IsDir() {
-						return fmt.Errorf("%s, but module %s deploys the file ~/%s from its home/; drop one of the two", dirOf(s.Module, d), m, p)
-					}
-				}
 			}
 			if err := makeDir(h, host, dirOf(s.Module, d), off, later); err != nil {
 				return err
@@ -1058,10 +1117,6 @@ func removals(in Input, st *state.State, op string, stage Stage, kind string, pr
 			return []Step{{Stage: stage, Op: HandOver, Of: kind, Changes: moves}}
 		}
 		return nil
-	}
-	if op == Rmdir {
-		// Deepest first, so that one that held only the others is empty by then.
-		slices.SortStableFunc(remove, func(a, b string) int { return len(b) - len(a) })
 	}
 	if op != Disable {
 		return []Step{{Stage: stage, Op: op, Names: remove}}

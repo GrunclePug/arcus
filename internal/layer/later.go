@@ -18,11 +18,11 @@ type Later struct {
 	made     map[string]string // by place, what a directory or link was made for
 }
 
-// Later returns the tree once units are disabled, then the layers of stack in off
-// are gone, then the links and files at the paths in gone, and last the
-// directories in dirs. As in the run, a directory goes only if there is nothing
-// left in it when its turn comes, so one that a layer created stays if it holds
-// one of the others. What a layer that stays needs is left to LedgerCollisions.
+// Later returns the tree once units are disabled, the links and files at the
+// paths in gone and the layers of stack in off are gone, and with them the
+// directories in dirs and those that the layers created. As in the run, a
+// directory goes only if nothing is left in it, and not if it is in Keep. What a
+// layer that stays needs is left to LedgerCollisions.
 func (s *Stacker) Later(units, stack []string, off map[string]bool, gone, dirs []string) (*Later, error) {
 	ledgers, err := s.loadStack(stack)
 	if err != nil {
@@ -42,21 +42,8 @@ func (s *Stacker) Later(units, stack []string, off map[string]bool, gone, dirs [
 			l.links = append(l.links, at)
 		}
 	}
-	// The deepest first, as in the run.
-	rmdir := func(dirs []string) {
-		places := make([]string, len(dirs))
-		for i, d := range dirs {
-			places[i] = place(d)
-		}
-		slices.SortFunc(places, func(a, b string) int { return len(b) - len(a) })
-		for _, at := range places {
-			if info, err := os.Lstat(at); err == nil && info.IsDir() && l.empty(at) {
-				l.goes[at] = true
-			}
-		}
-	}
 
-	var created []string
+	dirs = slices.Clone(dirs)
 	for i, ledger := range ledgers {
 		if ledger == nil {
 			continue
@@ -72,14 +59,22 @@ func (s *Stacker) Later(units, stack []string, off map[string]bool, gone, dirs [
 			}
 		}
 		if off[stack[i]] {
-			created = append(created, ledger.CreatedDirs...)
+			dirs = append(dirs, ledger.CreatedDirs...)
 		}
 	}
-	rmdir(created)
 	for _, p := range gone {
 		remove(p)
 	}
-	rmdir(dirs)
+	// The deepest first, as in the run.
+	for i, d := range dirs {
+		dirs[i] = place(d)
+	}
+	slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
+	for _, at := range dirs {
+		if info, err := os.Lstat(at); err == nil && info.IsDir() && !s.keeps(at) && l.empty(at) {
+			l.goes[at] = true
+		}
+	}
 	return l, nil
 }
 
@@ -143,6 +138,32 @@ func (l *Later) Inside(host, link string) bool {
 	at := before.place(link)
 	before.goes[at] = true // what is below link is inside, wherever link leads
 	return isWithin(before.place(host), at)
+}
+
+// Dirs returns where each directory in dirs is, with symlinks resolved, or "" for
+// one that was only there through a symlink that is gone. It leaves out those at
+// or below a link in links that has yet to be made: where that leads decides.
+func (l *Later) Dirs(dirs, links []string) map[string]string {
+	var coming []string
+	for _, link := range links {
+		at := l.place(link)
+		if _, err := l.readlink(at); err != nil {
+			coming = append(coming, at)
+		}
+	}
+	out := map[string]string{}
+	for _, dir := range dirs {
+		real := followSymlinks(dir, l.readlink)
+		within := func(link string) bool { return isWithin(real, link) }
+		switch {
+		case slices.ContainsFunc(coming, within):
+		case slices.ContainsFunc(l.links, within):
+			out[dir] = ""
+		default:
+			out[dir] = real
+		}
+	}
+	return out
 }
 
 // Mkdir makes dir and what is missing above it. If it can't, it returns the path
