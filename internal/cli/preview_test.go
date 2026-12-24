@@ -226,8 +226,10 @@ func TestRemovalTakesDependenciesAlong(t *testing.T) {
 	}{
 		{"by one that another package serves", `pacman = ["app"]`, `pacman = ["other"]`, "other provides libfoo", "new other", 0},
 		{"after an AUR package that served", `aur = ["lib"]`, "", "", "new repo-lib", 0},
+		{"after an AUR package that a removal takes along", "aur = [\"lib\"]\npacman = [\"app\"]", "", "", "new repo-lib", 0},
 		{"by one that conflicts with what served", "", "", "new conflicts lib", "new repo-lib", 1},
 		{"by one that conflicts with what went along", `pacman = ["app"]`, "", "new conflicts lib", "new repo-lib", 0},
+		{"with another that conflicts with what went along", `pacman = ["app"]`, `pacman = ["other"]`, "other conflicts lib", "new other repo-lib", 0},
 	} {
 		t.Run("needed again "+tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -462,6 +464,23 @@ func TestRootOnlyUnitFile(t *testing.T) {
 			lacks(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
 		})
 	}
+
+	t.Run("an ordinary unit in a directory only root can enter", func(t *testing.T) {
+		e := newEnv(t)
+		dir, etc := filepath.Join(e.root, "etc/secret"), filepath.Join(e.root, "etc/systemd/system")
+		must(t, os.MkdirAll(dir, 0o755))
+		must(t, os.WriteFile(filepath.Join(dir, "foo.service"), []byte("[Install]\nWantedBy=multi-user.target\n"), 0o644))
+		must(t, os.MkdirAll(etc, 0o755))
+		must(t, os.Symlink("/etc/secret/foo.service", filepath.Join(etc, "foo.service")))
+		must(t, os.Chmod(dir, 0))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		run := runner(e, dir)
+		e.module("m", m, nil)
+		must(t, run("on", "-y", "m"))
+		e.nothingToDo()
+		must(t, run("off", "-y", "m"))
+		lacks(t, e.sys.Units(false), "foo.service")
+	})
 
 	t.Run("an ordinary unit", func(t *testing.T) {
 		e := newEnv(t)

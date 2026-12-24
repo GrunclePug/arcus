@@ -1210,7 +1210,9 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 		for i, s := range steps {
 			Project(h.Packages, s)
 			if s.Op == RemoveConflicting || s.Op == RemoveLocal || s.Op == Remove && s.Stage == AURRemove {
-				maps.DeleteFunc(before, func(n string, _ system.Package) bool { return slices.Contains(s.Names, n) })
+				maps.DeleteFunc(before, func(n string, _ system.Package) bool {
+					return slices.Contains(s.Names, n) || slices.Contains(s.Kept, n)
+				})
 			}
 			if s.Op != Install && s.Op != InstallLocal {
 				continue
@@ -1253,14 +1255,25 @@ func Local(in Input, h Half, steps []Step) ([]Step, error) {
 }
 
 // bringBack adds to pkgs the packages from before that installing n installs
-// again, because it needs them and an earlier removal took them along.
+// again, because it needs them and an earlier removal took them along. pacman
+// picks none that conflicts with another package.
 func bringBack(pkgs, before map[string]system.Package, n string) {
 	for _, dep := range pkgs[n].Depends {
 		if i := strings.IndexAny(dep, "<>="); i >= 0 {
 			dep = dep[:i]
 		}
-		were := satisfiers(before, dep, n, pkgs[n])
-		if len(were) == 0 || len(satisfiers(pkgs, dep, "", system.Package{})) > 0 {
+		if len(satisfiers(pkgs, dep, "", system.Package{})) > 0 {
+			continue
+		}
+		were := slices.DeleteFunc(satisfiers(before, dep, "", system.Package{}), func(q string) bool {
+			for by, p := range pkgs {
+				if conflicts(p, q, before[q]) || conflicts(before[q], by, p) {
+					return true
+				}
+			}
+			return false
+		})
+		if len(were) == 0 {
 			continue
 		}
 		q := were[0]

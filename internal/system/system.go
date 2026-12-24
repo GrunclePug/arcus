@@ -610,10 +610,11 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			return nil
 		}
 		_, st, err := unitFile(root, dirs, name)
-		if err != nil {
+		hidden := errors.Is(err, iofs.ErrPermission) // the link is enough
+		if err != nil && !hidden {
 			return err
 		}
-		if st == unitFound {
+		if st == unitFound || hidden {
 			enabled[name] = true
 		}
 		return nil
@@ -644,7 +645,7 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			continue
 		}
 		unitPath, st, err := unitFile(root, dirs, targetBase)
-		if err != nil {
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
 			return nil, err
 		}
 		if st != unitFound {
@@ -1097,7 +1098,7 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 						// The template's [Install] counts, not that of a file
 						// of the instance's own; but a mask there does.
 						_, dst, err := unitFile(root, dirs, def)
-						if err != nil {
+						if err != nil && !errors.Is(err, iofs.ErrPermission) {
 							return DisableImpact{}, err
 						}
 						if dst == unitFound && inst.installableFor(def) {
