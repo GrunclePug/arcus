@@ -179,7 +179,9 @@ func (l *Later) Mkdir(dir, by string) (at, what string) {
 	if l.made[real] != "" {
 		return "", ""
 	}
-	if info, err := os.Lstat(real); (err != nil || !info.IsDir()) && (real != place || err == nil && !l.gone(real)) {
+	info, err := os.Lstat(real)
+	there := err == nil && !l.gone(real)
+	if !(there && info.IsDir()) && (real != place || there) {
 		return dir, l.made[place]
 	}
 	l.made[real] = by

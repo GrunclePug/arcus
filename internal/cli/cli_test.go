@@ -2633,6 +2633,39 @@ func TestHomeDirForAFile(t *testing.T) {
 	assertSame(t, before, e.snapshot())
 }
 
+// A module can't deploy a file where another one has a link now: it would cover
+// the link, and arcus would lose track of that.
+func TestHomeFileOverALink(t *testing.T) {
+	e := newEnv(t)
+	e.module("a", "", map[string]string{"home/q": "a"})
+	e.module("b", `links = { "q" = "T" }`, nil)
+	must(t, e.run("on", "-y", "b"))
+	before := e.snapshot()
+	if err := e.run("on", "-y", "a"); err == nil || !strings.Contains(err.Error(), "module b links ~/q, but module a deploys files there from its home/") {
+		t.Fatalf("on a = %v", err)
+	}
+	assertSame(t, before, e.snapshot())
+}
+
+// The plan knows that a new link leads nowhere when its target goes in the run.
+func TestHomeLinkBelowALinkToADirectoryThatGoes(t *testing.T) {
+	const b = "conflicts = [\"a\"]\nlinks = { \"x\" = \"S\", \"x/y\" = \"T\" }\n"
+	e := newEnv(t)
+	e.module("a", "", map[string]string{"home/S/w": "a"})
+	e.module("b", b, nil)
+	must(t, e.run("on", "-y", "a"))
+	before := e.snapshot()
+	if err := e.run("on", "-y", "b"); err == nil || !strings.Contains(err.Error(), "module b links ~/x/y to ~/T, but module b links ~/x to ~/S, which isn't a directory") {
+		t.Fatalf("on b = %v", err)
+	}
+	assertSame(t, before, e.snapshot())
+	e.module("b", b+`dirs = ["S"]`, nil)
+	must(t, e.run("on", "-y", "b"))
+	if got := e.homeTree(); got != "S S/y>T x>S" {
+		t.Errorf("on b left %q", got)
+	}
+}
+
 // A symlink that goes in the same run no longer leads its path elsewhere, so what
 // is linked below it then doesn't clash with a link in its old target.
 func TestHomeLinkBelowASymlinkThatGoes(t *testing.T) {
