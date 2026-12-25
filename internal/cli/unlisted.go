@@ -152,7 +152,7 @@ now    = false
 func collapseAlso(root string, dirs, units []string) ([]string, error) {
 	reach := map[string]map[string]bool{}
 	for _, u := range units {
-		also, err := system.WithAlso(root, dirs, []string{u})
+		also, err := system.WithAlso(root, dirs, nil, []string{u})
 		if err != nil {
 			return nil, err
 		}

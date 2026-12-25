@@ -433,7 +433,7 @@ func (a *app) unlistedUnits(in plan.Input, user bool) ([]string, error) {
 	for _, names := range in.Declares(kind) {
 		declared = append(declared, names...)
 	}
-	withAlso, err := system.WithAlso(a.root, dirs, declared)
+	withAlso, err := system.WithAlso(a.root, dirs, nil, declared)
 	if err != nil {
 		return nil, err
 	}

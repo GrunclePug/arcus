@@ -316,16 +316,21 @@ func TestAppImageReplacesAHomeLink(t *testing.T) {
 	}
 }
 
-// And the other way round: the AppImage goes before the link is made.
+// And the other way round: the AppImage goes before the link is made, and so does
+// the listed directory it was in.
 func TestHomeLinkReplacesAnAppImage(t *testing.T) {
-	e := newEnv(t)
-	r := e.serveAppImages(map[string]string{"/app": "app"})
-	e.appImageModule(r, "/app", "app", "")
-	must(t, e.run("on", "-y", "desk"))
-	e.module("desk", "links = { \"Applications/app.AppImage\" = \"Sync/app\" }\n", nil)
-	must(t, e.run("apply", "-y"))
-	if got, err := os.Readlink(filepath.Join(e.home, appRel)); err != nil || got != filepath.Join(e.home, "Sync/app") {
-		t.Errorf("after apply: %q, %v", got, err)
+	for _, p := range []string{appRel, "Applications"} {
+		t.Run(p, func(t *testing.T) {
+			e := newEnv(t)
+			r := e.serveAppImages(map[string]string{"/app": "app"})
+			e.module("desk", fmt.Sprintf("dirs = [\"Applications\"]\n[appimages.app]\nurl = %q\nsha256 = %q\n", r.URL+"/app", sha("app")), nil)
+			must(t, e.run("on", "-y", "desk"))
+			e.module("desk", fmt.Sprintf("links = { %q = \"Sync/app\" }\n", p), nil)
+			must(t, e.run("apply", "-y"))
+			if got, err := os.Readlink(filepath.Join(e.home, p)); err != nil || got != filepath.Join(e.home, "Sync/app") {
+				t.Errorf("after apply: %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -352,5 +357,28 @@ func TestAppImageOffWhenTheRemoveFails(t *testing.T) {
 	}
 	if st := e.state(false); len(st.AppImages) != 0 || len(st.Owned) != 0 {
 		t.Errorf("records left: %+v", st)
+	}
+}
+
+// The directory of an AppImage goes with it when the module that listed or made
+// the directory went first.
+func TestAppImageInAnothersDirectory(t *testing.T) {
+	for _, base := range []struct {
+		manifest string
+		files    map[string]string
+	}{{manifest: `dirs = ["Applications"]`}, {files: map[string]string{"home/Applications/w": "w"}}} {
+		e := newEnv(t)
+		r := e.serveAppImages(map[string]string{"/app": "app"})
+		e.module("base", base.manifest, base.files)
+		e.appImageModule(r, "/app", "app", "")
+		must(t, e.run("on", "-y", "base"))
+		must(t, e.run("on", "-y", "desk"))
+		for _, step := range []struct{ off, want string }{{"base", "Applications " + appRel}, {"desk", ""}} {
+			must(t, e.run("off", "-y", step.off))
+			if got := e.homeTree(); got != step.want {
+				t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+			}
+			e.plans("Nothing to do.")
+		}
 	}
 }

@@ -63,6 +63,11 @@ type Stacker struct {
 	// tree before reading it.
 	SourceReadable func(path string, info os.FileInfo) error
 
+	// Keep are the directories, with symlinks resolved, that stay although a
+	// layer created them, because a module that is on needs them. Kept records
+	// one that no layer does any more.
+	Keep []string
+	Kept func(dir string) error
 	// Warn receives non-fatal diagnostics. Defaults to slog.
 	Warn func(format string, args ...any)
 
@@ -501,6 +506,29 @@ func (s *Stacker) Frees(module string, hosts []string, freed map[string]bool) er
 	return nil
 }
 
+// Uncovers returns, for every host path that the layers of stack in off have on
+// top, where the file is that it has once they are off, or "" if it has none.
+func (s *Stacker) Uncovers(stack []string, off map[string]bool) (map[string]string, error) {
+	under, settled := map[string]string{}, map[string]bool{}
+	for _, name := range slices.Backward(stack) {
+		l, err := s.LoadLedger(name)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			if !off[name] {
+				settled[e.Host] = true
+			} else if !settled[e.Host] {
+				under[e.Host] = e.Backup
+			}
+		}
+	}
+	return under, nil
+}
+
 const (
 	activateSymlinkAdvice = "remove it first"
 	teardownSymlinkAdvice = "make it a real directory again, with everything that was in it back in place if you moved it"
@@ -741,25 +769,30 @@ func (s *Stacker) hostAliasesWithCleared(host, clearedDir string) []string {
 	real := resolveHost(host, clearedDir, s.followSymlinks)
 	if real != host {
 		out = append(out, real)
-		realTarget := s.followSymlinks(s.Target)
-		if realTarget != s.Target && isWithin(real, realTarget) {
-			if rel, err := filepath.Rel(realTarget, real); err == nil {
-				if norm := filepath.Join(s.Target, rel); norm != host && norm != real {
-					out = append(out, norm)
-				}
-			}
+		if norm := s.belowTarget(real); norm != host && norm != real {
+			out = append(out, norm)
 		}
 	}
 	return out
 }
 
-// Inside reports whether host is at link or below it, also under another name
-// that a symlink gives it, once what is at the paths in gone is gone.
-func (s *Stacker) Inside(host, link string, gone []string) bool {
-	l := s.Later(gone)
-	at := l.place(link)
-	l.now[at] = "" // what is below link is inside, wherever link leads
-	return isWithin(l.place(host), at)
+// belowTarget maps real, a path with its symlinks resolved, back under Target
+// when Target itself resolves through a symlink.
+func (s *Stacker) belowTarget(real string) string {
+	if rel, err := filepath.Rel(s.followSymlinks(s.Target), real); err == nil && filepath.IsLocal(rel) {
+		return filepath.Join(s.Target, rel)
+	}
+	return real
+}
+
+// Place returns where host is, with the symlinks above it resolved, so that it
+// is still found when they are gone.
+func (s *Stacker) Place(host string) string {
+	return s.belowTarget(resolveHost(host, "", s.followSymlinks))
+}
+
+func (s *Stacker) keeps(dir string) bool {
+	return slices.Contains(s.Keep, s.followSymlinks(dir))
 }
 
 func collidesAny(a, b []string) bool {
@@ -865,45 +898,49 @@ func (s *Stacker) LedgerCollisions(host string, stack []string, off map[string]b
 }
 
 // InTheWay returns what is sure to keep a link to target from being made at
-// host once the layers of stack in off are gone and the paths in freed are too:
+// host in later, once the layers of stack that go are off:
 //   - the entry whose replaced file comes back there, and its module;
 //   - or, as an entry with only a Host, what is at host now and stays. A module
 //     with it has files in that directory, so it has to go off before the
 //     directory is moved.
 //
-// LedgerCollisions must have ruled out the layers that stay. What isn't sure
-// shows when the link is made: whether a directory that arcus may remove is
-// empty by then, where host is once a symlink above it goes, and which symlinks
-// to a unit go when it is disabled.
-func (s *Stacker) InTheWay(host, target string, stack []string, off map[string]bool, freed []string) (e Entry, by string, err error) {
+// LedgerCollisions must have ruled out the layers that stay, and Link what is
+// at host once a symlink above it goes. What isn't sure shows when the link is
+// made.
+func (s *Stacker) InTheWay(host, target string, stack []string, later *Later) (e Entry, by string, err error) {
 	ledgers, err := s.loadStack(stack)
 	if err != nil {
 		return Entry{}, "", err
 	}
-	above := s.symlinkedParent(host)
-	if slices.Contains(freed, above) || slices.ContainsFunc(ledgers, func(l *Ledger) bool { return l != nil && l.find(above) >= 0 }) {
+	place := later.place(host)
+	if place != today(host) {
 		return Entry{}, "", nil
 	}
 
+	info, err := os.Lstat(host)
+	if err != nil && !isAbsent(err) {
+		return Entry{}, "", err
+	}
+	moved := err == nil && info.Mode()&os.ModeSymlink != 0
+
 	hosts := s.hostAliases(host)
-	at := func(p string) bool { return slices.Contains(hosts, p) }
-	clears := slices.ContainsFunc(freed, func(f string) bool { return slices.ContainsFunc(s.hostAliases(f), at) })
 	inside := ""
 	seen := map[string]bool{}
 	for i, l := range ledgers {
 		if l == nil {
 			continue
 		}
-		clears = clears || off[stack[i]] && slices.ContainsFunc(l.CreatedDirs, at)
 		for _, e := range l.Entries {
 			if !isWithin(e.Host, s.Target) {
 				return Entry{}, "", nil // recorded under another name of $HOME
 			}
-			// No layer keeps a backup at host, so one there moves away.
-			clears = clears || at(e.Backup)
-			below := slices.ContainsFunc(hosts, func(h string) bool { return h != e.Host && isWithin(e.Host, h) })
-			if seen[e.Host] || !at(e.Host) && !below {
+			at := slices.Contains(hosts, e.Host)
+			below := !at && slices.ContainsFunc(hosts, func(h string) bool { return isWithin(e.Host, h) })
+			if seen[e.Host] || !at && !below {
 				continue
+			}
+			if below && moved {
+				return Entry{}, "", nil // CheckTeardown says to put the directory back
 			}
 			seen[e.Host] = true // the lowest layer has the file that comes back
 			back := false
@@ -922,22 +959,11 @@ func (s *Stacker) InTheWay(host, target string, stack []string, off map[string]b
 					return Entry{}, "", nil
 				}
 				return e, stack[i], nil
-			default:
-				// Teardown leaves a copy whose backup is missing (see planStep).
-				clears = clears || e.Kind == KindLink || e.Backup == ""
 			}
 		}
 	}
 
-	info, err := os.Lstat(host)
-	switch {
-	case clears || errors.Is(err, iofs.ErrNotExist):
-		return Entry{}, "", nil
-	case err != nil:
-		return Entry{}, "", err
-	case info.Mode()&os.ModeSymlink != 0 && slices.ContainsFunc(s.CopyDirs, func(d string) bool {
-		return isWithin(s.followSymlinks(filepath.Dir(host)), s.followSymlinks(d))
-	}):
+	if later.free(place) {
 		return Entry{}, "", nil
 	}
 	return Entry{Host: host}, inside, nil
@@ -1128,7 +1154,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 		returning := off[name] && restacked[name] && name != module
 		if deactivating {
 			for _, d := range l.CreatedDirs {
-				inv.departingDirs[d] = true
+				inv.departingDirs[d] = !s.keeps(d)
 			}
 			for _, e := range l.Entries {
 				inv.offHosts[e.Host] = true
@@ -1997,8 +2023,9 @@ func (s *Stacker) yieldHeldDirs(module string) error {
 // parent. A directory still holding other layers' files or directories is
 // handed to each of their ledgers, so it is cleaned up when the last of them
 // goes; handing it to one alone would lose it if that one were rolled back.
+// One in Keep counts as not empty, and passes to Kept if no ledger takes it.
 // The error lists the hand-overs that failed to save and the empty
-// directories no ledger took that could not be removed; a non-empty
+// directories no ledger took that could not be removed; any other non-empty
 // directory no ledger took (other programs' files) is left, as before.
 func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 	dirs := slices.Clone(l.CreatedDirs)
@@ -2012,7 +2039,10 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 			errs = append(errs, perr)
 			continue
 		}
-		err := syscall.Rmdir(dir)
+		err, keep := error(syscall.ENOTEMPTY), s.keeps(dir)
+		if !keep {
+			err = syscall.Rmdir(dir)
+		}
 		if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
@@ -2036,6 +2066,11 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 			}
 			taken = true
 		}
+		if keep && !taken {
+			if kerr := s.Kept(dir); kerr != nil {
+				errs = append(errs, fmt.Errorf("could not record %s: %w", dir, kerr))
+			}
+		}
 		if taken || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 			continue
 		}
@@ -2046,6 +2081,17 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 		errs = append(errs, fmt.Errorf("removing %s: %w", dir, err))
 	}
 	return errors.Join(errs...)
+}
+
+// RemoveDirs removes dirs, given as Place returns them, the way a layer of
+// activeStack that goes removes those it created. One that holds files of a
+// layer goes with that layer.
+func (s *Stacker) RemoveDirs(dirs, activeStack []string) error {
+	stack, err := s.loadStack(activeStack)
+	if err != nil {
+		return err
+	}
+	return s.removeCreatedDirs(&Ledger{CreatedDirs: dirs}, stack)
 }
 
 // Rollback undoes a module's layer as if it were the top of the stack. It is

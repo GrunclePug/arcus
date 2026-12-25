@@ -935,6 +935,26 @@ func IndirectEnabled(root string, dirs []string, enabled map[string]bool, candid
 	return all, any, nil
 }
 
+// Wanted reports whether a *.wants, *.requires or *.upholds directory in dirs[0]
+// has a link for unit.
+func Wanted(root string, dirs []string, unit string) (bool, error) {
+	root = cleanRoot(root)
+	dir0, _, _, err := resolveInRoot(root, dirs[0])
+	if err != nil {
+		return false, err
+	}
+	entries, err := os.ReadDir(dir0)
+	if err != nil {
+		return false, err
+	}
+	found := false
+	err = walkDepLinks(root, dir0, entries, func(name, _ string, devNull, _ bool) error {
+		found = found || name == unit && !devNull
+		return nil
+	})
+	return found, err
+}
+
 func isDepDir(name string) bool {
 	return strings.HasSuffix(name, ".wants") || strings.HasSuffix(name, ".requires") || strings.HasSuffix(name, ".upholds")
 }
@@ -973,7 +993,10 @@ func UnitDirs(root, configHome, dataHome string, user bool) []string {
 // dirs. For bare templates reached through Also=, DefaultInstance= is emitted
 // as a concrete instance and updates %i for subsequent Also= lines in that
 // template. Unreadable (permission denied) unit files add nothing.
-func WithAlso(root string, dirs, units []string) ([]string, error) {
+//
+// moved, if not nil, looks at the files as they will be: it says where the file
+// is now that a path in dirs will have, or "" if it will have none.
+func WithAlso(root string, dirs []string, moved map[string]string, units []string) ([]string, error) {
 	root = cleanRoot(root)
 	var out []string
 	emitted := map[string]bool{}
@@ -1007,7 +1030,7 @@ func WithAlso(root string, dirs, units []string) ([]string, error) {
 		if !tpl {
 			emit(u)
 		}
-		path, st, err := unitFile(root, dirs, u)
+		path, st, err := unitFileIn(root, dirs, moved, u)
 		if err != nil {
 			return nil, err
 		}
@@ -1160,10 +1183,11 @@ func DisableClosure(root string, dirs []string, enabled map[string]bool, unit st
 // `systemctl enable` can use to enable it (non-empty WantedBy=, RequiredBy=,
 // UpheldBy=, or Alias= for non-instance units; Also= alone does not count).
 // Returns iofs.ErrPermission when the unit file cannot be read so callers
-// can handle unreadable root-only files according to context.
-func Installable(root string, dirs []string, unit string) (bool, error) {
+// can handle unreadable root-only files according to context. The files are
+// moved as in WithAlso.
+func Installable(root string, dirs []string, moved map[string]string, unit string) (bool, error) {
 	root = cleanRoot(root)
-	path, st, err := unitFile(root, dirs, unit)
+	path, st, err := unitFileIn(root, dirs, moved, unit)
 	if err != nil {
 		return false, err
 	}
@@ -1310,39 +1334,50 @@ const (
 // returns unitMasked or unitBroken immediately and shadows lower dirs and the
 // template.
 func unitFile(root string, dirs []string, unit string) (string, unitStatus, error) {
-	path, st, err := lookupUnit(root, dirs, unit)
+	return unitFileIn(root, dirs, nil, unit)
+}
+
+// unitFileIn is unitFile with the files moved as in WithAlso.
+func unitFileIn(root string, dirs []string, moved map[string]string, unit string) (string, unitStatus, error) {
+	path, st, err := lookupUnit(root, dirs, moved, unit)
 	if err != nil || st != unitNotFound {
 		return path, st, err
 	}
 	if tpl := Template(unit); tpl != unit {
-		return lookupUnit(root, dirs, tpl)
+		return lookupUnit(root, dirs, moved, tpl)
 	}
 	return "", unitNotFound, nil
 }
 
 // UnitFile returns the path of the file that systemd reads for unit, its
-// template's if it has none of its own, or "" if there is none.
-func UnitFile(root string, dirs []string, unit string) (string, error) {
-	path, _, err := unitFile(cleanRoot(root), dirs, unit)
+// template's if it has none of its own, or "" if there is none. The files are
+// moved as in WithAlso.
+func UnitFile(root string, dirs []string, moved map[string]string, unit string) (string, error) {
+	path, _, err := unitFileIn(cleanRoot(root), dirs, moved, unit)
 	return path, err
 }
 
-func lookupUnit(root string, dirs []string, name string) (string, unitStatus, error) {
+func lookupUnit(root string, dirs []string, moved map[string]string, name string) (string, unitStatus, error) {
 	if !validUnitName(name) {
 		return "", unitNotFound, nil
 	}
 	for _, dir := range dirs {
-		rdir, dfi, ddev, derr := resolveInRoot(root, dir)
-		if ddev || isBrokenLink(derr) {
+		p, ok := moved[filepath.Join(dir, name)]
+		if !ok {
+			rdir, dfi, ddev, derr := resolveInRoot(root, dir)
+			if ddev || isBrokenLink(derr) {
+				continue
+			}
+			if derr != nil {
+				return "", unitNotFound, derr
+			}
+			if !dfi.IsDir() {
+				continue
+			}
+			p = filepath.Join(rdir, name)
+		} else if p == "" {
 			continue
 		}
-		if derr != nil {
-			return "", unitNotFound, derr
-		}
-		if !dfi.IsDir() {
-			continue
-		}
-		p := filepath.Join(rdir, name)
 		fi, err := os.Lstat(p)
 		if errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
