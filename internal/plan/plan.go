@@ -340,6 +340,20 @@ func (in Input) neededDirs() map[string][]string {
 	return needed
 }
 
+// NeededAt returns the first desired module that needs the directory at place in
+// $HOME (see layer.Stacker.Place), and what the module calls it.
+func (in Input) NeededAt(l *layer.Stacker, place string) (mod, dir string) {
+	needed := in.neededDirs()
+	for _, mod := range in.Desired {
+		for _, dir := range needed[mod] {
+			if l.Place(filepath.Join(l.Target, dir)) == place {
+				return mod, dir
+			}
+		}
+	}
+	return "", ""
+}
+
 // KeptDirs returns where each directory in $HOME that the desired modules need
 // is once the links at unlinked and the layers of stack that aren't desired are
 // gone (see layer.Later.Dirs).

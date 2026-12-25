@@ -1688,6 +1688,16 @@ func TestHomeDirsInOneRun(t *testing.T) {
 		{name: "one at a link to another module's", mine: "data", a: `links = { "P" = "data" }`, edit: "dirs = [\"P\"]\nlinks = { \"P\" = \"data\" }", b: `dirs = ["data"]`, want: []string{"on b: P>data data", "off b: P>data data", "off a: data"}},
 		{name: "one with another module's file", a: `dirs = ["Apps"]`, file: "Apps/x", want: []string{"on b: Apps Apps/x", "off a: Apps Apps/x", "off b: "}},
 		{name: "one with another module's link", a: `dirs = ["Apps"]`, b: `links = { "Apps/x" = "S" }`, want: []string{"on b: Apps Apps/x>S", "off a: Apps Apps/x>S", "off b: "}},
+
+		{name: "one that the files made, with another module's link", home: map[string]string{"p/q/r/w": "w"}, b: `links = { "p/q/x" = "S" }`, want: []string{"on b: p p/q p/q/r p/q/r/w p/q/x>S", "off a: p p/q p/q/x>S", "off b: "}},
+		{name: "one that the files made, with another module's listed one", home: pic, b: `dirs = ["Pictures/d"]`, want: []string{"on b: Pictures Pictures/d Pictures/w.png", "off a: Pictures Pictures/d", "off b: "}},
+		{name: "one that the files made, with another module's link and file", home: pic, b: `links = { "Pictures/x" = "S" }`, file: "Pictures/y", want: []string{"on b: Pictures Pictures/w.png Pictures/x>S Pictures/y", "off a: Pictures Pictures/x>S Pictures/y", "off b: "}},
+		{name: "one that the files made, back before the link goes", home: pic, b: `links = { "Pictures/x" = "S" }`, want: []string{"on b: Pictures Pictures/w.png Pictures/x>S", "off a: Pictures Pictures/x>S", "on a: Pictures Pictures/w.png Pictures/x>S", "off b: Pictures Pictures/w.png", "off a: "}},
+		{name: "one of the user's, with another module's link", mine: "Pictures", home: pic, b: `links = { "Pictures/x" = "S" }`, want: []string{"on b: Pictures Pictures/w.png Pictures/x>S", "off a: Pictures Pictures/x>S", "off b: Pictures"}},
+		{name: "a swap of files for a link next to them", home: pic, b: swap + `links = { "Pictures/x" = "S" }`, want: []string{"on b: Pictures Pictures/x>S", "off b: "}},
+		{name: "a swap of files for a listed one below", home: pic, b: swap + `dirs = ["Pictures/d"]`, want: []string{"on b: Pictures Pictures/d", "off b: "}},
+		{name: "a module's only file, dropped for a link next to it", home: pic, edit: `links = { "Pictures/x" = "S" }`, drop: "Pictures", want: []string{"apply: Pictures Pictures/x>S", "off a: "}},
+		{name: "a file that its module drops for a link next to it", home: map[string]string{"Pictures/w.png": "w", ".rc": "a"}, edit: `links = { "Pictures/x" = "S" }`, drop: "Pictures", want: []string{"apply: .rc Pictures Pictures/x>S", "off a: "}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1723,6 +1733,55 @@ func TestHomeDirsInOneRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A directory that a module's files made, and that another module's link kept,
+// makes room for a third one's link to it, unless something else is in it.
+func TestHomeDirKeptForALinkMakesRoom(t *testing.T) {
+	for _, mine := range []bool{false, true} {
+		e := newEnv(t)
+		e.module("a", "", map[string]string{"home/p/w": "a"})
+		e.module("b", `links = { "p/x" = "S" }`, nil)
+		e.module("c", "conflicts = [\"b\"]\ndirs = [\"S\"]\nlinks = { \"p\" = \"S\", \"p/y\" = \"T\" }", nil)
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "b"))
+		must(t, e.run("off", "-y", "a"))
+		want := "S S/y>T p>S"
+		if mine {
+			must(t, os.WriteFile(filepath.Join(e.home, "p/mine"), nil, 0o644))
+			want = "p p/mine p/x>S"
+		}
+		if err := e.run("on", "-y", "c"); (err != nil) != mine {
+			t.Errorf("on c = %v", err)
+		}
+		if got := e.homeTree(); got != want {
+			t.Errorf("on c left %q, want %q", got, want)
+		}
+		if mine {
+			must(t, e.run("off", "-y", "b"))
+			if got := e.homeTree(); got != "p p/mine" {
+				t.Errorf("off b left %q", got)
+			}
+		}
+	}
+}
+
+// A module can need a directory under another name than the files that made it.
+func TestHomeDirKeptUnderAnotherName(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.Mkdir(filepath.Join(e.home, "S"), 0o755))
+	must(t, os.Symlink(filepath.Join(e.home, "S"), filepath.Join(e.home, "x")))
+	e.module("a", "", map[string]string{"home/S/y/w": "a"})
+	e.module("b", `links = { "x/y/z" = "T" }`, nil)
+	must(t, e.run("on", "-y", "a"))
+	must(t, e.run("on", "-y", "b"))
+	for _, step := range []struct{ off, want string }{{"a", "S S/y S/y/z>T x>S"}, {"b", "S x>S"}} {
+		must(t, e.run("off", "-y", step.off))
+		if got := e.homeTree(); got != step.want {
+			t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+		}
+		e.plans("Nothing to do.")
 	}
 }
 
@@ -1769,12 +1828,12 @@ func TestHomeDirsBelowALinkedHome(t *testing.T) {
 	must(t, os.Symlink(real, e.home))
 	link := e.home
 	e.module("a", "dirs = [\"Apps\", \"S\"]\nlinks = { \"x\" = \"S\" }", nil)
-	e.module("b", "", map[string]string{"home/Apps/x": "b", "home/p/w": "b"})
-	e.module("c", `dirs = ["p"]`, nil)
+	e.module("b", "", map[string]string{"home/Apps/x": "b", "home/p/w": "b", "home/q/w": "b"})
+	e.module("c", `dirs = ["p", "q/d"]`, nil)
 	for _, m := range []string{"a", "b", "c"} {
 		must(t, e.run("on", "-y", m))
 	}
-	for _, step := range []struct{ off, want string }{{"a", "Apps Apps/x p p/w"}, {"b", "p"}, {"c", ""}} {
+	for _, step := range []struct{ off, want string }{{"a", "Apps Apps/x p p/w q q/d q/w"}, {"b", "p q q/d"}, {"c", ""}} {
 		must(t, e.run("off", "-y", step.off))
 		e.home = real // where homeTree looks
 		if got := e.homeTree(); got != step.want {

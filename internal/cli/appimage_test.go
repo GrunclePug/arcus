@@ -360,20 +360,25 @@ func TestAppImageOffWhenTheRemoveFails(t *testing.T) {
 	}
 }
 
-// The directory of an AppImage goes with it when the module that listed the
-// directory went first.
-func TestAppImageInAListedDirectory(t *testing.T) {
-	e := newEnv(t)
-	r := e.serveAppImages(map[string]string{"/app": "app"})
-	e.module("base", `dirs = ["Applications"]`, nil)
-	e.appImageModule(r, "/app", "app", "")
-	must(t, e.run("on", "-y", "base"))
-	must(t, e.run("on", "-y", "desk"))
-	for _, step := range []struct{ off, want string }{{"base", "Applications " + appRel}, {"desk", ""}} {
-		must(t, e.run("off", "-y", step.off))
-		if got := e.homeTree(); got != step.want {
-			t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+// The directory of an AppImage goes with it when the module that listed or made
+// the directory went first.
+func TestAppImageInAnothersDirectory(t *testing.T) {
+	for _, base := range []struct {
+		manifest string
+		files    map[string]string
+	}{{manifest: `dirs = ["Applications"]`}, {files: map[string]string{"home/Applications/w": "w"}}} {
+		e := newEnv(t)
+		r := e.serveAppImages(map[string]string{"/app": "app"})
+		e.module("base", base.manifest, base.files)
+		e.appImageModule(r, "/app", "app", "")
+		must(t, e.run("on", "-y", "base"))
+		must(t, e.run("on", "-y", "desk"))
+		for _, step := range []struct{ off, want string }{{"base", "Applications " + appRel}, {"desk", ""}} {
+			must(t, e.run("off", "-y", step.off))
+			if got := e.homeTree(); got != step.want {
+				t.Errorf("off %s left %q, want %q", step.off, got, step.want)
+			}
+			e.plans("Nothing to do.")
 		}
-		e.plans("Nothing to do.")
 	}
 }
