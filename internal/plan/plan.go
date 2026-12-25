@@ -315,8 +315,14 @@ func (in Input) Reconcile(st *state.State, kind string, present map[string]bool)
 	}
 	if kind == state.HomeDirs {
 		// A recorded directory can't go while a module needs it, so that module
-		// keeps the record.
+		// keeps the record. One that makes way for a link of the module goes.
 		declares = in.neededDirs()
+		for name, dirs := range declares {
+			m := in.Modules[name]
+			declares[name] = slices.DeleteFunc(dirs, func(d string) bool {
+				return m.Links[d] != "" && !slices.Contains(m.Dirs, d)
+			})
+		}
 	}
 	return st.Reconcile(kind, in.Desired, declares, in.keepOnRelease(kind), present)
 }
@@ -340,6 +346,20 @@ func (in Input) neededDirs() map[string][]string {
 		needed[name] = all
 	}
 	return needed
+}
+
+// NeededAt returns the first desired module that needs the directory at place in
+// $HOME (see layer.Stacker.Place), and what the module calls it.
+func (in Input) NeededAt(l *layer.Stacker, place string) (mod, dir string) {
+	needed := in.neededDirs()
+	for _, mod := range in.Desired {
+		for _, dir := range needed[mod] {
+			if l.Place(filepath.Join(l.Target, dir)) == place {
+				return mod, dir
+			}
+		}
+	}
+	return "", ""
 }
 
 // KeptDirs returns where each directory in $HOME that the desired modules need
@@ -569,7 +589,7 @@ func User(in Input, h Half) ([]Step, error) {
 		}
 	}
 	// What these say about what clashes helps more than the errors above.
-	if err := checkListedDirs(in); err != nil {
+	if err := checkFiles(in); err != nil {
 		return nil, err
 	}
 	if err := checkHomeSteps(in, h, mkdirs, links, units, slices.Concat(unlinked, homePaths(h, images)), homePaths(h, rmdirs)); err != nil {
@@ -934,22 +954,40 @@ func homePaths(h Half, steps []Step) []string {
 	return paths
 }
 
-// checkListedDirs refuses a directory that a desired module lists where one
-// deploys a file, or below that.
-func checkListedDirs(in Input) error {
-	declares := in.Declares(state.HomeDirs)
-	for _, name := range in.Desired {
-		for _, d := range declares[name] {
-			for _, m := range in.Desired {
-				for p := d; p != "." && in.Modules[m] != nil; p = filepath.Dir(p) {
-					if info, err := os.Stat(filepath.Join(in.Modules[m].Dir, "home", p)); err == nil && !info.IsDir() {
-						return fmt.Errorf("%s, but module %s deploys the file ~/%s from its home/; drop one of the two", dirOf(name, d), m, p)
-					}
+// checkFiles refuses a directory or a link that a desired module lists where one
+// deploys a file, or below that. It may be in place already: the file would take
+// the place of a link, and arcus would lose track of it.
+func checkFiles(in Input) error {
+	fileAt := func(p string, stat func(string) (os.FileInfo, error)) (mod, at string) {
+		for _, m := range in.Desired {
+			for at := p; at != "." && in.Modules[m] != nil; at = filepath.Dir(at) {
+				if info, err := stat(filepath.Join(in.Modules[m].Dir, "home", at)); err == nil && !info.IsDir() {
+					return m, at
 				}
+			}
+		}
+		return "", ""
+	}
+	for _, name := range in.Desired {
+		if in.Modules[name] == nil {
+			continue
+		}
+		for _, d := range in.Modules[name].Dirs {
+			if m, at := fileAt(d, os.Stat); m != "" {
+				return fmt.Errorf("%s, but module %s deploys the file ~/%s from its home/; drop one of the two", dirOf(name, d), m, at)
+			}
+		}
+		for _, p := range slices.Sorted(maps.Keys(in.Modules[name].Links)) {
+			if m, _ := fileAt(p, os.Lstat); m != "" {
+				return filesAtLink(name, p, m)
 			}
 		}
 	}
 	return nil
+}
+
+func filesAtLink(mod, p, by string) error {
+	return fmt.Errorf("module %s links ~/%s, but module %s deploys files there from its home/; drop the link or the files", mod, p, by)
 }
 
 // checkHomeSteps checks the directories and links being created or adopted, in
@@ -1078,7 +1116,7 @@ func checkHomeLinks(in Input, h Half, links []Step, off map[string]bool, later *
 					return err
 				}
 				if hit {
-					return fmt.Errorf("module %s links ~/%s, but module %s deploys files there from its home/; drop the link or the files", s.Module, p, m)
+					return filesAtLink(s.Module, p, m)
 				}
 			}
 			mods, err := h.Layer.LedgerCollisions(host, h.State.Modules, off)

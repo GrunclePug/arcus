@@ -1675,7 +1675,8 @@ type homeRemoval struct {
 
 // homeGoing checks and finds the links and directories that the teardown in
 // steps removes from $HOME, by kind, before its first step: a link that goes can
-// be the way to another one. It also tells the layers which directories to keep.
+// be the way to another one. It also tells the layers which directories to keep,
+// and records those that they made for the modules that need them from then on.
 func (a *app) homeGoing(h *half, st *state.State, steps []plan.Step, in plan.Input) (map[string]homeRemoval, error) {
 	if h.name != "user" {
 		return nil, nil
@@ -1706,6 +1707,14 @@ func (a *app) homeGoing(h *half, st *state.State, steps []plan.Step, in plan.Inp
 	}
 	kept, err := in.KeptDirs(h.layer, st.Modules, unlinked)
 	h.layer.Keep = slices.Collect(maps.Values(kept))
+	h.layer.Kept = func(dir string) error {
+		mod, name := in.NeededAt(h.layer, dir)
+		if mod == "" {
+			return nil // it is only needed as what a link leads to
+		}
+		st.Own(state.HomeDirs, mod, []string{name})
+		return st.Save(h.statePath())
+	}
 	return all, err
 }
 

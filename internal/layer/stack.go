@@ -64,8 +64,10 @@ type Stacker struct {
 	SourceReadable func(path string, info os.FileInfo) error
 
 	// Keep are the directories, with symlinks resolved, that stay although a
-	// layer created them, because a module that is on needs them.
+	// layer created them, because a module that is on needs them. Kept records
+	// one that no layer does any more.
 	Keep []string
+	Kept func(dir string) error
 	// Warn receives non-fatal diagnostics. Defaults to slog.
 	Warn func(format string, args ...any)
 
@@ -2021,10 +2023,10 @@ func (s *Stacker) yieldHeldDirs(module string) error {
 // parent. A directory still holding other layers' files or directories is
 // handed to each of their ledgers, so it is cleaned up when the last of them
 // goes; handing it to one alone would lose it if that one were rolled back.
+// One in Keep counts as not empty, and passes to Kept if no ledger takes it.
 // The error lists the hand-overs that failed to save and the empty
-// directories no ledger took that could not be removed; a non-empty
-// directory no ledger took (other programs' files) is left, as before. One in
-// Keep counts as not empty.
+// directories no ledger took that could not be removed; any other non-empty
+// directory no ledger took (other programs' files) is left, as before.
 func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 	dirs := slices.Clone(l.CreatedDirs)
 	slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
@@ -2037,8 +2039,8 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 			errs = append(errs, perr)
 			continue
 		}
-		err := error(syscall.ENOTEMPTY)
-		if !s.keeps(dir) {
+		err, keep := error(syscall.ENOTEMPTY), s.keeps(dir)
+		if !keep {
 			err = syscall.Rmdir(dir)
 		}
 		if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
@@ -2063,6 +2065,11 @@ func (s *Stacker) removeCreatedDirs(l *Ledger, stack []*Ledger) error {
 				continue
 			}
 			taken = true
+		}
+		if keep && !taken {
+			if kerr := s.Kept(dir); kerr != nil {
+				errs = append(errs, fmt.Errorf("could not record %s: %w", dir, kerr))
+			}
 		}
 		if taken || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 			continue
