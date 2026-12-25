@@ -331,8 +331,8 @@ func TestNewUnitFileOutOfSight(t *testing.T) {
 	})
 }
 
-// Disabling a unit can take one along that stays. Enabling that one again can also
-// enable the first, which then loses its links after that, or stays as it is.
+// Disabling a unit can take one along that stays. If enabling that one again would
+// also enable the first, both stay, and only the links of the first go, later on.
 func TestDisableThatRestoringUndoes(t *testing.T) {
 	for _, hidden := range []bool{false, true} {
 		t.Run(map[bool]string{true: "only root reads the file", false: "everybody reads the file"}[hidden], func(t *testing.T) {
@@ -350,9 +350,8 @@ func TestDisableThatRestoringUndoes(t *testing.T) {
 				must(t, os.Chmod(unit, 0))
 			}
 			must(t, e.onStage(plan.SystemTeardown, func() { must(t, os.Chmod(unit, 0o644)) }, nil, "off", "-y", "a"))
-			e.planned("root  disable system units of a: s.socket", true)
-			// The user's plan can't tell that s.service names s.socket, so it doesn't
-			// remove the link of s.socket that enabling s.service brings back.
+			// The user's plan can't tell that s.service names s.socket.
+			e.planned("root  disable system units of a: s.socket", hidden)
 			e.planned("root  remove links of system units that their new files don't ask for: sockets.target.wants/s.socket", !hidden)
 			contains(t, e.sys.Units(false), "s.service")
 			if hidden {

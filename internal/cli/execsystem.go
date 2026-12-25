@@ -252,9 +252,6 @@ func (a *app) execRootStage(args []string) error {
 			in.Unwant = append(in.Unwant, link)
 		}
 	}
-	if stage == plan.SystemTeardown {
-		in.Disable = shown
-	}
 	if stage == plan.SystemSetup {
 		in.Enable = append([]string{}, shown...)
 	}

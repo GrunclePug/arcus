@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"errors"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -66,6 +68,15 @@ func TestUnitLinksFollowTheFile(t *testing.T) {
 		{name: "only the target left that was removed by hand",
 			old: files{"s.service": wanted + "WantedBy=graphical.target\n"}, new: files{"s.service": wanted},
 			without: multi, remove: graphical, enable: true, want: []string{multi}},
+		{name: "only the target left that was removed by hand, with an Also=",
+			old:     files{"s.service": wanted + "WantedBy=graphical.target\nAlso=s.socket\n", "s.socket": socket},
+			new:     files{"s.service": wanted + "Also=s.socket\n", "s.socket": socket},
+			without: multi, remove: graphical, enable: true, want: []string{multi, "sockets.target.wants/s.socket"}},
+		{name: "a target of an unlisted unit that was removed by hand",
+			old:     files{"s.service": wanted + "Also=t.service\n", "t.service": wanted + "WantedBy=graphical.target\n"},
+			new:     files{"s.service": wanted + "Also=t.service\n", "t.service": wanted},
+			without: "multi-user.target.wants/t.service", remove: "graphical.target.wants/t.service", enable: true,
+			want: []string{multi, "multi-user.target.wants/t.service"}},
 		{name: "all kinds of links",
 			old:    files{"s.service": wanted + "RequiredBy=a.target\nUpheldBy=b.target\nAlias=x.service y.service\n"},
 			new:    files{"s.service": wanted + "Alias=y.service\n"},
@@ -85,6 +96,11 @@ func TestUnitLinksFollowTheFile(t *testing.T) {
 			old:    files{"s.service": wanted},
 			new:    files{"s.service": service + "Also=s.socket\n", "s.socket": socket},
 			remove: multi, enable: true, want: []string{"sockets.target.wants/s.socket"}},
+		{name: "only Also= now, with a target that was removed by hand",
+			old:     files{"s.service": wanted + "Also=s.socket t.socket\n", "s.socket": socket, "t.socket": socket},
+			new:     files{"s.service": service + "Also=s.socket t.socket\n", "s.socket": socket, "t.socket": socket},
+			without: "sockets.target.wants/t.socket", remove: multi, enable: true,
+			want: []string{"sockets.target.wants/s.socket", "sockets.target.wants/t.socket"}},
 		{name: "of an instance", unit: "s@i.service",
 			old:    files{"s@.service": service + "WantedBy=a@%i.target\n"},
 			new:    files{"s@.service": service + "WantedBy=b@%i.target\n"},
@@ -180,6 +196,7 @@ func TestUnitLinksThatStay(t *testing.T) {
 	}{
 		{"same [Install]", both, "# new\n" + both, []string{rescue}, []string{rescue}},
 		{"another change", both + "Alias=x.service\n", both, []string{multi, "x.service"}, []string{multi}},
+		{"another change with an Also=", both + "Also=l.socket\n", wanted + "Also=l.socket\n", []string{graphical, multi}, []string{multi}},
 		{"a specifier", both, wanted + "WantedBy=%p.target\n", []string{graphical, multi}, []string{graphical, multi}},
 		{"only an unknown target", both, service + "Also=gone.socket\n", []string{graphical}, []string{graphical}},
 	} {
@@ -187,6 +204,7 @@ func TestUnitLinksThatStay(t *testing.T) {
 			e := newEnv(t)
 			e.sys.RealSystemctl()
 			list := unitList("system", "s.service")
+			e.systemUnit("l.socket", socket, 0o644)
 			e.module("a", list, map[string]string{unitEtc + "s.service": tt.old})
 			must(t, e.run("on", "-y", "a"))
 			dir := filepath.Join(e.root, "etc/systemd/system")
@@ -255,120 +273,201 @@ func TestUnitLinksOfAPackageStay(t *testing.T) {
 	e.hasLinks(false, multi)
 	e.nothingToDo()
 	must(t, e.run("doctor"))
+
+	// Also if the module's file asked for the same one until an edit.
+	e.module("over", "", map[string]string{unitEtc + "s.service": "# over\n" + wanted + "WantedBy=graphical.target\n"})
+	must(t, e.run("on", "-y", "over"))
+	e.module("over", "", map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"})
+	must(t, e.run("apply", "-y"))
+	e.hasLinks(false, graphical, multi)
+	e.nothingToDo()
 }
 
-// A run that stops before the new file is in place leaves the unit enabled.
-func TestUnitLinksOfAStoppedRun(t *testing.T) {
+// The user can't tell what the package's file asks for if only root can read it.
+func TestUnitLinksOfAHiddenPackageFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
 	e := newEnv(t)
 	e.sys.RealSystemctl()
-	list := unitList("system", "s.service")
-	e.module("a", list, map[string]string{unitEtc + "s.service": wanted})
+	unit := e.systemUnit("s.service", wanted, 0o644)
+	e.module("b", unitList("system", "s.service"), nil)
+	e.module("over", "", map[string]string{unitEtc + "s.service": wanted + "WantedBy=graphical.target\n"})
+	must(t, e.run("on", "-y", "b"))
+	must(t, e.run("on", "-y", "over"))
+	must(t, os.Chmod(unit, 0))
+	e.module("over", "", map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"})
+	must(t, e.run("apply", "-y"))
+	e.hasLinks(false, "graphical.target.wants/s.service", "multi-user.target.wants/s.service")
+	e.nothingToDo()
+}
+
+// A file that another module's comes from under is that module's, though the run
+// also installs a package.
+func TestUnitLinksOfAnUncoveredLayer(t *testing.T) {
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	e.module("a", unitList("system", "s.service"), map[string]string{unitEtc + "s.service": wanted})
+	e.module("over", "", map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"})
+	e.module("d", "conflicts = [\"over\"]\n[packages]\npacman = [\"foo\"]\n", nil)
 	must(t, e.run("on", "-y", "a"))
-	e.module("a", "[packages]\npacman = [\"foo\"]\n"+list, map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"})
-	if err := e.onStage(plan.Packages, func() { e.sys.Fail("pacman") }, nil, "apply", "-y"); err == nil {
-		t.Fatal("the packages stage didn't fail")
-	}
+	must(t, e.run("on", "-y", "over"))
+	must(t, e.run("on", "-y", "d"))
 	e.hasLinks(false, "multi-user.target.wants/s.service")
+	e.nothingToDo()
 }
 
-// Only the file that s.service's Also= leads to goes at the teardown.
-func TestUnitLinksOfAStoppedRunWithAlso(t *testing.T) {
-	e := newEnv(t)
-	e.sys.RealSystemctl()
-	list := unitList("system", "s.service")
-	e.module("x", "", map[string]string{unitEtc + "q.service": wanted})
-	e.module("a", list, map[string]string{unitEtc + "s.service": wanted + "Also=q.service\n"})
-	must(t, e.run("on", "-y", "x"))
-	must(t, e.run("on", "-y", "a"))
-	e.module("a", "[packages]\npacman = [\"foo\"]\n"+list, map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\nAlso=q.service\n"})
-	if err := e.onStage(plan.Packages, func() { e.sys.Fail("pacman") }, nil, "off", "-y", "x"); err == nil {
-		t.Fatal("the packages stage didn't fail")
-	}
-	e.hasLinks(false, "multi-user.target.wants/q.service", "multi-user.target.wants/s.service")
-}
-
-// Root may find a link that was shown gone or not for it to remove, or remove it at
-// another stage. The run goes on, as it does for units that root doesn't disable.
-func TestRootRemovesFewerUnitLinks(t *testing.T) {
-	const multi, graphical = "multi-user.target.wants/", "graphical.target.wants/"
-	const both = wanted + "WantedBy=graphical.target\n"
+// A run that stops before the new files are in place leaves the units enabled.
+func TestUnitLinksOfAStoppedRun(t *testing.T) {
+	const multi, graphical = "multi-user.target.wants/s.service", "graphical.target.wants/s.service"
+	const next = service + "WantedBy=graphical.target\n"
+	const userEtc = "system/etc/systemd/user/"
 	type files = map[string]string
-	list := unitList("system", "s.service")
-	run := func(name string, reads bool, test func(e *env)) {
-		t.Run(name, func(t *testing.T) {
-			if reads && os.Geteuid() == 0 {
-				t.Skip("root reads every file")
-			}
+	pkg := "[packages]\npacman = [\"foo\"]\n"
+	for _, tt := range []struct {
+		name     string
+		user     bool
+		old, new files
+		swap     bool
+		stage    plan.Stage // that fails
+		want     []string
+		then     []string // after the next run
+	}{
+		{name: "edit", old: files{unitEtc + "s.service": wanted}, new: files{unitEtc + "s.service": next},
+			stage: plan.Packages, want: []string{multi}, then: []string{graphical}},
+		// The next run can't tell any more what the old file asked for.
+		{name: "swap", old: files{unitEtc + "s.service": wanted}, new: files{unitEtc + "s.service": next},
+			swap: true, stage: plan.Packages, want: []string{multi}, then: []string{graphical, multi}},
+		{name: "user unit in a system/ tree", user: true, old: files{userEtc + "s.service": wanted}, new: files{userEtc + "s.service": next},
+			swap: true, stage: plan.SystemTeardown, want: []string{multi}, then: []string{graphical}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.sys.RealSystemctl()
-			test(e)
+			list := unitList(scopeName(tt.user), "s.service")
+			e.module("a", list, tt.old)
+			must(t, e.run("on", "-y", "a"))
+			args := []string{"apply", "-y"}
+			if tt.swap {
+				e.module("c", "conflicts = [\"a\"]\n"+pkg+list, tt.new)
+				args = []string{"on", "-y", "c"}
+			} else {
+				e.module("a", pkg+list, tt.new)
+			}
+			a := e.app("")
+			sudo := a.sudo
+			a.sudo = func(args []string) error {
+				if cmd, err := rootProtocol.Parse(args); err == nil && cmd.Op == "stage" && cmd.Operands[0] == strconv.Itoa(int(tt.stage)) {
+					return errors.New("sudo fails")
+				}
+				return sudo(args)
+			}
+			if err := a.run(args); err == nil || !strings.Contains(err.Error(), "sudo fails") {
+				t.Fatalf("err = %v, want one of the stage", err)
+			}
+			e.hasLinks(tt.user, tt.want...)
+			must(t, e.run(args...))
+			e.hasLinks(tt.user, tt.then...)
 			e.nothingToDo()
 		})
 	}
-	// rootReads runs args while only root can read the file p.
-	rootReads := func(e *env, p string, args ...string) {
-		e.t.Helper()
-		must(e.t, os.Chmod(p, 0))
-		must(e.t, e.onStage(plan.SystemTeardown, func() { must(e.t, os.Chmod(p, 0o644)) }, func() { must(e.t, os.Chmod(p, 0)) }, args...))
+}
+
+// What disables the units that go can take along one that stays, with all its links.
+func TestUnitLinksTakenAlong(t *testing.T) {
+	const multi, graphical = "multi-user.target.wants/", "graphical.target.wants/"
+	const next = service + "WantedBy=graphical.target\n"
+	for _, user := range []bool{false, true} {
+		kind := scopeName(user)
+		_, dir, lib, _ := scope(user)
+		// s.service is enabled again by the old file, but has a link of the new one now.
+		for _, args := range [][]string{{"off", "-y", "a"}, {"on", "-y", "d"}, {"apply", "-y"}} {
+			t.Run(kind+", "+args[0], func(t *testing.T) {
+				e := newEnv(t)
+				e.sys.RealSystemctl()
+				e.writeUnit(lib, "s.service", wanted)
+				e.module("b", unitList(kind, "s.service"), nil)
+				e.module("a", unitList(kind, "s.socket"), map[string]string{dir + "s.service": next, dir + "s.socket": socket + "Also=s.service\n"})
+				e.module("d", "conflicts = [\"a\"]\n", map[string]string{"system/etc/d.conf": "d"})
+				must(t, e.run("on", "-y", "b"))
+				must(t, e.run("on", "-y", "a"))
+				e.hasLinks(user, graphical+"s.service", multi+"s.service", "sockets.target.wants/s.socket")
+				if args[0] == "apply" {
+					e.module("a", "", map[string]string{dir + "s.service": wanted})
+				}
+				must(t, e.run(args...))
+				e.hasLinks(user, multi+"s.service")
+				e.nothingToDo()
+			})
+		}
 	}
-	run("a disable takes it along", false, func(e *env) {
-		e.module("a", list, files{unitEtc + "s.service": wanted + "Also=q.service\n", unitEtc + "q.service": both})
-		e.module("x", unitList("system", "x.service"), files{unitEtc + "x.service": wanted + "Also=q.service\n"})
-		must(e.t, e.run("on", "-y", "a"))
-		must(e.t, e.run("on", "-y", "x"))
-		e.module("a", list, files{unitEtc + "s.service": wanted, unitEtc + "q.service": wanted})
-		must(e.t, e.run("off", "-y", "x"))
+	t.Run("nothing enables it again", func(t *testing.T) {
+		e := newEnv(t)
+		e.sys.RealSystemctl()
+		list := unitList("system", "s.service")
+		e.module("a", list, map[string]string{unitEtc + "s.service": wanted + "Also=q.service\n", unitEtc + "q.service": wanted + "WantedBy=graphical.target\n"})
+		e.module("x", unitList("system", "x.service"), map[string]string{unitEtc + "x.service": wanted + "Also=q.service\n"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("on", "-y", "x"))
+		e.module("a", list, map[string]string{unitEtc + "s.service": wanted, unitEtc + "q.service": wanted})
+		must(t, e.run("off", "-y", "x"))
+		if strings.Contains(e.out.String(), "remove links") {
+			t.Errorf("the plan removes links that are gone by then:\n%s", e.out.String())
+		}
 		e.hasLinks(false, multi+"s.service")
-	})
-	run("a package changes what leads to it", false, func(e *env) {
-		e.systemUnit("s.service", wanted+"Also=q.service\n", 0o644)
-		e.module("b", list, nil)
-		e.module("a", "", files{unitEtc + "q.service": both})
-		must(e.t, e.run("on", "-y", "a"))
-		must(e.t, e.run("on", "-y", "b"))
-		e.module("a", "[packages]\npacman = [\"foo\"]\n", files{unitEtc + "q.service": wanted})
-		must(e.t, e.onStage(plan.Packages, nil, func() { e.systemUnit("s.service", wanted, 0o644) }, "apply", "-y"))
-		e.hasLinks(false, graphical+"q.service", multi+"q.service", multi+"s.service")
-	})
-	run("another stage", true, func(e *env) {
-		p := e.systemUnit("p.service", wanted+"Also=q.service\n", 0o644)
-		e.module("a", list, files{unitEtc + "s.service": both + "Also=p.service\n"})
-		e.module("x", "", files{unitEtc + "q.service": wanted})
-		must(e.t, e.run("on", "-y", "x"))
-		must(e.t, e.run("on", "-y", "a"))
-		e.module("a", list, files{unitEtc + "s.service": wanted + "Also=p.service\n"})
-		rootReads(e, p, "off", "-y", "x")
-		e.hasLinks(false, multi+"p.service", multi+"q.service", multi+"s.service")
-	})
-	run("another disable", true, func(e *env) {
-		p := e.systemUnit("p.service", wanted+"Also=x.service\n", 0o644)
-		e.module("m", "", files{unitEtc + "x.service": wanted + "Also=s.service\n"})
-		e.module("b", unitList("system", "p.service"), nil)
-		e.module("a", unitList("system", "s.service", "n.socket", "x.service"), files{
-			unitEtc + "s.service": wanted + "Also=n.socket\n", unitEtc + "n.socket": socket})
-		e.module("c", "conflicts = [\"a\"]\n"+list, files{unitEtc + "s.service": wanted})
-		must(e.t, e.run("on", "-y", "m"))
-		must(e.t, e.run("on", "-y", "a"))
-		must(e.t, e.run("on", "-y", "b"))
-		rootReads(e, p, "on", "-y", "c")
-		e.hasLinks(false, multi+"p.service", multi+"s.service", multi+"x.service")
+		e.nothingToDo()
 	})
 }
 
-// The plan disables n.socket, so it doesn't list the link, and root disables it too:
-// it doesn't keep it as a unit that enabling s.service again would bring back.
-func TestUnitLinksOfAShownDisable(t *testing.T) {
+// The new file of s.service, which comes with a system/ tree, names a user unit of
+// the module that goes, so that one stays.
+func TestUserUnitThatANewFileNames(t *testing.T) {
+	const dir = "system/etc/systemd/user/"
 	e := newEnv(t)
 	e.sys.RealSystemctl()
-	e.module("m", "", map[string]string{unitEtc + "x.service": wanted + "Also=s.service\n"})
-	e.module("a", unitList("system", "s.service", "x.service", "n.socket"), map[string]string{
-		unitEtc + "s.service": wanted + "Also=x.service n.socket\n", unitEtc + "n.socket": socket})
-	e.module("c", "conflicts = [\"a\"]\n"+unitList("system", "s.service"), map[string]string{unitEtc + "s.service": wanted})
-	must(t, e.run("on", "-y", "m"))
+	e.writeUnit("usr/lib/systemd/user", "s.service", wanted)
+	e.writeUnit("usr/lib/systemd/user", "t.service", wanted)
+	e.module("b", unitList("user", "s.service"), nil)
+	e.module("a", unitList("user", "t.service"), nil)
+	e.module("c", "conflicts = [\"a\"]\n", map[string]string{dir + "s.service": wanted + "WantedBy=graphical.target\nAlso=t.service\n"})
+	must(t, e.run("on", "-y", "b"))
 	must(t, e.run("on", "-y", "a"))
 	must(t, e.run("on", "-y", "c"))
-	e.planned("root  disable system units of a: n.socket; keep x.service, which another module's units enable", true)
-	e.hasLinks(false, "multi-user.target.wants/s.service", "multi-user.target.wants/x.service")
+	e.planned("user  keep user units of a that another module's units enable: t.service", true)
+	e.hasLinks(true, "graphical.target.wants/s.service", "multi-user.target.wants/s.service", "multi-user.target.wants/t.service")
+	e.nothingToDo()
+}
+
+// t.service, which goes, leads to s.service, which stays and has only Also= now.
+func TestUnitLinksOfAUnitThatAnotherLedTo(t *testing.T) {
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	m := unitList("system", "s.service", "s.socket")
+	e.module("m", m, map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n", unitEtc + "s.socket": socket})
+	e.module("a", unitList("system", "t.service"), map[string]string{unitEtc + "t.service": wanted + "Also=s.service\n"})
+	e.module("c", "conflicts = [\"a\"]\n"+unitList("system", "t.service"), map[string]string{unitEtc + "t.service": wanted})
+	must(t, e.run("on", "-y", "m"))
+	must(t, e.run("on", "-y", "a"))
+	e.module("m", m, map[string]string{unitEtc + "s.service": service + "Also=s.socket\n"})
+	must(t, e.run("on", "-y", "c"))
+	e.hasLinks(false, "multi-user.target.wants/t.service", "sockets.target.wants/s.socket")
+	e.nothingToDo()
+}
+
+// Root removes the links that were shown, though by then the files may not lead to
+// the unit any more.
+func TestRootRemovesTheShownUnitLinks(t *testing.T) {
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	e.systemUnit("s.service", wanted+"Also=q.service\n", 0o644)
+	e.module("b", unitList("system", "s.service"), nil)
+	e.module("a", "", map[string]string{unitEtc + "q.service": wanted + "WantedBy=graphical.target\n"})
+	must(t, e.run("on", "-y", "a"))
+	must(t, e.run("on", "-y", "b"))
+	e.module("a", "[packages]\npacman = [\"foo\"]\n", map[string]string{unitEtc + "q.service": wanted})
+	must(t, e.onStage(plan.Packages, nil, func() { e.systemUnit("s.service", wanted, 0o644) }, "apply", "-y"))
+	e.planned("root  remove links of system units that their new files don't ask for: graphical.target.wants/q.service", true)
+	e.hasLinks(false, "multi-user.target.wants/q.service", "multi-user.target.wants/s.service")
 	e.nothingToDo()
 }
 
@@ -388,6 +487,13 @@ func TestUnitFileFromALink(t *testing.T) {
 	must(t, e.run("on", "-y", "c"))
 	e.hasLinks(true, "multi-user.target.wants/s.service", "old.target.wants/q.socket", "q.socket", "sockets.target.wants/q.socket")
 	e.nothingToDo()
+
+	// Once it is there, it doesn't matter to another unit.
+	e.module("over", "", map[string]string{unitConfig + "s.service": wanted + "WantedBy=over.target\nAlso=q.socket\n"})
+	must(t, e.run("on", "-y", "over"))
+	must(t, e.run("off", "-y", "over"))
+	e.hasLinks(true, "multi-user.target.wants/s.service", "old.target.wants/q.socket", "q.socket", "sockets.target.wants/q.socket")
+	e.nothingToDo()
 }
 
 // The user can't read the old file, so the plan doesn't show the links that only
@@ -396,35 +502,24 @@ func TestRootRemovesOnlyShownUnitLinks(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads every file")
 	}
-	for _, swap := range []bool{false, true} {
-		t.Run(map[bool]string{true: "swap", false: "edit"}[swap], func(t *testing.T) {
-			e := newEnv(t)
-			e.sys.RealSystemctl()
-			list := unitList("system", "s.service")
-			next := map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"}
-			e.module("a", list, map[string]string{unitEtc + "s.service": wanted})
-			must(t, e.run("on", "-y", "a"))
-			unit := filepath.Join(e.root, "etc/systemd/system/s.service")
-			must(t, os.Chmod(unit, 0))
-			stage, args := plan.SystemSetup, []string{"apply", "-y"}
-			if swap {
-				e.module("c", "conflicts = [\"a\"]\n"+list, next)
-				stage, args = plan.SystemTeardown, []string{"on", "-y", "c"}
-			} else {
-				e.module("a", list, next)
-			}
-			must(t, e.onStage(stage, func() { must(t, os.Chmod(unit, 0o644)) }, nil, args...))
-			if strings.Contains(e.out.String(), "remove links") {
-				t.Errorf("the plan knows the links:\n%s", e.out.String())
-			}
-			e.hasLinks(false, "graphical.target.wants/s.service", "multi-user.target.wants/s.service")
-		})
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	list := unitList("system", "s.service")
+	e.module("a", list, map[string]string{unitEtc + "s.service": wanted})
+	must(t, e.run("on", "-y", "a"))
+	unit := filepath.Join(e.root, "etc/systemd/system/s.service")
+	must(t, os.Chmod(unit, 0))
+	e.module("a", list, map[string]string{unitEtc + "s.service": service + "WantedBy=graphical.target\n"})
+	must(t, e.onStage(plan.SystemSetup, func() { must(t, os.Chmod(unit, 0o644)) }, nil, "apply", "-y"))
+	if strings.Contains(e.out.String(), "remove links") {
+		t.Errorf("the plan knows the links:\n%s", e.out.String())
 	}
+	e.hasLinks(false, "graphical.target.wants/s.service", "multi-user.target.wants/s.service")
 }
 
 // A unit that the module going off lists too is disabled. If the two name each
-// other in Also=, that takes s.service along, and enabling it again by its old file
-// brings the link of s.socket back, so that one goes after that.
+// other in Also=, that would take s.service along, and enabling it again by its old
+// file would bring the link of s.socket back. So only that link goes, later on.
 func TestUnitLinksOfAListedAlso(t *testing.T) {
 	for name, also := range map[string]string{"": "", ", each names the other": "Also=s.service\n"} {
 		for _, user := range []bool{false, true} {
@@ -437,7 +532,7 @@ func TestUnitLinksOfAListedAlso(t *testing.T) {
 				e.module("c", "conflicts = [\"a\"]\n"+unitList(scopeName(user), "s.service"), map[string]string{dir + "s.service": wanted})
 				must(t, e.run("on", "-y", "a"))
 				must(t, e.run("on", "-y", "c"))
-				e.planned(who+"  disable "+scopeName(user)+" units of a: s.socket", true)
+				e.planned(who+"  disable "+scopeName(user)+" units of a: s.socket", also == "")
 				if got := strings.Contains(e.out.String(), "remove links"); got != (also != "") {
 					t.Errorf("the plan removes links: %v\n%s", got, e.out.String())
 				}
@@ -449,41 +544,81 @@ func TestUnitLinksOfAListedAlso(t *testing.T) {
 	}
 }
 
-// An edit removes the link only at the setup, but the disable that this makes
-// possible is one of the teardown.
-func TestUnitLinksOfAnEditedAlso(t *testing.T) {
-	e := newEnv(t)
-	e.sys.RealSystemctl()
-	dir := e.module("a", unitList("system", "s.service", "s.socket"), map[string]string{
-		unitEtc + "s.service": wanted + "Also=s.socket\n", unitEtc + "s.socket": socket + "Also=s.service\n"})
-	must(t, e.run("on", "-y", "a"))
-	e.module("a", unitList("system", "s.service"), map[string]string{unitEtc + "s.service": wanted})
-	must(t, os.Remove(filepath.Join(dir, unitEtc, "s.socket")))
-	must(t, e.run("apply", "-y"))
-	e.planned("root  disable system units of a: s.socket", true)
-	if e.count("systemctl disable -- s.socket") != 1 {
-		t.Error("root didn't disable s.socket")
-	}
-	e.hasLinks(false, "multi-user.target.wants/s.service")
-	e.nothingToDo()
-}
-
-// A file in the home/ tree of a module is a link too, and goes with that module.
-func TestUnitLinksOfALayerStay(t *testing.T) {
+// A module can bring the link of a unit too, from its home/ tree or with [links].
+func TestUnitLinksOfAModuleStay(t *testing.T) {
 	const multi, graphical = "multi-user.target.wants/s.service", "graphical.target.wants/s.service"
-	e := newEnv(t)
-	e.sys.RealSystemctl()
-	list := unitList("user", "s.service")
-	e.module("l", "", map[string]string{unitConfig + graphical: wanted})
-	e.module("a", list, map[string]string{unitConfig + "s.service": wanted})
-	must(t, e.run("on", "-y", "l"))
-	must(t, e.run("on", "-y", "a"))
-	for _, content := range []string{wanted + "WantedBy=graphical.target\n", wanted} {
-		e.module("a", list, map[string]string{unitConfig + "s.service": content})
-		must(t, e.run("apply", "-y"))
-		e.hasLinks(true, graphical, multi)
-		e.nothingToDo()
+	for _, links := range []bool{false, true} {
+		t.Run(map[bool]string{true: "[links]", false: "home/"}[links], func(t *testing.T) {
+			e := newEnv(t)
+			e.sys.RealSystemctl()
+			list := unitList("user", "s.service")
+			if links {
+				e.writeUnit("home/u/src", "s.service", wanted)
+				e.module("l", "[links]\n\".config/systemd/user/"+graphical+"\" = \"src/s.service\"\n", nil)
+			} else {
+				e.module("l", "", map[string]string{unitConfig + graphical: wanted})
+			}
+			e.module("a", list, map[string]string{unitConfig + "s.service": wanted})
+			must(t, e.run("on", "-y", "l"))
+			must(t, e.run("on", "-y", "a"))
+			for _, content := range []string{wanted + "WantedBy=graphical.target\n", wanted} {
+				e.module("a", list, map[string]string{unitConfig + "s.service": content})
+				must(t, e.run("apply", "-y"))
+				e.hasLinks(true, graphical, multi)
+				e.nothingToDo()
+			}
+		})
 	}
+	// The link that a module brought goes in the run in which [Install] asks for it.
+	for _, links := range []bool{false, true} {
+		t.Run(map[bool]string{true: "[links], goes", false: "home/, goes"}[links], func(t *testing.T) {
+			e := newEnv(t)
+			e.sys.RealSystemctl()
+			list := unitList("user", "s.service")
+			e.writeUnit("home/u/src", "s.service", wanted)
+			if links {
+				e.module("l", "[links]\n\".config/systemd/user/"+graphical+"\" = \"src/s.service\"\n", nil)
+			} else {
+				e.module("l", "", map[string]string{unitConfig + graphical: wanted})
+			}
+			e.module("a", list, map[string]string{unitConfig + "s.service": wanted})
+			must(t, e.run("on", "-y", "l"))
+			must(t, e.run("on", "-y", "a"))
+			e.module("a", list, map[string]string{unitConfig + "s.service": service + "WantedBy=graphical.target\n"})
+			must(t, e.run("off", "-y", "l"))
+			e.hasLinks(true, graphical)
+			e.nothingToDo()
+		})
+	}
+	t.Run("home/, comes", func(t *testing.T) {
+		e := newEnv(t)
+		e.sys.RealSystemctl()
+		list := unitList("user", "s.service")
+		e.module("a", list, map[string]string{unitConfig + "s.service": wanted})
+		e.module("l", "", map[string]string{unitConfig + graphical: wanted})
+		must(t, e.run("on", "-y", "a"))
+		e.module("a", list, map[string]string{unitConfig + "s.service": wanted + "WantedBy=graphical.target\n"})
+		must(t, e.run("on", "-y", "l"))
+		e.hasLinks(true, graphical, multi)
+		// Enabling s.service again would replace it.
+		if got, err := os.Readlink(filepath.Join(e.root, "home/u/.config/systemd/user", graphical)); !strings.Contains(got, "/modules/l/") {
+			t.Errorf("the link leads to %q, not into the module: %v", got, err)
+		}
+		e.nothingToDo()
+	})
+	t.Run("home/, in the same run", func(t *testing.T) {
+		e := newEnv(t)
+		e.sys.RealSystemctl()
+		list := unitList("user", "s.service")
+		e.module("a", list, map[string]string{unitConfig + "s.service": wanted + "WantedBy=graphical.target\n"})
+		e.module("l", "", map[string]string{unitConfig + graphical: wanted})
+		must(t, e.run("on", "-y", "a"))
+		e.module("a", list, map[string]string{unitConfig + "s.service": wanted})
+		must(t, e.run("on", "-y", "l"))
+		// The old one is kept like any file that a layer covers.
+		e.hasLinks(true, graphical, "graphical.target.wants/.arcus/s.service/orig", multi)
+		e.nothingToDo()
+	})
 }
 
 // The links of a unit follow its own file. What names it in Also= only decides
@@ -533,19 +668,23 @@ func TestUnitLinksFollowTheOwnFile(t *testing.T) {
 		}
 	}
 
-	t.Run("a package brings its file, and another unit names it", func(t *testing.T) {
-		e := newEnv(t)
-		e.sys.RealSystemctl()
-		e.systemUnit("t.service", also, 0o644)
-		e.module("b", unitList("system", "t.service"), nil)
-		e.module("a", unitList("system", "s.service"), map[string]string{unitEtc + "s.service": also, unitEtc + "s.socket": socket})
-		e.module("c", "conflicts = [\"a\"]\n[packages]\npacman = [\"foo\"]\n"+unitList("system", "s.service"), map[string]string{unitEtc + "s.service": wanted})
-		must(t, e.run("on", "-y", "a"))
-		must(t, e.run("on", "-y", "b"))
-		must(t, e.onStage(plan.Packages, nil, func() { e.systemUnit("s.socket", socket, 0o644) }, "on", "-y", "c"))
-		e.hasLinks(false, multi, "multi-user.target.wants/t.service", sock)
-		e.nothingToDo()
-	})
+	for _, user := range []bool{false, true} {
+		t.Run("a package brings its file, and another unit names it, "+scopeName(user), func(t *testing.T) {
+			e := newEnv(t)
+			e.sys.RealSystemctl()
+			_, dir, lib, _ := scope(user)
+			kind := scopeName(user)
+			e.writeUnit(lib, "t.service", also)
+			e.module("b", unitList(kind, "t.service"), nil)
+			e.module("a", unitList(kind, "s.service"), map[string]string{dir + "s.service": also, dir + "s.socket": socket})
+			e.module("c", "conflicts = [\"a\"]\n[packages]\npacman = [\"foo\"]\n"+unitList(kind, "s.service"), map[string]string{dir + "s.service": wanted})
+			must(t, e.run("on", "-y", "a"))
+			must(t, e.run("on", "-y", "b"))
+			must(t, e.onStage(plan.Packages, nil, func() { e.writeUnit(lib, "s.socket", socket) }, "on", "-y", "c"))
+			e.hasLinks(user, multi, "multi-user.target.wants/t.service", sock)
+			e.nothingToDo()
+		})
+	}
 
 	for _, swap := range []bool{false, true} {
 		t.Run("an alias moves to another unit, "+map[bool]string{true: "swap", false: "edit"}[swap], func(t *testing.T) {

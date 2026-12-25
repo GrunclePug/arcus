@@ -2092,9 +2092,7 @@ func TestStageHash(t *testing.T) {
 		{"conflicts all gone", []Step{conflict("lib"), install}, []Step{install}, []string{"lib"}, true},
 		{"conflict that wasn't shown", []Step{conflict("lib"), install}, []Step{conflict("lib", "new"), install}, []string{"lib"}, false},
 		{"only a conflict that wasn't shown", []Step{install}, []Step{conflict("new"), install}, nil, false},
-		{"link gone", []Step{unwant("a", "b")}, []Step{unwant("b")}, []string{LinkPrefix + "a", LinkPrefix + "b"}, true},
-		{"links all gone", []Step{unwant("a"), install}, []Step{install}, []string{LinkPrefix + "a"}, true},
-		{"only a link that wasn't shown", []Step{install}, []Step{unwant("a"), install}, []string{"a"}, false},
+		{"link gone", []Step{unwant("a", "b")}, []Step{unwant("b")}, []string{LinkPrefix + "a", LinkPrefix + "b"}, false},
 		{"link that wasn't shown", []Step{unwant("a")}, []Step{unwant("a", "b")}, []string{LinkPrefix + "a"}, false},
 		{"another install", []Step{conflict("lib"), install}, []Step{conflict("lib")}, []string{"lib"}, false},
 	} {

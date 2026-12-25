@@ -170,11 +170,9 @@ type Input struct {
 	// is nil only while planning anything but the setup in the root process.
 	Enable []string
 	// Unwant, in the root process, lists the unit links that the confirmed plan
-	// removes at this stage. Root removes no others: the user may not see them all.
+	// removes at this stage. Root removes these and no others: by now the files
+	// that asked for them can be gone. It is nil only in the user's process.
 	Unwant []string
-	// Disable, in the root process, lists the units that the confirmed plan
-	// disables, which root could otherwise keep for the links that it leaves out.
-	Disable []string
 }
 
 // RepositoryKind returns the package ownership kind for this host.
@@ -463,7 +461,11 @@ func System(in Input, h Half) ([]Step, error) {
 	if layers.others, err = in.packagesCome(h.Installed, h.State); err != nil {
 		return nil, err
 	}
-	links, unitOff, unwant, err := unitSteps(in, h, layers, SystemTeardown, SystemSetup, state.SystemUnits)
+	unitOff, err := unitRemovals(in, h, layers, SystemTeardown, state.SystemUnits)
+	if err != nil {
+		return nil, err
+	}
+	unwant, missing, err := h.linkChanges(in, layers, unitOff, SystemSetup, state.SystemUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -488,9 +490,9 @@ func System(in Input, h Half) ([]Step, error) {
 		return nil, err
 	}
 	steps = append(steps, local...)
-	steps = append(steps, unwant...)
 	steps = append(steps, layers.on...)
-	enabled, err := unitsLeft(in, h, layers, links, packagesGo)
+	steps = append(steps, unwant...)
+	enabled, err := unitsLeft(in, h, layers, missing, packagesGo)
 	if err != nil {
 		return nil, err
 	}
@@ -566,20 +568,30 @@ func User(in Input, h Half) ([]Step, error) {
 	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
 	var steps, unwant []Step
 	var files layerPlan // of both halves
-	var changes linkChanges
+	var missing map[string]bool
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
 	if err == nil {
 		files, err = withSystem(in, h, layers)
 	}
 	if err == nil {
-		// A [links] entry can bring a unit's file too.
-		for _, s := range links {
-			files.others = files.others || slices.ContainsFunc(s.Names, func(n string) bool {
+		steps, err = unitRemovals(in, h, files, UserTeardown, state.UserUnits)
+	}
+	if err == nil {
+		// A [links] entry can bring a unit's file too, or be a link of a unit.
+		for _, names := range in.Declares(state.HomeLinks) {
+			for _, n := range names {
 				p, _, _ := module.SplitLink(n)
-				return slices.Contains(h.UnitDirs, filepath.Dir(filepath.Join(h.Layer.Target, p)))
-			})
+				path := filepath.Join(h.Layer.Target, p)
+				files.below[path] = ""
+				files.others = files.others || !h.Links[n] && slices.Contains(h.UnitDirs, filepath.Dir(path))
+			}
 		}
-		changes, steps, unwant, err = unitSteps(in, h, files, UserTeardown, UserSetup, state.UserUnits)
+		for _, path := range unlinked {
+			if _, ok := files.after[path]; !ok {
+				files.after[path] = ""
+			}
+		}
+		unwant, missing, err = h.linkChanges(in, files, steps, UserSetup, state.UserUnits)
 	}
 	units := unitsGone(h, steps)
 	if err != nil {
@@ -613,9 +625,9 @@ func User(in Input, h Half) ([]Step, error) {
 		return nil, err
 	}
 	steps = append(steps, downloads...)
-	steps = append(steps, unwant...)
 	steps = append(steps, layers.on...)
-	enabled, err := unitsLeft(in, h, files, changes, false)
+	steps = append(steps, unwant...)
+	enabled, err := unitsLeft(in, h, files, missing, false)
 	if err != nil {
 		return nil, err
 	}
@@ -634,12 +646,12 @@ func User(in Input, h Half) ([]Step, error) {
 //   - Their file goes with a layer, and another one was below it or may come
 //     with a package. That only matters for a unit that is enabled by what its
 //     file says, an Alias= or Also=.
-//   - Their new file asks for a link that isn't there.
+//   - They lack links of their new file (see linkChanges).
 //
 // Nothing can enable a unit without a file. One that loses its only file still
 // counts as enabled here, so that the module that brought it can go. Root goes
 // by the same: it leaves such a unit alone unless the plan showed it.
-func unitsLeft(in Input, h Half, layers layerPlan, links linkChanges, packagesGo bool) (map[string]bool, error) {
+func unitsLeft(in Input, h Half, layers layerPlan, missing map[string]bool, packagesGo bool) (map[string]bool, error) {
 	left := maps.Clone(h.Units)
 	for unit, files := range h.UnitFiles {
 		for u, file := range files {
@@ -659,7 +671,7 @@ func unitsLeft(in Input, h Half, layers layerPlan, links linkChanges, packagesGo
 		}
 	}
 	if in.Enable == nil {
-		maps.DeleteFunc(left, func(u string, _ bool) bool { return links.missing[u] })
+		maps.DeleteFunc(left, func(u string, _ bool) bool { return missing[u] })
 		return left, nil
 	}
 	for _, listed := range in.Declares(state.SystemUnits) {
@@ -715,48 +727,61 @@ func withSystem(in Input, h Half, layers layerPlan) (layerPlan, error) {
 	return files, err
 }
 
-// unitSteps plans what happens to the units of kind before their new files are
-// there: first at the teardown, last at the setup.
-func unitSteps(in Input, h Half, files layerPlan, teardown, setup Stage, kind string) (links linkChanges, first, last []Step, err error) {
-	if links, err = h.linkChanges(in, files, kind); err != nil {
-		return links, nil, nil, err
+// linkChanges compares the links that the units which modules list, and what their
+// Also= leads to, have after unitOff, the steps that disable units, with what their
+// files ask for once the layers are in place.
+//
+// The step it returns removes, once the new files are there, those that only the
+// old file asked for, if a module brought that. Where one of the files can't be read
+// or a package may bring another one, all stay. missing holds the listed units to
+// enable again: they lack a link that only the new files ask for, or they or what
+// they lead to would have none left. A unit whose new files ask for no link at all is left alone, as
+// nothing could enable it.
+func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stage, kind string) (unwant []Step, missing map[string]bool, err error) {
+	step := func(links []string) []Step {
+		if len(links) == 0 {
+			return nil
+		}
+		return []Step{{Stage: stage, Op: Unwant, Of: kind, Names: links}}
 	}
-	off, err := unitRemovals(in, h, files, links, teardown, kind)
-	if err != nil {
-		return links, nil, nil, err
+	if in.Unwant != nil || len(layers.after) == 0 {
+		return step(in.Unwant), nil, nil
 	}
-	first, last, err = h.unwant(links, off, teardown, setup, kind)
-	return links, append(off, first...), last, err
-}
-
-// linkChanges is what changes about the links of units that a module lists and
-// that are enabled, and of what their Also= leads to, because the run changes
-// their files.
-type linkChanges struct {
-	stale map[string]staleLink // by their path in the first of UnitDirs
-	// missing holds the listed units to enable again for their new links.
-	missing map[string]bool
-}
-
-// staleLink is a link that the old file of its unit asked for and the new one
-// doesn't. Any other link isn't arcus's to remove, and neither is one that the
-// file of a package asked for.
-type staleLink struct {
-	unit string
-	// first says that it goes at the teardown, with the file that asked for it or
-	// one that led to that. Otherwise it goes at the setup, right before the new
-	// file comes, so that a run that stops in between leaves the unit enabled.
-	first bool
-}
-
-// linkChanges compares what the files ask for now with what they ask for once the
-// layers are in place. Where it can't tell that, because the new file can't be
-// read or a package may bring another one, the links stay. They also stay if the
-// new files ask for none at all, as nothing could enable the listed unit then.
-func (h Half) linkChanges(in Input, layers layerPlan, kind string) (linkChanges, error) {
-	l := linkChanges{stale: map[string]staleLink{}, missing: map[string]bool{}}
-	if len(layers.after) == 0 {
-		return l, nil
+	lost, back := map[string]bool{}, map[string]bool{}
+	for _, s := range unitOff {
+		switch s.Op {
+		case Disable:
+			for _, u := range s.Names {
+				lost[u] = true
+				for _, along := range h.UnitDisable[u].Units {
+					lost[along] = true
+				}
+			}
+		case ReEnable: // by the old files
+			units, err := system.WithAlso(h.UnitRoot, h.UnitDirs, nil, s.Names)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, u := range units {
+				back[u] = true
+			}
+		}
+	}
+	// has reports whether unit has link after unitOff, if no module takes it away.
+	has := func(link, unit string) (bool, error) {
+		if at, ok := layers.after[filepath.Join(h.UnitDirs[0], link)]; ok {
+			return at != "", nil
+		}
+		if back[unit] {
+			old, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, nil, unit)
+			if err != nil || slices.Contains(old, link) {
+				return true, err
+			}
+		}
+		if lost[unit] {
+			return false, nil
+		}
+		return system.HasUnitLink(h.UnitRoot, h.UnitDirs, link, unit)
 	}
 	// asked returns the links of unit and what its Also= leads to, each with the
 	// unit that it is for.
@@ -764,7 +789,6 @@ func (h Half) linkChanges(in Input, layers layerPlan, kind string) (linkChanges,
 		if units, err = system.WithAlso(h.UnitRoot, h.UnitDirs, moved, []string{unit}); err != nil {
 			return nil, nil, err
 		}
-		units = slices.DeleteFunc(units, system.IsTemplate)
 		links = map[string]string{}
 		for _, u := range units {
 			own, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, moved, u)
@@ -778,124 +802,104 @@ func (h Half) linkChanges(in Input, layers layerPlan, kind string) (linkChanges,
 		return units, links, nil
 	}
 
-	enabled, stays := map[string][]string{}, map[string]bool{}
+	missing = map[string]bool{}
+	look, stays := map[string]bool{}, map[string]bool{}
 	for _, listed := range in.Declares(kind) {
 		for _, unit := range listed {
 			_, after, err := asked(layers.after, unit)
 			if err != nil {
-				return l, err
+				return nil, nil, err
 			}
 			if len(after) == 0 {
 				stays[unit] = true
 				continue
 			}
-			if !h.Units[unit] {
-				continue
-			}
 			units, before, err := asked(nil, unit)
-			if err != nil {
-				return l, err
-			}
-			enabled[unit] = units
-			if maps.Equal(before, after) {
-				continue
-			}
-			left := false
-			for link, u := range after {
-				there, err := system.HasUnitLink(h.UnitRoot, h.UnitDirs, link, u)
-				if err != nil {
-					return l, err
-				}
-				left = left || there
-				if !there && before[link] != u {
-					l.missing[unit] = true
-				}
-			}
-			if !left {
-				l.missing[unit] = true
-			}
-		}
-	}
-
-	for _, units := range enabled {
-		first := false
-		for _, u := range units { // each after a unit whose Also= names it
-			old, file, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, nil, u)
-			if err != nil {
-				return l, err
-			}
-			first = first || layers.goes[file]
-			if stays[u] || !layers.deployed[file] {
-				continue
-			}
-			after, file, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.after, u)
-			if err != nil {
-				return l, err
-			}
-			if !known || layers.others && !layers.brought[file] {
-				continue
-			}
-			for _, link := range old {
-				if slices.Contains(after, link) || layers.deployed[filepath.Join(h.UnitDirs[0], link)] ||
-					in.Unwant != nil && !slices.Contains(in.Unwant, link) {
-					continue
-				}
-				there, err := system.HasUnitLink(h.UnitRoot, h.UnitDirs, link, u)
-				if err != nil {
-					return l, err
-				}
-				if there {
-					l.stale[link] = staleLink{u, first || l.stale[link].first}
-				}
-			}
-		}
-	}
-	return l, nil
-}
-
-// unwant plans the removal of the stale links that unitOff, the steps that disable
-// units, leave.
-func (h Half) unwant(links linkChanges, unitOff []Step, teardown, setup Stage, kind string) (first, last []Step, err error) {
-	disabled := map[string]bool{}
-	for _, s := range unitOff {
-		switch s.Op {
-		case Disable:
-			for _, u := range s.Names {
-				disabled[u] = true
-			}
-		case ReEnable:
-			// By the old files, so that it can bring back what was just disabled.
-			back, err := system.WithAlso(h.UnitRoot, h.UnitDirs, nil, s.Names)
 			if err != nil {
 				return nil, nil, err
 			}
-			for _, u := range back {
-				delete(disabled, u)
+			for _, u := range units {
+				look[u] = true
+			}
+			if maps.Equal(before, after) {
+				continue
+			}
+			had := map[string]bool{}
+			for link, u := range before {
+				there, err := has(link, u)
+				if err != nil {
+					return nil, nil, err
+				}
+				had[u] = had[u] || there
+			}
+			own, on := false, map[string]bool{}
+			for link, u := range after {
+				there, err := has(link, u)
+				if err != nil {
+					return nil, nil, err
+				}
+				own = own || u == unit
+				on[u] = on[u] || there
+				if !there && before[link] != u {
+					missing[unit] = true
+				}
+			}
+			// Without links of its own, it is enabled if all that it leads to are.
+			for u, ok := range on {
+				if !ok && (u == unit || !own || had[u]) {
+					missing[unit] = true
+				}
 			}
 		}
 	}
-	add := func(steps []Step, stage Stage, link string) []Step {
-		if len(steps) == 0 {
-			steps = []Step{{Stage: stage, Op: Unwant, Of: kind}}
+
+	var stale []string
+	for _, u := range slices.Sorted(maps.Keys(look)) {
+		if stays[u] {
+			continue
 		}
-		steps[0].Names = append(steps[0].Names, link)
-		return steps
-	}
-	for _, link := range slices.Sorted(maps.Keys(links.stale)) {
-		switch s := links.stale[link]; {
-		case disabled[s.unit]:
-		case s.first:
-			first = add(first, teardown, link)
-		default:
-			last = add(last, setup, link)
+		old, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, nil, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		keep, file, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.after, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !known || layers.others && !layers.brought[file] {
+			continue
+		}
+		// These aren't arcus's to remove: the package that brought a file which no
+		// layer did may have made them.
+		below, _, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.below, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !known {
+			continue
+		}
+		keep = append(keep, below...)
+		for _, link := range old {
+			path := filepath.Join(h.UnitDirs[0], link)
+			if _, ok := layers.below[path]; ok || layers.after[path] != "" || slices.Contains(keep, link) {
+				continue
+			}
+			there, err := has(link, u)
+			if err != nil {
+				return nil, nil, err
+			}
+			if there {
+				stale = append(stale, link)
+			}
 		}
 	}
-	return first, last, nil
+	slices.Sort(stale)
+	return step(stale), missing, nil
 }
 
-// alsoAfter returns UnitAlso as it is once the layers are in place, without the
-// units that have no file by then. What a unit led to before still counts unless
-// one of the layers brings its file.
+// alsoAfter returns UnitAlso as it is once the layers are in place. What a unit
+// led to before still counts unless one of them brings its file: otherwise a
+// package or the other half may bring one that isn't in sight.
 func (h Half) alsoAfter(layers layerPlan) (map[string][]string, error) {
 	if len(layers.after) == 0 || len(h.UnitDirs) == 0 {
 		return h.UnitAlso, nil
@@ -913,15 +917,7 @@ func (h Half) alsoAfter(layers layerPlan) (map[string][]string, error) {
 		if !layers.brought[file] {
 			units = slices.Concat(units, before)
 		}
-		for _, u := range units {
-			_, file, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.after, u)
-			if err != nil {
-				return nil, err
-			}
-			if u != unit && (file != "" || !known || layers.others) {
-				also[unit] = append(also[unit], u)
-			}
-		}
+		also[unit] = slices.DeleteFunc(units, func(u string) bool { return u == unit })
 	}
 	return also, nil
 }
@@ -1353,11 +1349,11 @@ func Hash(steps []Step) string {
 const LinkPrefix = "link:"
 
 // StageHash is the Hash of one root stage that the user and root compare.
-// shown are the units that the user's steps enable or disable, and the unit links
-// and conflicting packages that they remove. Root may find fewer of them to
-// disable or remove: it reads unit files that the user can't, and an earlier
-// disable or removal can take a link or a package along. So only those that
-// weren't shown count, and what is enabled again after a disable doesn't.
+// shown are the units that the user's steps enable or disable and the
+// conflicting packages that they remove. Root may find fewer of them to disable
+// or remove: it reads unit files that the user can't, and an earlier removal can
+// take a package along. So only those that weren't shown count, and what is
+// enabled again after a disable doesn't.
 func StageHash(steps []Step, shown []string) string {
 	var hashed []Step
 	for _, s := range steps {
@@ -1368,11 +1364,6 @@ func StageHash(steps []Step, shown []string) string {
 			s.Names = slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return slices.Contains(shown, n) })
 			s.Kept, s.Changes = nil, nil
 			if s.Op == RemoveConflicting && len(s.Names) == 0 {
-				continue
-			}
-		case Unwant:
-			s.Names = slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return slices.Contains(shown, LinkPrefix+n) })
-			if len(s.Names) == 0 {
 				continue
 			}
 		}
@@ -1456,7 +1447,7 @@ func (h Half) unitRemovalPresent() map[string]bool {
 // cannot be restored cleanly or if disabling a bare template would wipe an
 // unmanaged sibling instance. What a staying module pulls in goes by the unit
 // files that the run leaves, not by those that go with layers.
-func unitRemovals(in Input, h Half, layers layerPlan, links linkChanges, stage Stage, kind string) ([]Step, error) {
+func unitRemovals(in Input, h Half, layers layerPlan, stage Stage, kind string) ([]Step, error) {
 	present := h.unitRemovalPresent()
 	steps := removals(in, h.State, Disable, stage, kind, present)
 	if len(steps) == 0 || steps[0].Op != Disable {
@@ -1487,8 +1478,7 @@ func unitRemovals(in Input, h Half, layers layerPlan, links linkChanges, stage S
 	}
 
 	// Restoring what a disable takes along goes by the files until then, and
-	// their Also= would enable a unit of these again. Such a unit stays, unless
-	// its links are removed after that.
+	// their Also= would enable a unit of these again. Such a unit stays.
 	restored := map[string]unitCover{}
 	for _, s := range steps {
 		for _, a := range s.Names {
@@ -1509,12 +1499,6 @@ func unitRemovals(in Input, h Half, layers layerPlan, links linkChanges, stage S
 				}
 			}
 		}
-	}
-	for _, s := range links.stale {
-		delete(restored, s.unit)
-	}
-	for _, u := range in.Disable {
-		delete(restored, u)
 	}
 	for n, c := range restored {
 		if _, ok := stay[n]; !ok {
@@ -2509,8 +2493,9 @@ type layerPlan struct {
 	after map[string]string
 	// brought holds those of after that come from modules.
 	brought map[string]bool
-	// deployed holds the paths that the layers have now.
-	deployed map[string]bool
+	// below is after as it would be without any layer. Its keys are the paths that
+	// modules have now.
+	below map[string]string
 	// others says that the run installs a package or links a unit's file, so that
 	// one that the layers don't bring can be another one afterwards.
 	others bool
@@ -2524,9 +2509,10 @@ func (p layerPlan) with(other layerPlan) layerPlan {
 		return a
 	}
 	p.goes, p.comes = merge(p.goes, other.goes), merge(p.comes, other.comes)
-	p.brought, p.deployed = merge(p.brought, other.brought), merge(p.deployed, other.deployed)
-	p.after = maps.Clone(p.after)
+	p.brought = merge(p.brought, other.brought)
+	p.after, p.below = maps.Clone(p.after), maps.Clone(p.below)
 	maps.Copy(p.after, other.after)
+	maps.Copy(p.below, other.below)
 	return p
 }
 
@@ -2537,7 +2523,7 @@ func (p layerPlan) with(other layerPlan) layerPlan {
 // restack); new layers above all kept ones just go on top.
 func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (layerPlan, error) {
 	h.Layer = h.Layer.Snapshot()
-	p := layerPlan{goes: map[string]bool{}, comes: map[string]bool{}, brought: map[string]bool{}, deployed: map[string]bool{}}
+	p := layerPlan{goes: map[string]bool{}, comes: map[string]bool{}, brought: map[string]bool{}}
 	var kept []string
 	for i := len(h.State.Modules) - 1; i >= 0; i-- {
 		name := h.State.Modules[i]
@@ -2636,16 +2622,18 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	for _, name := range h.State.Modules {
 		all[name] = true
 	}
-	if under, err = h.Layer.Uncovers(h.State.Modules, all); err != nil {
+	if p.below, err = h.Layer.Uncovers(h.State.Modules, all); err != nil {
 		return p, err
-	}
-	for host := range under {
-		p.deployed[host] = true
 	}
 	down := maps.Clone(offBase)
 	maps.Copy(down, restacked)
 	if p.after, err = h.Layer.Uncovers(h.State.Modules, down); err != nil {
 		return p, err
+	}
+	for host, at := range p.after {
+		if at != p.below[host] {
+			p.brought[at] = true // of a layer that stays
+		}
 	}
 	var restackDigests map[string]string
 	for j := from; j < len(target); j++ {

@@ -1259,6 +1259,9 @@ func HasUnitLink(root string, dirs []string, link, unit string) (bool, error) {
 // like systemctl disable the directories that this leaves empty.
 func RemoveUnitLinks(root string, dirs, links []string) error {
 	for _, l := range links {
+		if !filepath.IsLocal(l) {
+			return fmt.Errorf("%s isn't the link of a unit", l)
+		}
 		path, err := unitLink(root, dirs, l)
 		if err != nil {
 			return err
