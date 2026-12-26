@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -1812,6 +1813,20 @@ func Groups(user string) (map[string]bool, error) {
 		}
 	}
 	return set, nil
+}
+
+// Home returns the home directory in the passwd entry of uid, which the caller
+// can't set as it can $HOME. getent also finds accounts of directory services.
+func Home(uid int) (string, error) {
+	out, err := output("getent", "passwd", strconv.Itoa(uid))
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Split(strings.TrimSpace(out), ":")
+	if len(fields) != 7 {
+		return "", fmt.Errorf("getent passwd %d: unexpected output %q", uid, out)
+	}
+	return fields[5], nil
 }
 
 // PrimaryGroup returns user's primary group.

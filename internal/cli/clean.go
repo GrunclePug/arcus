@@ -56,13 +56,16 @@ func (a *app) cmdClean(args []string) (err error) {
 	if o.dry || len(steps) == 0 {
 		return nil
 	}
+	if err := a.checkOwner(); err != nil {
+		return err
+	}
 	if !o.yes && !a.confirm("Proceed?") {
 		return errors.New("cancelled, nothing was changed")
 	}
 	if err := a.begin(); err != nil {
 		return err
 	}
-	args = append(rootArgs("clean", a.paths.Home, a.paths.Config, plan.Hash(steps)), in.Desired...)
+	args = append(rootArgs("clean", a.paths.Home, a.paths.Config, a.paths.UserState, plan.Hash(steps)), in.Desired...)
 	if err := a.sudo(args); err != nil {
 		return fmt.Errorf("clean failed: %w", err)
 	}

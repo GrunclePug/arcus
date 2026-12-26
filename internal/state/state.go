@@ -60,6 +60,32 @@ type State struct {
 	// HomeAppImages, the sha256 of the file arcus installed or took over
 	// there. arcus acts on the file only while it still has that content.
 	AppImages map[string]string `json:"appimages,omitempty"`
+
+	// Owner is whose system half this is. Nil in the user half, and in a
+	// system half that arcus last changed before it recorded one.
+	Owner *Owner `json:"owner,omitempty"`
+}
+
+// Owner is the account and the directories that the system half is managed
+// from. There is one system half and many possible homes, and planning it from
+// the wrong one would turn off every module that home doesn't have on.
+type Owner struct {
+	UID    int    `json:"uid"`
+	Home   string `json:"home"`
+	Config string `json:"config"` // the directory with config.toml, modules/ and profiles/
+	State  string `json:"state"`  // the directory with the host file and the user half
+}
+
+// UnmarshalJSON reads a damaged record as an empty one, which is nobody's, so
+// that the rest of the state still loads and 'arcus claim' can replace it.
+func (o *Owner) UnmarshalJSON(data []byte) error {
+	type plain Owner
+	var p plain
+	if json.Unmarshal(data, &p) != nil {
+		p = plain{}
+	}
+	*o = Owner(p)
+	return nil
 }
 
 // Load reads the state file. A missing file is an empty state.
@@ -223,6 +249,10 @@ func (s *State) Release(kind, module string, r Removal) {
 // Clone returns a deep copy, for planning against a state without changing it.
 func (s *State) Clone() *State {
 	c := &State{Version: s.Version, Modules: slices.Clone(s.Modules), Built: maps.Clone(s.Built), AppImages: maps.Clone(s.AppImages)}
+	if s.Owner != nil {
+		owner := *s.Owner
+		c.Owner = &owner
+	}
 	for kind, byModule := range s.Owned {
 		for module, names := range byModule {
 			c.Own(kind, module, names)

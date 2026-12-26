@@ -141,9 +141,12 @@ func (a *app) cmdDoctor(args []string) error {
 	sr := a.auditHalf(a.systemHalf(), &buf)
 	systemLeft, systemFixed, sudoFailed := sr.issues, 0, false
 	if o.fix && sr.repairable > 0 {
-		err := a.begin()
+		err := a.checkOwner()
 		if err == nil {
-			err = a.sudo(rootArgs("doctor", a.paths.Home, a.paths.Config))
+			err = a.begin()
+		}
+		if err == nil {
+			err = a.sudo(rootArgs("doctor", a.paths.Home, a.paths.Config, a.paths.UserState))
 		}
 		if err != nil {
 			sudoFailed = true

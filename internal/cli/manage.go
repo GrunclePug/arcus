@@ -386,6 +386,11 @@ func (a *app) cmdMv(args []string) (err error) {
 		return err
 	}
 	inSystem = inSystem || begun[sh] != nil
+	if inSystem {
+		if err := a.checkOwner(); err != nil {
+			return err
+		}
+	}
 	if !resume {
 		// An interrupted run may have renamed the system half already; before
 		// the first one, nothing there may have the new name.
@@ -415,7 +420,7 @@ func (a *app) cmdMv(args []string) (err error) {
 	// directory on disk, so a root refusal or cancelled sudo leaves the
 	// module directory and user half untouched.
 	if inSystem {
-		args := rootArgs("mv", a.paths.Home, a.paths.Config, oldName, newName, oldDir, newDir)
+		args := rootArgs("mv", a.paths.Home, a.paths.Config, a.paths.UserState, oldName, newName, oldDir, newDir)
 		if err := a.sudo(args); err != nil {
 			// Root records the rename before its first change, too. But a
 			// sudo that was killed, now or in the run this one resumes, may
