@@ -438,6 +438,48 @@ for packages in '"arcus-next"' '"arcus-new", "arcus-next"'; do
 done
 mv /usr/bin/apt-get.real /usr/bin/apt-get
 echo "PASS: a listed package that turned virtual right before the run changed nothing"
+
+# The install script of arcus-half fails until /etc/arcus-half exists. dpkg
+# leaves the package half configured, and it counts as installed.
+mkdir -p "$deb_work/arcus-half-1/DEBIAN"
+printf '#!/bin/sh\ntest -e /etc/arcus-half\n' > "$deb_work/arcus-half-1/DEBIAN/postinst"
+chmod 755 "$deb_work/arcus-half-1/DEBIAN/postinst"
+deb arcus-half 1
+apt-get update -qq
+printf '[packages]\napt = ["arcus-new", "arcus-half"]\n' > "$modules/provider/module.toml"
+if arcus apply -y; then
+	echo "expected the failing install script to fail the apply" >&2
+	exit 1
+fi
+test "$(status arcus-half)" = "iF "
+for command in plan 'apply -y' 'clean -y'; do
+	if arcus $command > "$test_home/half.log" 2>&1; then
+		cat "$test_home/half.log" >&2
+		echo "expected 'arcus $command' to refuse a half-configured package" >&2
+		exit 1
+	fi
+	grep -F 'arcus-half (iF)' "$test_home/half.log"
+	grep -F 'sudo dpkg --configure -a' "$test_home/half.log"
+done
+# No longer listing it takes it off again.
+printf '[packages]\napt = ["arcus-new"]\n' > "$modules/provider/module.toml"
+arcus apply -y
+if status arcus-half 2>/dev/null | grep '^i'; then
+	echo "expected arcus-half to be removed" >&2
+	exit 1
+fi
+printf '[packages]\napt = ["arcus-new", "arcus-half"]\n' > "$modules/provider/module.toml"
+if arcus apply -y; then
+	echo "expected the failing install script to fail the apply again" >&2
+	exit 1
+fi
+test "$(status arcus-half)" = "iF "
+touch /etc/arcus-half
+dpkg --configure -a
+arcus apply -y
+test "$(status arcus-half)" = "ii "
+arcus plan | grep -Fx 'Nothing to do.'
+echo "PASS: a listed package whose install script failed is named until dpkg has finished it"
 GUEST
 	rm -f "$work/cid"
 done

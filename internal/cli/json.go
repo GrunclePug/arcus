@@ -628,6 +628,10 @@ func (a *app) cmdStatus(args []string) error {
 		}
 		fmt.Fprintf(a.stdout, "dot: %s %s%s\n", out.Dot.Branch, out.Dot.Commit[:min(7, len(out.Dot.Commit))], dirty)
 	}
+	if msg := cmp.Or(out.Plan.HoldError, out.Plan.Error); msg != "" {
+		fmt.Fprintf(a.stdout, "plan: %s\ndoctor: %d issue(s)\n", sanitizeTerminal(msg), out.Doctor.Issues)
+		return nil
+	}
 	fmt.Fprintf(a.stdout, "plan: %d step(s), doctor: %d issue(s)\n", len(out.Plan.Steps), out.Doctor.Issues)
 	return nil
 }

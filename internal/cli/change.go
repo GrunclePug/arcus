@@ -306,11 +306,6 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if err != nil {
 		return err
 	}
-	if apt, ok := a.packages.(system.Apt); ok {
-		if err := checkAptReady(apt, in); err != nil {
-			return err
-		}
-	}
 	var notes []string
 	steps, err := a.plan(in, o.force, func(n string) { notes = append(notes, n) })
 	if err != nil {
@@ -1041,12 +1036,17 @@ func (a *app) localInfo(s plan.Step) (system.Package, bool, error) {
 
 // plan computes the steps of both halves. The system half is read without a
 // lock; root re-plans under the exclusive system lock before acting. It refuses
-// if a layer can't go off, which files edited since only do without force. note,
-// if not nil, receives what the user plan leaves alone that is worth saying, as
-// plan.Half.Note describes.
+// if a listed APT package is unfinished, or if a layer can't go off, which files
+// edited since only do without force. note, if not nil, receives what the user
+// plan leaves alone that is worth saying, as plan.Half.Note describes.
 func (a *app) plan(in plan.Input, force bool, note func(string)) ([]plan.Step, error) {
 	uh, sh := a.userHalf(), a.systemHalf()
 
+	if apt, ok := a.packages.(system.Apt); ok {
+		if err := checkAptReady(apt, in); err != nil {
+			return nil, err
+		}
+	}
 	us, err := a.situation(in, uh)
 	if err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -220,7 +221,7 @@ func TestAptRefusesUnfinishedDesiredPackages(t *testing.T) {
 	status := filepath.Join(e.sys.Dir, "status")
 	must(t, os.WriteFile(status, []byte("editor iF \nviewer iU \n"), 0o644))
 	before := e.sudos
-	for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"apply", "-n"}, {"apply", "-n", "--json"}} {
+	for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"apply", "-n"}, {"apply", "-n", "--json"}, {"clean", "-y"}} {
 		err := e.run(args...)
 		if err == nil || !strings.Contains(err.Error(), "editor (iF), viewer (iU)") ||
 			!strings.Contains(err.Error(), "sudo dpkg --configure -a") {
@@ -229,6 +230,16 @@ func TestAptRefusesUnfinishedDesiredPackages(t *testing.T) {
 	}
 	if e.sudos != before {
 		t.Fatal("started a root stage while a desired package was unfinished")
+	}
+	must(t, e.run("status", "--json"))
+	var st statusJSON
+	must(t, json.Unmarshal(e.out.Bytes(), &st))
+	if !strings.Contains(st.Plan.Error, "editor (iF), viewer (iU)") {
+		t.Errorf("status has the plan %+v", st.Plan)
+	}
+	must(t, e.run("status"))
+	if out := e.out.String(); !strings.Contains(out, "plan: packages in an unfinished dpkg state: editor (iF), viewer (iU)") {
+		t.Errorf("status doesn't name the unfinished packages:\n%s", out)
 	}
 
 	// A pending trigger and an unrelated unfinished package are not blockers.
