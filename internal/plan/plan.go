@@ -123,6 +123,10 @@ type Step struct {
 	// digest of its planned (host, mode, sha256) entries so root verifies the
 	// exact files shown at confirmation time.
 	Digests map[string]string `json:"digests,omitempty"`
+	// Sensitive are the paths that decide who can log in or use sudo among those
+	// that the layer steps of this half change or a new module has. It isn't part
+	// of the hash.
+	Sensitive []string `json:"-"`
 }
 
 // Kind returns the ownership kind a resource step works on, or "" for layers.
@@ -2571,7 +2575,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 			return p, err
 		}
 	}
-	var changes []string
+	var changes, changed []string
 	for i, name := range kept {
 		stale, err := h.Layer.Stale(name)
 		if err != nil {
@@ -2583,7 +2587,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 			if info, err := os.Lstat(c.Host); c.Op == '+' && err == nil && !info.IsDir() && !freed[c.Host] {
 				line = fmt.Sprintf("! %s%s", c.Host, keptAsBackup)
 			}
-			changes = append(changes, line)
+			changes, changed = append(changes, line), append(changed, c.Host)
 			switch c.Op {
 			case '+':
 				p.comes[c.Host] = true
@@ -2637,6 +2641,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		}
 	}
 	var restackDigests map[string]string
+	placed := map[string]string{}
 	for j := from; j < len(target); j++ {
 		name := target[j]
 		free := maps.Clone(freed)
@@ -2665,6 +2670,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		}
 		for _, e := range entries {
 			p.after[e.Host], p.brought[e.Src] = e.Src, true
+			placed[e.Host] = name
 		}
 		if slices.Contains(kept, name) {
 			continue
@@ -2672,6 +2678,7 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 		var layerChanges []string
 		for _, e := range entries {
 			p.comes[e.Host] = true
+			changed = append(changed, e.Host) // also if a module above covers it
 			if e.Backup != "" {
 				keptName, err := filepath.Rel(filepath.Dir(e.Host), e.Backup)
 				if err != nil {
@@ -2695,7 +2702,57 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	if from < len(kept) {
 		p.on = []Step{{Stage: setup, Op: Restack, Module: kept[from], Names: target[from:], Changes: changes, Digests: restackDigests}}
 	}
+	sensitive, err := sensitiveChanges(h, target[:from], placed, changed, setup == SystemSetup)
+	if err != nil {
+		return p, err
+	}
+	// It is about all of these steps, so the first one says it.
+	if len(p.off) > 0 {
+		p.off[0].Sensitive = sensitive
+	} else if len(p.on) > 0 {
+		p.on[0].Sensitive = sensitive
+	}
 	return p, nil
+}
+
+// sensitiveChanges returns the sensitive ones of the paths that the layer steps
+// of one half change. stay are the layers that stay in place, placed names the
+// layer that each path gets its file from otherwise, and changed are the paths
+// that a module's change is about or that a new module has.
+func sensitiveChanges(h Half, stay []string, placed map[string]string, changed []string, system bool) ([]string, error) {
+	type deployed struct {
+		by string
+		e  layer.Entry
+	}
+	before := map[string]deployed{}
+	for _, name := range h.State.Modules {
+		l, err := h.Layer.LoadLedger(name)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			before[e.Host] = deployed{name, e}
+		}
+	}
+	for host, was := range before {
+		if by, ok := placed[host]; ok && by != was.by || !ok && !slices.Contains(stay, was.by) {
+			changed = append(changed, host)
+		}
+	}
+	for host := range placed {
+		if was, ok := before[host]; !ok || !h.Layer.Deployed(was.e) {
+			changed = append(changed, host) // new, or somebody changed or deleted it, or may have
+		}
+	}
+	root, home := "", h.Layer.Target
+	if system {
+		root, home = home, ""
+	}
+	slices.Sort(changed)
+	return slices.DeleteFunc(slices.Compact(changed), func(host string) bool { return !decidesLogin(host, root, home) }), nil
 }
 
 // Listed returns the packages that a desired module lists for this host,

@@ -310,6 +310,19 @@ func parseMode(mode string) (os.FileMode, error) {
 	return os.FileMode(m), nil
 }
 
+// Deployed reports whether the path of a ledger entry still holds what arcus put
+// there, a copy with the same mode and owner. It doesn't if arcus can't tell.
+func (s *Stacker) Deployed(e Entry) bool {
+	if mine, err := owns(e, e.Host); err != nil || !mine {
+		return false
+	}
+	if e.Kind != KindCopy {
+		return true
+	}
+	drift, _ := s.attrDrift(e, e.Host)
+	return drift == ""
+}
+
 // owns reports whether loc currently holds exactly the deployment described by e.
 // Lookup or read errors are returned so unreadable files aren't treated as
 // foreign or absent.

@@ -76,6 +76,10 @@ func TestReviewReasonsRoutineVsDestructiveAndSensitive(t *testing.T) {
 		{"sensitive sudoers", Step{Stage: SystemSetup, Op: Restack, Module: "base", Changes: []string{"~ /etc/sudoers.d/tend"}}, "touches sensitive path"},
 		{"sensitive sshd", Step{Stage: SystemSetup, Op: LayerOn, Module: "net", Changes: []string{"+ /etc/ssh/sshd_config.d/10.conf"}}, "touches sensitive path"},
 		{"sensitive home layer", Step{Stage: UserSetup, Op: LayerOn, Module: "sshmod"}, "touches sensitive path"},
+		{"sensitive AppImage", Step{Stage: UserSetup, Op: InstallAppImage, Names: []string{".ssh/authorized_keys"}}, "touches sensitive path: .ssh/authorized_keys"},
+		{"sensitive AppImage taken over", Step{Stage: UserSetup, Op: Adopt, Of: state.HomeAppImages, Names: []string{".ssh/authorized_keys"}}, "touches sensitive path: .ssh/authorized_keys"},
+		{"sensitive directory as a link", Step{Stage: UserSetup, Op: Link, Names: []string{".ssh -> old → new"}}, "touches sensitive path: .ssh"},
+		{"recorded by the layers", Step{Stage: UserSetup, Op: Restack, Module: "shell", Sensitive: []string{"/home/u/.ssh/authorized_keys"}}, "touches sensitive path: /home/u/.ssh/authorized_keys"},
 		{"aur install", Step{Stage: AURInstall, Op: Install, Names: []string{"foo-bin"}}, "requires review"},
 		{"unknown op", Step{Stage: SystemSetup, Op: "future-op"}, "requires review"},
 	}

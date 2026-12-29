@@ -5,7 +5,11 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/grunclepug/arcus/internal/module"
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 // SensitivePath reports whether hostPath targets a privilege or login-critical
@@ -15,16 +19,7 @@ func SensitivePath(hostPath, root, home string) bool {
 		return false
 	}
 	clean := filepath.ToSlash(filepath.Clean(hostPath))
-
-	// Normalize against test/chroot root prefix so /tmp/.../etc/sudoers.d/x
-	// maps to /etc/sudoers.d/x.
-	sysPath := clean
-	if root != "" && root != "/" {
-		cleanRoot := strings.TrimRight(filepath.ToSlash(filepath.Clean(root)), "/")
-		if rel, ok := strings.CutPrefix(clean, cleanRoot+"/"); ok {
-			sysPath = "/" + rel
-		}
-	}
+	sysPath := underRoot(clean, root)
 	switch {
 	case sysPath == "/etc/sudoers" || strings.HasPrefix(sysPath, "/etc/sudoers.d/"):
 		return true
@@ -45,6 +40,57 @@ func SensitivePath(hostPath, root, home string) bool {
 	return strings.HasSuffix(clean, "/.ssh/authorized_keys")
 }
 
+// underRoot returns a cleaned host path as it is below a test or chroot root, so
+// /tmp/.../etc/sudoers.d/x is /etc/sudoers.d/x.
+func underRoot(clean, root string) string {
+	if root != "" && root != "/" {
+		cleanRoot := strings.TrimRight(filepath.ToSlash(filepath.Clean(root)), "/")
+		if rel, ok := strings.CutPrefix(clean, cleanRoot+"/"); ok {
+			return "/" + rel
+		}
+	}
+	return clean
+}
+
+// decidesLogin reports whether a file or link at host decides who can log in or
+// use sudo: besides every SensitivePath, a link in place of a directory of them,
+// such as ~/.ssh, and the account files.
+func decidesLogin(host, root, home string) bool {
+	for _, below := range []string{"", "authorized_keys", "sshd_config", "any"} {
+		if SensitivePath(filepath.Join(host, below), root, home) {
+			return true
+		}
+	}
+	switch underRoot(filepath.Clean(host), root) {
+	case "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow":
+		return true
+	}
+	return false
+}
+
+// loginPaths returns those paths of a link or AppImage step that decide who can
+// log in or use sudo. What a layer step changes is in its Sensitive.
+func loginPaths(s Step, root, home string) []string {
+	var found []string
+	for _, p := range s.Names {
+		switch {
+		case s.Op == Link || s.Op == Unlink:
+			p, _, _ = module.SplitLink(p)
+		case s.Op == InstallAppImage || s.Op == Adopt && s.Of == state.HomeAppImages:
+		default:
+			return nil
+		}
+		if decidesLogin(resolveHomeOrAbs(p, home), root, home) {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
+// touchesSensitive starts the reasons of ReviewReasons about a path that decides
+// who can log in or use sudo.
+const touchesSensitive = "touches sensitive path: "
+
 // ReviewReasons classifies steps against a default-deny allowlist of routine,
 // non-destructive operations safe for unattended --safe-dot-rev execution.
 // Any returned reason means the plan must not auto-apply (all-or-nothing).
@@ -59,24 +105,20 @@ func ReviewReasons(steps []Step, in Input, home, root string) []string {
 	}
 
 	for _, s := range steps {
+		for _, p := range slices.Concat(s.Sensitive, loginPaths(s, root, home)) {
+			add(touchesSensitive + p)
+		}
 		switch s.Op {
 		case Install:
 			if s.Stage != Packages {
 				add(fmt.Sprintf("%s in %s requires review", s.Op, s.Stage.Name()))
 			}
-		case BuildLocal, InstallLocal, Adopt, HandOver, MarkAdopted, MarkExplicit, Enable, ReEnable, Join, InstallAppImage:
+		case BuildLocal, InstallLocal, Adopt, HandOver, MarkAdopted, MarkExplicit, Enable, ReEnable, Join, Link, InstallAppImage:
 			// Routine additive/update operations.
 		case Mkdir:
 			for _, name := range s.Names {
 				if SensitivePath(resolveHomeOrAbs(name, home), root, home) {
-					add("touches sensitive path: " + name)
-				}
-			}
-		case Link:
-			for _, spec := range s.Names {
-				dst := linkDest(spec)
-				if SensitivePath(resolveHomeOrAbs(dst, home), root, home) {
-					add("touches sensitive path: " + dst)
+					add(touchesSensitive + name)
 				}
 			}
 		case LayerOn:
@@ -109,21 +151,21 @@ func checkLayerChanges(s Step, root, home string, rejectRemovals bool, add func(
 		case strings.HasPrefix(c, "! "):
 			p := extractChangePath(c[2:])
 			if SensitivePath(p, root, home) {
-				add("touches sensitive path: " + p)
+				add(touchesSensitive + p)
 			} else {
 				add("replaces existing file: " + p)
 			}
 		case strings.HasPrefix(c, "- "):
 			p := extractChangePath(c[2:])
 			if SensitivePath(p, root, home) {
-				add("touches sensitive path: " + p)
+				add(touchesSensitive + p)
 			} else if rejectRemovals {
 				add("removes managed file: " + p)
 			}
 		case strings.HasPrefix(c, "+ ") || strings.HasPrefix(c, "~ "):
 			p := extractChangePath(c[2:])
 			if SensitivePath(p, root, home) {
-				add("touches sensitive path: " + p)
+				add(touchesSensitive + p)
 			}
 		}
 	}
@@ -157,7 +199,7 @@ func checkModuleLayerSensitivePaths(s Step, in Input, root, home string, add fun
 		}
 		target := filepath.Join(base, rel)
 		if SensitivePath(target, root, home) {
-			add("touches sensitive path: " + target)
+			add(touchesSensitive + target)
 		}
 		return nil
 	})
@@ -172,16 +214,6 @@ func extractChangePath(raw string) string {
 		return strings.TrimSpace(p)
 	}
 	return raw
-}
-
-func linkDest(spec string) string {
-	if dst, _, ok := strings.Cut(spec, " → "); ok {
-		return strings.TrimSpace(dst)
-	}
-	if dst, _, ok := strings.Cut(spec, " -> "); ok {
-		return strings.TrimSpace(dst)
-	}
-	return strings.TrimSpace(spec)
 }
 
 func resolveHomeOrAbs(p, home string) string {
