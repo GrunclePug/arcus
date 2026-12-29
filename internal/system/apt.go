@@ -66,7 +66,7 @@ func parseAptInstalled(out, native string) map[string]bool {
 // parseAptUnfinished returns packages in an unfinished (unpacked,
 // half-configured, half-installed) or reinst-required dpkg state, skipping
 // harmless trigger states (W, t).
-func parseAptUnfinished(out, native string) []string {
+func parseAptUnfinished(out, native string, wanted map[string]bool) []string {
 	var bad []string
 	for line := range strings.Lines(out) {
 		fields := strings.Split(line, "\t")
@@ -85,7 +85,10 @@ func parseAptUnfinished(out, native string) []string {
 				continue
 			}
 		}
-		bad = append(bad, fmt.Sprintf("%s (%s)", aptName(fields[0], fields[1], native), strings.TrimSpace(st)))
+		name := aptName(fields[0], fields[1], native)
+		if wanted == nil || wanted[name] {
+			bad = append(bad, fmt.Sprintf("%s (%s)", name, strings.TrimSpace(st)))
+		}
 	}
 	slices.Sort(bad)
 	return bad
@@ -116,8 +119,9 @@ func (Apt) Installed() (map[string]bool, error) {
 	return parseAptInstalled(out, native), nil
 }
 
-// Unfinished returns packages left in an unfinished or reinst-required dpkg state.
-func (Apt) Unfinished() ([]string, error) {
+// Unfinished returns wanted packages left in an unfinished or reinst-required
+// dpkg state. A nil set asks for every package, as doctor does.
+func (Apt) Unfinished(wanted map[string]bool) ([]string, error) {
 	native, err := aptArchitecture()
 	if err != nil {
 		return nil, err
@@ -126,7 +130,7 @@ func (Apt) Unfinished() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseAptUnfinished(out, native), nil
+	return parseAptUnfinished(out, native, wanted), nil
 }
 
 func (Apt) Explicit() (map[string]bool, error) {

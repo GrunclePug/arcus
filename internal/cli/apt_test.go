@@ -212,6 +212,32 @@ func TestAptUnlistedAndClean(t *testing.T) {
 	}
 }
 
+func TestAptRefusesUnfinishedDesiredPackages(t *testing.T) {
+	e := newEnv(t)
+	useApt(e)
+	e.module("base", "[packages]\napt = ['editor', 'viewer']\n", nil)
+	must(t, e.run("on", "-y", "base"))
+	status := filepath.Join(e.sys.Dir, "status")
+	must(t, os.WriteFile(status, []byte("editor iF \nviewer iU \n"), 0o644))
+	before := e.sudos
+	for _, args := range [][]string{{"plan"}, {"apply", "-y"}, {"apply", "-n"}, {"apply", "-n", "--json"}} {
+		err := e.run(args...)
+		if err == nil || !strings.Contains(err.Error(), "editor (iF), viewer (iU)") ||
+			!strings.Contains(err.Error(), "sudo dpkg --configure -a") {
+			t.Errorf("%v should name the unfinished packages and the recovery command, got %v\n%s", args, err, e.out.String())
+		}
+	}
+	if e.sudos != before {
+		t.Fatal("started a root stage while a desired package was unfinished")
+	}
+
+	// A pending trigger and an unrelated unfinished package are not blockers.
+	e.sys.SetPackages("editor", "viewer", "other", "editor:i386")
+	must(t, os.WriteFile(status, []byte("editor it \nviewer iW \nother iH \neditor:i386 iF \n"), 0o644))
+	must(t, e.run("plan"))
+	must(t, e.run("apply", "-y"))
+}
+
 func TestAptDoctorUnfinishedAndOff(t *testing.T) {
 	e := newEnv(t)
 	useApt(e)
@@ -443,6 +469,18 @@ func TestAptSwapFailsHalfway(t *testing.T) {
 		t.Fatalf("ownership = %v, want what was installed and what is left to remove", owned)
 	}
 	e.sys.Fail("")
+	// The replacement was unpacked but its configuration failed. Don't
+	// remove the previous provider until the replacement is ready.
+	status := filepath.Join(e.sys.Dir, "status")
+	must(t, os.WriteFile(status, []byte("gawk iF \n"), 0o644))
+	before := len(e.aptChanges())
+	if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "gawk (iF)") {
+		t.Fatalf("retry with an unfinished replacement: %v", err)
+	}
+	if got := e.aptChanges()[before:]; len(got) > 0 {
+		t.Fatalf("changed packages before recovery: %v", got)
+	}
+	must(t, os.Remove(status))
 	must(t, e.run("apply", "-y"))
 	if got, want := e.sys.Packages(), []string{"base-files", "gawk"}; !slices.Equal(got, want) {
 		t.Errorf("installed = %v, want %v", got, want)
