@@ -397,9 +397,14 @@ func TestRenamedHome(t *testing.T) {
 			e.module("more", "[packages]\npacman = [\"nano\"]\n", nil)
 			if link {
 				must(t, os.Symlink(e.home, old))
+				must(t, e.run("on", "-y", "more"))
 			} else {
 				e.refused("on", "-y", "more")
-				must(t, e.app("y\n").run([]string{"claim"}))
+			}
+			// A claim records the new name, so that the link can go.
+			must(t, e.app("y\n").run([]string{"claim"}))
+			if got := e.state(true).Owner.Home; got != e.home {
+				t.Errorf("home = %s, want %s", got, e.home)
 			}
 			must(t, e.run("on", "-y", "more"))
 			contains(t, e.sys.Packages(), "foot", "nano")

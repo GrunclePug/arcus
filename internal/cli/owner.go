@@ -57,32 +57,26 @@ func (a *app) checkOwner() error {
 	if err != nil {
 		return err
 	}
-	_, err = a.allowedOwner(st)
-	return err
+	return a.checkOwnerOf(st)
 }
 
-// allowedOwner is checkOwner for a loaded state. It returns the owner to
-// record.
-func (a *app) allowedOwner(st *state.State) (state.Owner, error) {
-	run := a.runOwner()
+// checkOwnerOf is checkOwner for a loaded state.
+func (a *app) checkOwnerOf(st *state.State) error {
 	owner, err := a.systemOwner(st)
 	if err != nil {
-		return run, fmt.Errorf("can't tell whose the system state in %s is: %w; if this account and home are to manage it, run 'arcus claim' first", a.paths.SystemState, err)
+		return fmt.Errorf("can't tell whose the system state in %s is: %w; if this account and home are to manage it, run 'arcus claim' first", a.paths.SystemState, err)
 	}
-	wrong := ownerDiff(run, owner)
+	wrong := ownerDiff(a.runOwner(), owner, sameDir)
 	if len(wrong) == 0 {
-		if st.Owner == nil {
-			return run, nil
-		}
-		return owner, nil
+		return nil
 	}
-	return run, fmt.Errorf("the system state in %s belongs to another account or home: %s; run arcus as that account with its own HOME and XDG directories, or, to manage this system from here from now on, run 'arcus claim' first",
+	return fmt.Errorf("the system state in %s belongs to another account or home: %s; run arcus as that account with its own HOME and XDG directories, or, to manage this system from here from now on, run 'arcus claim' first",
 		a.paths.SystemState, strings.Join(wrong, ", "))
 }
 
 // ownerDiff says what differs between the owner a run has and the one it
-// should have. A directory under another name, through a link, is the same.
-func ownerDiff(run, want state.Owner) []string {
+// should have, going by same for the directories.
+func ownerDiff(run, want state.Owner, same func(a, b string) bool) []string {
 	var diff []string
 	if run.UID != want.UID {
 		diff = append(diff, fmt.Sprintf("the user is uid %d, not %d", run.UID, want.UID))
@@ -92,15 +86,16 @@ func ownerDiff(run, want state.Owner) []string {
 		{"the config", run.Config, want.Config},
 		{"the host file's directory", run.State, want.State},
 	} {
-		if !sameDir(d.run, d.want) {
+		if !same(d.run, d.want) {
 			diff = append(diff, fmt.Sprintf("%s is %q, not %q", d.what, d.run, d.want))
 		}
 	}
 	return diff
 }
 
-// sameDir takes a relative path, which only a damaged record has, for no
-// directory: it would lead somewhere below wherever arcus runs.
+// sameDir reports whether two names, maybe through a link, are of one directory.
+// It takes a relative path, which only a damaged record has, for none: it would
+// lead somewhere below wherever arcus runs.
 func sameDir(a, b string) bool {
 	if !filepath.IsAbs(a) || !filepath.IsAbs(b) {
 		return false
@@ -128,11 +123,14 @@ func (a *app) checkRootOwner(h *half) error {
 	if err != nil {
 		return err
 	}
-	owner, err := a.allowedOwner(st)
-	if err == nil && st.Owner == nil {
+	if err := a.checkOwnerOf(st); err != nil {
+		return err
+	}
+	if st.Owner == nil {
+		owner := a.runOwner()
 		h.owner = &owner
 	}
-	return err
+	return nil
 }
 
 // cmdClaim moves the system half to the account and home of this run. It has
@@ -163,7 +161,7 @@ func (a *app) cmdClaim(args []string) (err error) {
 	var diff []string
 	if owner, err := a.systemOwner(st); err != nil {
 		diff = []string{"no owner is recorded, and it can't be told: " + err.Error()}
-	} else if diff = ownerDiff(a.runOwner(), owner); len(diff) == 0 {
+	} else if diff = ownerDiff(a.runOwner(), owner, func(a, b string) bool { return a == b }); len(diff) == 0 {
 		if st.Owner != nil {
 			fmt.Fprintf(a.stdout, "The system state in %s already belongs to this account and home.\n", a.paths.SystemState)
 			return nil
