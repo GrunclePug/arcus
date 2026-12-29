@@ -165,6 +165,7 @@ func TestAptCheckSimulatesInstall(t *testing.T) {
 	for name, script := range map[string]string{
 		"apt-cache": "printf 'Package: incoming\\n'",
 		"dpkg":      "echo amd64",
+		"apt-mark":  "exit 0",
 		"apt-get": `printf '%s\n' "$*" >> "$APT_TEST_LOG"
 case "$*" in
   *' --no-remove '*':native') echo 'E: Packages need to be removed but remove is disabled.' >&2; exit 100 ;;
@@ -233,15 +234,15 @@ printf 'temporary marks\n' > "$2"`,
   *' install -- incoming:native recommended:native other:native- protected:native- library:native-')
     printf 'The following packages have unmet dependencies:\n recommended : Depends: library\n'
     exit 100 ;;
-  *' --auto-remove '*' install -- incoming:native recommended:native')
+  *' --auto-remove '*RecommendsImportant=true*' install -- incoming:native'|\
+  *RecommendsImportant=false*' --auto-remove '*' install -- incoming:native recommended:native')
     marks=
     for option; do
       case $option in Dir::State::extended_states=*) marks=${option#*=} ;; esac
     done
     grep -qx 'temporary marks' "$marks" || exit 1
+    case "$*" in *RecommendsImportant=true*) printf 'Inst incoming (1)\nInst recommended (1)\n%s' "$APT_TEST_RESOLVED"; exit 0 ;; esac
     printf 'Remv other [1]\nInst incoming (1)\n' ;;
-  *' install -- incoming:native')
-    printf 'Inst incoming (1)\nInst recommended (1)\n%s' "$APT_TEST_RESOLVED" ;;
   *' install -- incoming:native recommended:native other:native-')
     if [ -n "$APT_TEST_RESOLVED" ]; then
       printf 'The following packages have unmet dependencies:\n incoming : Conflicts: helper\n'
@@ -286,7 +287,9 @@ func TestAptExchange(t *testing.T) {
 printf 'missing\tamd64\tun \n'`,
 		"apt-mark": `case "$*" in showmanual) echo tool; exit 0 ;; esac
 printf 'apt-mark %s\n' "$*" >> "$APT_TEST_LOG"`,
-		"apt-get": `case "$*" in *'-s '*' install -- incoming:native outgoing:native-')
+		"apt-get": `case "$*" in
+*'-s '*' install -- replaced:native outgoing:native-') echo 'Inst substitute (1)'; exit 0 ;;
+*'-s '*' install -- incoming:native outgoing:native-')
   printf 'Inst dependency (1)\nInst incoming (1)\nInst libraries [1] (2)\nInst missing (1)\nInst tool [1] (2)\nRemv unplanned [1]\n'
   exit 0 ;;
 esac
@@ -323,6 +326,14 @@ exit "$APT_TEST_EXIT"`,
 		if err := os.Remove(log); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	// APT may name another package for a requested one that is virtual by now.
+	if err := (Apt{}).Exchange(&Runner{NoConfirm: true}, []string{"replaced"}, []string{"outgoing"}); err == nil || !strings.Contains(err.Error(), "would not install replaced") {
+		t.Errorf("requested package that is gone: %v", err)
+	}
+	if _, err := os.Stat(log); err == nil {
+		t.Error("the exchange ran without the requested package")
 	}
 }
 

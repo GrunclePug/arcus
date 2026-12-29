@@ -371,6 +371,39 @@ test "$(status dma 2>/dev/null || :)" != "ii "
 test "$(status bsd-mailx)" = "ii "
 apt-mark showmanual | sort | cmp - "$test_home/manual"
 echo "PASS: one apply swapped gawk, mawk and conflicting mail servers under the packages that need them, and marked only the listed ones manual"
+
+# arcus-new forces an upgrade of arcus-old, whose new version brings a helper
+# that needs it: both go. It also recommends arcus-extra, which needs
+# arcus-base: that one stays.
+mkdir -p "$deb_work"
+deb() {
+	mkdir -p "$deb_work/$1-$2/DEBIAN"
+	printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: arcus-test <test@example.invalid>\nDescription: Test package\n%s' "$1" "$2" "${3:+$3
+}" > "$deb_work/$1-$2/DEBIAN/control"
+	dpkg-deb --build "$deb_work/$1-$2" "$deb_work/$1_$2.deb" >/dev/null
+	dpkg-deb -f "$deb_work/$1_$2.deb" >> "$deb_work/Packages"
+	printf 'Filename: ./%s\nSize: %s\nSHA256: %s\n\n' "$1_$2.deb" "$(wc -c < "$deb_work/$1_$2.deb")" \
+		"$(sha256sum "$deb_work/$1_$2.deb" | cut -d' ' -f1)" >> "$deb_work/Packages"
+}
+deb arcus-old 1
+deb arcus-old 2 'Depends: arcus-helper'
+deb arcus-helper 1 'Depends: arcus-old'
+deb arcus-base 1
+deb arcus-extra 1 'Depends: arcus-base'
+deb arcus-new 1 'Breaks: arcus-old (<< 2)
+Recommends: arcus-extra'
+printf 'deb [trusted=yes] file://%s ./\n' "$deb_work" > /etc/apt/sources.list.d/arcus-test.list
+apt-get update -qq
+apt-get -qy install arcus-old=1 arcus-base
+printf '[packages]\napt = ["arcus-old", "arcus-base"]\n' > "$modules/provider/module.toml"
+arcus apply -y
+provider arcus-new
+test "$(status arcus-old 2>/dev/null || :)" != "ii "
+test "$(status arcus-helper 2>/dev/null || :)" != "ii "
+test "$(status arcus-extra)" = "ii "
+test "$(status arcus-base)" = "ii "
+apt-mark showauto | grep -Fx arcus-base
+echo "PASS: a package that only its own upgrade needs went, and one that a recommended package needs stayed"
 GUEST
 	rm -f "$work/cid"
 done

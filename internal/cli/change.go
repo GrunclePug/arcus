@@ -1434,16 +1434,13 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 		case plan.Remove, plan.RemoveLocal, plan.Leave, plan.RemoveAppImage:
 			var installs []plan.Step
 			if s.Kind() == state.Apt {
-				// What is installed goes in the transaction that removes.
-				rest := steps[j:]
-				steps = slices.Clone(steps[:j])
-				for _, t := range rest {
-					if t.Op == plan.Install {
-						installs = append(installs, t)
-					} else {
-						steps = append(steps, t)
-					}
+				// What is installed, the last steps of this stage, goes in the
+				// transaction that removes.
+				k := j
+				for k < len(steps) && steps[k].Op != plan.Install {
+					k++
 				}
+				steps, installs = steps[:k], steps[k:]
 			}
 			if err := a.remove(st, steps[i:j], installs, in, r, save); err != nil {
 				return err

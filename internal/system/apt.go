@@ -294,7 +294,7 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 	}
 	var kept []string
 	if len(release) > 0 {
-		closure, removed, err := aptClosure(install, nil)
+		closure, removed, err := aptComing(install, release)
 		if err == nil {
 			// The whole closure, because recommended packages come along too.
 			kept, err = aptKept(release, aptWithout(closure, release), func(remove []string) error {
@@ -303,7 +303,7 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 		}
 		if remove := aptWithout(release, kept); err == nil && len(remove) > 0 {
 			// Again as Exchange does it, without what only these needed.
-			if closure, _, err = aptClosure(install, remove); err == nil {
+			if closure, removed, err = aptClosure(install, remove); err == nil {
 				err = checkInstall(install, closure, remove)
 			}
 		}
@@ -328,8 +328,9 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 
 // aptClosure returns the packages that APT installs or upgrades for install
 // when remove goes, themselves included, and all that it would remove.
-func aptClosure(install, remove []string) ([]string, map[string]bool, error) {
-	out, err := aptSimulate(append([]string{"--no-auto-remove", "--no-purge"}, aptInstall...), aptExchangeNames(install, remove))
+func aptClosure(install, remove []string, options ...string) ([]string, map[string]bool, error) {
+	op := slices.Concat([]string{"--no-auto-remove", "--no-purge"}, options, aptInstall)
+	out, err := aptSimulate(op, aptExchangeNames(install, remove))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -338,6 +339,17 @@ func aptClosure(install, remove []string) ([]string, map[string]bool, error) {
 		return nil, nil, err
 	}
 	return slices.Sorted(maps.Keys(aptSimulatedInstalls(out, native))), aptSimulatedRemovals(out, native), nil
+}
+
+// aptComing is aptClosure with release still installed, but without what only
+// release needs, such as what its own upgrade would bring.
+func aptComing(install, release []string) ([]string, map[string]bool, error) {
+	marks, cleanup, err := aptReleasedMarks(release)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cleanup()
+	return aptClosure(install, nil, "--auto-remove", "-o", marks, "-o", "APT::AutoRemove::RecommendsImportant=true")
 }
 
 // checkInstall simulates Install, or Exchange if there is something to remove.
@@ -448,6 +460,10 @@ func (a Apt) Exchange(r *Runner, install, remove []string) error {
 	closure, _, err := aptClosure(install, remove)
 	if err != nil {
 		return err
+	}
+	// The package lists may have changed since the check.
+	if missing := aptWithout(install, closure); len(missing) > 0 {
+		return fmt.Errorf("APT would not install %s", strings.Join(missing, " "))
 	}
 	manual, err := a.Explicit()
 	if err != nil {
@@ -570,21 +586,33 @@ func aptSplitRelease(names []string, unrequired map[string]bool, check func([]st
 	}
 }
 
-func aptReleasedRemovals(names, install []string) (map[string]bool, error) {
+// aptReleasedMarks returns the option for install marks by which names are the
+// only automatic packages.
+func aptReleasedMarks(names []string) (string, func(), error) {
 	dir, err := os.MkdirTemp("", "arcus-apt-marks-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	file := filepath.Join(dir, "extended_states")
+	if err = os.WriteFile(file, nil, 0o600); err == nil {
+		args := append([]string{"-f", file, "-o", aptExact, "auto", "--"}, aptNames(names)...)
+		_, err = aptOutput("apt-mark", args...)
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return "Dir::State::extended_states=" + file, cleanup, nil
+}
+
+func aptReleasedRemovals(names, install []string) (map[string]bool, error) {
+	marks, cleanup, err := aptReleasedMarks(names)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	file := filepath.Join(dir, "extended_states")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		return nil, err
-	}
-	args := append([]string{"-f", file, "-o", aptExact, "auto", "--"}, aptNames(names)...)
-	if _, err := aptOutput("apt-mark", args...); err != nil {
-		return nil, err
-	}
-	options := []string{"-o", "Dir::State::extended_states=" + file,
+	defer cleanup()
+	options := []string{"-o", marks,
 		"-o", "APT::AutoRemove::RecommendsImportant=false", "-o", "APT::AutoRemove::SuggestsImportant=false"}
 	if len(install) == 0 {
 		return aptAutoremovable(options...)
