@@ -1280,15 +1280,19 @@ func RemoveUnitLinks(root string, dirs, links []string) error {
 }
 
 // unitLink returns where link, a path in dirs[0], is, or "" if there is no symlink.
+// Like systemctl disable, it doesn't look into a directory that is a symlink.
 func unitLink(root string, dirs []string, link string) (string, error) {
-	dir, _, _, err := resolveInRoot(cleanRoot(root), filepath.Join(dirs[0], filepath.Dir(link)))
+	dir, _, _, err := resolveInRoot(cleanRoot(root), dirs[0])
 	if isBrokenLink(err) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, filepath.Base(link))
+	path := filepath.Join(dir, link)
+	if parent, err := os.Lstat(filepath.Dir(path)); err == nil && !parent.IsDir() {
+		return "", nil
+	}
 	info, err := os.Lstat(path)
 	if isBrokenLink(err) || err == nil && info.Mode()&iofs.ModeSymlink == 0 {
 		return "", nil
@@ -1760,7 +1764,7 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 				}
 			}
 		case "Alias":
-			fields, ok := splitAliasWords(value)
+			fields, ok := splitWords(value)
 			if !ok {
 				continue
 			}
@@ -1791,8 +1795,8 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 }
 
 func parseFields(value string, dst *[]string) {
-	fields := strings.Fields(value)
-	if len(fields) == 0 {
+	fields, ok := splitWords(value)
+	if ok && len(fields) == 0 {
 		*dst = nil
 	} else {
 		*dst = append(*dst, fields...)
@@ -1844,10 +1848,10 @@ func validInstance(v string) string {
 	return v
 }
 
-// splitAliasWords splits a systemd Alias= value on whitespace while unquoting
-// single- and double-quoted words and retaining literal backslashes
+// splitWords splits the value of a systemd [Install] setting on whitespace
+// while unquoting single- and double-quoted words and retaining literal backslashes
 // (matching systemd's config_parse_strv: EXTRACT_UNQUOTE | EXTRACT_RETAIN_ESCAPE).
-func splitAliasWords(s string) ([]string, bool) {
+func splitWords(s string) ([]string, bool) {
 	var words []string
 	i, n := 0, len(s)
 	for i < n {

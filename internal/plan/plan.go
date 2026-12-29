@@ -735,8 +735,8 @@ func withSystem(in Input, h Half, layers layerPlan) (layerPlan, error) {
 // old file asked for, if a module brought that. Where one of the files can't be read
 // or a package may bring another one, all stay. missing holds the listed units to
 // enable again: they lack a link that only the new files ask for, or they or what
-// they lead to would have none left. A unit whose new files ask for no link at all is left alone, as
-// nothing could enable it.
+// they lead to would have none left. A unit whose new files ask for no link at all
+// is left alone, as nothing could enable it.
 func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stage, kind string) (unwant []Step, missing map[string]bool, err error) {
 	step := func(links []string) []Step {
 		if len(links) == 0 {
@@ -806,7 +806,7 @@ func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stag
 	look, stays := map[string]bool{}, map[string]bool{}
 	for _, listed := range in.Declares(kind) {
 		for _, unit := range listed {
-			_, after, err := asked(layers.after, unit)
+			later, after, err := asked(layers.after, unit)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -818,7 +818,7 @@ func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stag
 			if err != nil {
 				return nil, nil, err
 			}
-			for _, u := range units {
+			for _, u := range slices.Concat(units, later) {
 				look[u] = true
 			}
 			if maps.Equal(before, after) {
@@ -894,7 +894,7 @@ func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stag
 		}
 	}
 	slices.Sort(stale)
-	return step(stale), missing, nil
+	return step(slices.Compact(stale)), missing, nil // a file can ask twice
 }
 
 // alsoAfter returns UnitAlso as it is once the layers are in place. What a unit
@@ -1345,8 +1345,9 @@ func Hash(steps []Step) string {
 }
 
 // LinkPrefix tells the links of units (see Input.Unwant) from the names of units
-// and packages in what was shown, as an Alias= link looks like a unit.
-const LinkPrefix = "link:"
+// and packages in what was shown, as an Alias= link looks like a unit. None of
+// them can have a slash in its name.
+const LinkPrefix = "link/"
 
 // StageHash is the Hash of one root stage that the user and root compare.
 // shown are the units that the user's steps enable or disable and the

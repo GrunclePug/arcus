@@ -101,6 +101,10 @@ func TestUnitLinksFollowTheFile(t *testing.T) {
 			new:     files{"s.service": service + "Also=s.socket t.socket\n", "s.socket": socket, "t.socket": socket},
 			without: "sockets.target.wants/t.socket", remove: multi, enable: true,
 			want: []string{"sockets.target.wants/s.socket", "sockets.target.wants/t.socket"}},
+		{name: "quoted, and named twice",
+			old:    files{"s.service": service + "WantedBy=\"multi-user.target\" 'rescue.target' graphical.target graphical.target\n"},
+			new:    files{"s.service": wanted},
+			remove: graphical + " rescue.target.wants/s.service", want: []string{multi}},
 		{name: "of an instance", unit: "s@i.service",
 			old:    files{"s@.service": service + "WantedBy=a@%i.target\n"},
 			new:    files{"s@.service": service + "WantedBy=b@%i.target\n"},
@@ -451,6 +455,54 @@ func TestUnitLinksOfAUnitThatAnotherLedTo(t *testing.T) {
 	e.module("m", m, map[string]string{unitEtc + "s.service": service + "Also=s.socket\n"})
 	must(t, e.run("on", "-y", "c"))
 	e.hasLinks(false, "multi-user.target.wants/t.service", "sockets.target.wants/s.socket")
+	e.nothingToDo()
+}
+
+// A unit that only the new files lead to loses the links of its old file too.
+func TestUnitLinksOfAUnitThatANewFileNames(t *testing.T) {
+	for _, in := range []struct {
+		name, dir string
+		user      bool
+	}{
+		{"system unit", unitEtc, false},
+		{"user unit", unitConfig, true},
+		{"user unit in a system/ tree", "system/etc/systemd/user/", true},
+	} {
+		for _, args := range [][]string{{"apply", "-y"}, {"on", "-y", "c"}} {
+			t.Run(in.name+", "+args[0], func(t *testing.T) {
+				e := newEnv(t)
+				e.sys.RealSystemctl()
+				kind := scopeName(in.user)
+				e.module("a", unitList(kind, "s.service", "s.socket"), map[string]string{in.dir + "s.service": wanted, in.dir + "s.socket": socket})
+				must(t, e.run("on", "-y", "a"))
+				next := map[string]string{in.dir + "s.service": service + "WantedBy=graphical.target\n", in.dir + "s.socket": socket + "Also=s.service\n"}
+				if args[0] == "apply" {
+					e.module("a", unitList(kind, "s.socket"), next)
+				} else {
+					e.module("c", "conflicts = [\"a\"]\n"+unitList(kind, "s.socket"), next)
+				}
+				must(t, e.run(args...))
+				e.hasLinks(in.user, "graphical.target.wants/s.service", "sockets.target.wants/s.socket")
+				e.nothingToDo()
+			})
+		}
+	}
+}
+
+// Like systemctl disable, arcus leaves what is behind a linked directory alone:
+// here the link of s.service that stays.
+func TestUnitLinksInALinkedDirectory(t *testing.T) {
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	list := unitList("system", "s.service")
+	e.module("a", list, map[string]string{unitEtc + "s.service": wanted + "WantedBy=graphical.target\n"})
+	must(t, e.run("on", "-y", "a"))
+	dir := filepath.Join(e.root, "etc/systemd/system/graphical.target.wants")
+	must(t, os.RemoveAll(dir))
+	must(t, os.Symlink("multi-user.target.wants", dir))
+	e.module("a", list, map[string]string{unitEtc + "s.service": wanted})
+	must(t, e.run("apply", "-y"))
+	e.hasLinks(false, "graphical.target.wants", "multi-user.target.wants/s.service")
 	e.nothingToDo()
 }
 
