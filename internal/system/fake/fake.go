@@ -1,6 +1,6 @@
 // Package fake puts stand-ins for pacman, yay, paru, aurlock, makepkg,
-// apt and dpkg, systemctl, id and gpasswd on PATH for tests. They keep their "system" in
-// text files in a temporary directory and log every call, so nothing real
+// apt and dpkg, systemctl, id, getent and gpasswd on PATH for tests. They keep their
+// "system" in text files in a temporary directory and log every call, so nothing real
 // is touched.
 package fake
 
@@ -514,6 +514,12 @@ if [ "$flag" = -nGz ]; then tr '\n' '\0' < "$dir/groups"; exit 0; fi
 tr '\n' ' ' < "$dir/groups"; echo
 `
 
+const getentScript = `#!/bin/sh
+dir=%DIR%
+[ "$1" = passwd ] && [ -f "$dir/home" ] || exit 2
+echo "u:x:$2:$2::$(cat "$dir/home"):/bin/sh"
+`
+
 const gpasswdScript = `#!/bin/sh
 dir=%DIR%
 echo "gpasswd $*" >> "$dir/log"
@@ -536,7 +542,7 @@ func New(t *testing.T) *System {
 	stubs := teststub.New(t)
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
-		"systemctl": systemctlScript, "id": idScript, "gpasswd": gpasswdScript,
+		"systemctl": systemctlScript, "id": idScript, "getent": getentScript, "gpasswd": gpasswdScript,
 		"apt-cache": aptScript, "apt-config": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
 	}
 	for name, script := range scripts {
@@ -777,6 +783,9 @@ func (s *System) SetGroups(groups ...string) { s.set("groups", groups) }
 // SetPrimaryGroup sets the main user's primary group, which is otherwise
 // named after the user.
 func (s *System) SetPrimaryGroup(group string) { s.set("primary", []string{group}) }
+
+// SetHome sets the home directory that the passwd entry of any uid has.
+func (s *System) SetHome(home string) { s.set("home", []string{home}) }
 
 // Log returns every changing or querying call made so far, in order.
 func (s *System) Log() []string { return s.lines("log") }

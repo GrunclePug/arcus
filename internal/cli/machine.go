@@ -51,6 +51,9 @@ func (a *app) cmdMachine(args []string) (err error) {
 	if o.dry {
 		return nil
 	}
+	if err := a.checkOwner(); err != nil {
+		return err
+	}
 	// The user lock, for the history entry this command makes.
 	lock, err := a.lockUser(true)
 	if err != nil {
@@ -64,7 +67,7 @@ func (a *app) cmdMachine(args []string) (err error) {
 	if err := a.begin(); err != nil {
 		return err
 	}
-	if err := a.sudo(rootArgs("machine", a.paths.Home, a.paths.Config, facts.Hash())); err != nil {
+	if err := a.sudo(rootArgs("machine", a.paths.Home, a.paths.Config, a.paths.UserState, facts.Hash())); err != nil {
 		return fmt.Errorf("writing the machine module: %w", err)
 	}
 	fmt.Fprintln(a.stdout, a.machineHint())
@@ -107,13 +110,16 @@ func (a *app) machineFacts() (machine.Facts, error) {
 
 // writeMachine is exec-system -machine: the root side recomputes the module
 // and writes it only if it is what the user confirmed.
-func (a *app) writeMachine(hash string) error {
+func (a *app) writeMachine(h *half, hash string) error {
 	facts, err := a.machineFacts()
 	if err != nil {
 		return err
 	}
 	if facts.Hash() != hash {
 		return errors.New("the machine changed since its module was shown; nothing was done, run the command again")
+	}
+	if err := h.saveOwner(); err != nil {
+		return err
 	}
 	dir := filepath.Join(a.paths.Machine, machine.Name)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {

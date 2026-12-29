@@ -66,6 +66,7 @@ func newEnv(t *testing.T) *env {
 		must(t, os.MkdirAll(dir, 0o755))
 	}
 	e.sys.SetUnitDirs(e.root, filepath.Join(e.home, ".config"))
+	e.sys.SetHome(e.home)
 	t.Setenv("HOME", e.home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
@@ -93,8 +94,11 @@ func (e *env) app(stdin string) *app {
 		r := &app{
 			ctx: a.ctx, stdin: a.stdin, stdout: a.stdout, stderr: a.stderr, root: e.root, euid: 0,
 			getenv: func(k string) string {
-				if k == "SUDO_USER" {
+				switch {
+				case k == "SUDO_USER":
 					return "u"
+				case k == "SUDO_UID" && a.uid != 0:
+					return strconv.Itoa(a.uid)
 				}
 				return ""
 			},
@@ -5725,7 +5729,7 @@ func TestExecSystemHardening(t *testing.T) {
 			{"relative path", []string{"old", "fresh", "old", "fresh"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				err := e.app("").sudo(append(rootArgs("mv", e.home, cfg), tc.args...))
+				err := e.app("").sudo(append(rootArgs("mv", e.home, cfg, filepath.Join(e.home, ".local/state/arcus")), tc.args...))
 				if err == nil {
 					t.Fatalf("%s: expected refusal", tc.name)
 				}

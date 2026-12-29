@@ -347,6 +347,15 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			return err
 		}
 	}
+	var refused error // of a real run
+	if slices.ContainsFunc(steps, func(s plan.Step) bool {
+		return s.Stage.Root() || s.Stage == plan.AURRemove || s.Stage == plan.AURInstall
+	}) {
+		refused = a.checkOwner()
+	}
+	if o.dry && refused != nil {
+		notes = append(notes, "only a plan, a real run is refused: "+refused.Error())
+	}
 	reasons := interactiveReasons(steps)
 	reviewReasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root)
 
@@ -378,6 +387,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	}
 	if o.dry {
 		return nil
+	}
+	if refused != nil {
+		return refused
 	}
 
 	if o.planHash != "" && planDigest != o.planHash {
