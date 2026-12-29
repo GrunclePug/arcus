@@ -139,12 +139,9 @@ func Removable(path, rec string) bool {
 // it; without, it is linked into place, which never replaces a file that
 // appeared meanwhile. placed reports that the new file is at path, which
 // holds even if a later step (the directory sync) failed. Short of that,
-// nothing is left of the download; directories created for it may remain.
+// nothing is left of the download.
 func Fetch(ctx context.Context, url, pin, path, old string) (placed bool, err error) {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false, err
-	}
 	tmpPath := path + module.TempSuffix
 	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, iofs.ErrExist) {
