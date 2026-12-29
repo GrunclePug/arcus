@@ -165,4 +165,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## Author
 
-Chad Humphries | [GitHub](https://github.com/GrunclePug) | [More projects](https://github.com/GrunclePug?tab=repositories)
+Chad Humphries | [Website](https://grunclepug.com/) | [GitHub](https://github.com/GrunclePug) | [More projects](https://github.com/GrunclePug?tab=repositories)
