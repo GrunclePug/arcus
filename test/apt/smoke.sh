@@ -28,6 +28,8 @@ for image in ${IMAGES:-ubuntu:24.04 ubuntu:26.04 debian:13}; do
 		--mount "type=bind,src=$bin/arcus,dst=/usr/local/bin/arcus,readonly" \
 		"$image" sh -se <<'GUEST'
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+# Only container images have this. By default, APT's autoremove counts suggestions.
+rm -f /etc/apt/apt.conf.d/docker-autoremove-suggests
 apt-get -q update
 apt-get -qy install --no-install-recommends sudo procps gawk mawk busybox
 
@@ -373,8 +375,8 @@ apt-mark showmanual | sort | cmp - "$test_home/manual"
 echo "PASS: one apply swapped gawk, mawk and conflicting mail servers under the packages that need them, and marked only the listed ones manual"
 
 # arcus-new forces an upgrade of arcus-old, whose new version brings a helper
-# that needs it: both go. It also recommends arcus-extra, which needs
-# arcus-base: that one stays.
+# that needs it: both go, although arcus-base suggests arcus-old. It also
+# recommends arcus-extra, which needs arcus-base: that one stays.
 mkdir -p "$deb_work"
 deb() {
 	mkdir -p "$deb_work/$1-$2/DEBIAN"
@@ -388,7 +390,7 @@ deb() {
 deb arcus-old 1
 deb arcus-old 2 'Depends: arcus-helper'
 deb arcus-helper 1 'Depends: arcus-old'
-deb arcus-base 1
+deb arcus-base 1 'Suggests: arcus-old'
 deb arcus-extra 1 'Depends: arcus-base'
 deb arcus-new 1 'Breaks: arcus-old (<< 2)
 Recommends: arcus-extra'

@@ -349,7 +349,8 @@ func aptComing(install, release []string) ([]string, map[string]bool, error) {
 		return nil, nil, err
 	}
 	defer cleanup()
-	return aptClosure(install, nil, "--auto-remove", "-o", marks, "-o", "APT::AutoRemove::RecommendsImportant=true")
+	return aptClosure(install, nil, "--auto-remove", "-o", marks,
+		"-o", "APT::AutoRemove::RecommendsImportant=true", "-o", "APT::AutoRemove::SuggestsImportant=false")
 }
 
 // checkInstall simulates Install, or Exchange if there is something to remove.

@@ -234,7 +234,7 @@ printf 'temporary marks\n' > "$2"`,
   *' install -- incoming:native recommended:native other:native- protected:native- library:native-')
     printf 'The following packages have unmet dependencies:\n recommended : Depends: library\n'
     exit 100 ;;
-  *' --auto-remove '*RecommendsImportant=true*' install -- incoming:native'|\
+  *' --auto-remove '*RecommendsImportant=true*SuggestsImportant=false*' install -- incoming:native'|\
   *RecommendsImportant=false*' --auto-remove '*' install -- incoming:native recommended:native')
     marks=
     for option; do
