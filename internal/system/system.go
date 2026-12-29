@@ -695,8 +695,8 @@ func unitDirSet(root string, dirs []string) map[string]bool {
 
 // topLinkFirstHop inspects the first hop of symlink linkPath in dirs[0] and
 // reports its target basename and whether its first-hop parent directory lies
-// inside dirSet. Masks (/dev/null), broken links, and unreadable parents
-// return ok = false.
+// inside dirSet, where it may be missing. Masks (/dev/null), unreadable parents
+// and other missing ones return ok = false.
 func topLinkFirstHop(root, dir0Rel, linkPath string, dirSet map[string]bool) (targetBase string, inTree, ok bool, err error) {
 	rawTarget, err := os.Readlink(linkPath)
 	if errors.Is(err, iofs.ErrNotExist) {
@@ -716,6 +716,9 @@ func topLinkFirstHop(root, dir0Rel, linkPath string, dirSet map[string]bool) (ta
 	}
 	parentPath := fromRelInRoot(root, filepath.Dir(firstRel))
 	resolvedParent, pfi, pdev, perr := resolveInRoot(root, parentPath)
+	if isBrokenLink(perr) && dirSet[parentPath] {
+		return filepath.Base(firstRel), true, true, nil // gone with its last file
+	}
 	if pdev || isBrokenLink(perr) || errors.Is(perr, iofs.ErrPermission) {
 		return "", false, false, nil
 	}
@@ -769,7 +772,9 @@ type DanglingUnitLink struct {
 //     relocated working units, masked units such as apt-get remove leftovers,
 //     and working units outside UnitDirs such as system.attached or /run).
 //   - At top level in dirs[0]: non-mask unit-typed symlinks whose target does
-//     not resolve inside root (broken aliases and external linked units).
+//     not resolve inside root (broken aliases and external linked units). An
+//     alias of a unit that is in another of dirs, or masked, is skipped:
+//     systemd goes by the name of its target.
 //
 // Symlinked dependency directories, /dev/null masks, drop-in directories and
 // targets behind unreadable external directories are skipped.
@@ -806,25 +811,27 @@ func DanglingUnitLinks(root string, dirs []string) ([]DanglingUnitLink, error) {
 		return nil
 	}
 
+	gone := func(name string) (bool, error) {
+		_, st, err := unitFile(root, dirs, name)
+		if errors.Is(err, iofs.ErrPermission) {
+			return false, nil
+		}
+		return st == unitNotFound || st == unitBroken, err
+	}
+
 	if err := walkDepLinks(root, dir0, entries, func(name, linkPath string, devNull, broken bool) error {
 		if devNull || !broken || !isUnitFileName(name) {
 			return nil
 		}
-		_, st, err := unitFile(root, dirs, name)
-		if errors.Is(err, iofs.ErrPermission) {
-			return nil
-		}
-		if err != nil {
+		if gone, err := gone(name); err != nil || !gone {
 			return err
 		}
-		if st == unitNotFound || st == unitBroken {
-			return add(linkPath)
-		}
-		return nil
+		return add(linkPath)
 	}); err != nil {
 		return nil, err
 	}
 
+	dirSet, dir0Rel := unitDirSet(root, dirs), toRelInRoot(root, dir0)
 	for _, e := range entries {
 		if e.Type()&iofs.ModeSymlink == 0 || !isUnitFileName(e.Name()) {
 			continue
@@ -834,13 +841,24 @@ func DanglingUnitLinks(root string, dirs []string) ([]DanglingUnitLink, error) {
 		if topDevNull || rerr == nil || errors.Is(rerr, iofs.ErrPermission) {
 			continue
 		}
-		if isBrokenLink(rerr) {
-			if err := add(linkPath); err != nil {
-				return nil, err
-			}
-			continue
+		if !isBrokenLink(rerr) {
+			return nil, rerr
 		}
-		return nil, rerr
+		unit, inTree, ok, err := topLinkFirstHop(root, dir0Rel, linkPath, dirSet)
+		if err != nil {
+			return nil, err
+		}
+		// systemd takes no file with a slash after it, or ".." after a missing directory.
+		if to, _ := os.Readlink(linkPath); ok && inTree && to == filepath.Clean(to) {
+			if gone, err := gone(unit); err != nil {
+				return nil, err
+			} else if !gone {
+				continue
+			}
+		}
+		if err := add(linkPath); err != nil {
+			return nil, err
+		}
 	}
 
 	slices.SortFunc(out, func(a, b DanglingUnitLink) int {

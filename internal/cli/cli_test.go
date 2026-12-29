@@ -5424,9 +5424,10 @@ func TestDoctorDanglingUnitLinks(t *testing.T) {
 		must(t, os.MkdirAll(filepath.Join(sysDir, "multi-user.target.wants"), 0o755))
 		must(t, os.MkdirAll(sysLib, 0o755))
 
-		// Working unit listed by an active module, with a relocated .wants target (still enabled to systemd).
+		// Working unit listed by an active module, with a relocated .wants target and alias (still enabled to systemd).
 		must(t, os.WriteFile(filepath.Join(sysLib, "moved.service"), []byte("[Install]\nWantedBy=multi-user.target\n"), 0o644))
 		must(t, os.Symlink("/old/moved.service", filepath.Join(sysDir, "multi-user.target.wants/moved.service")))
+		must(t, os.Symlink("/etc/systemd/system/moved.service", filepath.Join(sysDir, "alias-moved.service")))
 		e.module("base", "[units]\nsystem = [\"moved.service\"]\n", nil)
 		must(t, e.run("on", "-y", "base"))
 
@@ -5473,6 +5474,23 @@ func TestDoctorDanglingUnitLinks(t *testing.T) {
 			}
 		}
 	})
+
+	for _, dir := range []string{unitEtc, "system/usr/local/lib/systemd/system/"} { // the second one goes with its file
+		t.Run("an alias made for a module's file in "+dir+", now the package's", func(t *testing.T) {
+			e := newEnv(t)
+			e.sys.RealSystemctl()
+			unit := e.systemUnit("s.service", service+"Alias=x.service\n", 0o644)
+			e.module("b", unitList("system", "s.service"), nil)
+			e.module("over", "", map[string]string{dir + "s.service": service + "Alias=x.service\n"})
+			for _, args := range [][]string{{"on", "-y", "over"}, {"on", "-y", "b"}, {"off", "-y", "over"}, {"doctor"}} {
+				must(t, e.run(args...))
+			}
+			must(t, os.Remove(unit))
+			if err := e.run("doctor"); err == nil || !strings.Contains(e.out.String(), "system/x.service -> ") {
+				t.Errorf("doctor without the package's file: %v\n%s", err, e.out.String())
+			}
+		})
+	}
 
 	t.Run("runs even when host.toml is invalid", func(t *testing.T) {
 		e := newEnv(t)

@@ -1354,6 +1354,9 @@ func TestDanglingUnitLinks(t *testing.T) {
 	makeTestLink(t, "/etc/systemd/system.attached/att.service", filepath.Join(etcSys, "multi-user.target.wants/att.service"))
 	makeTestLink(t, "/etc/realfile", filepath.Join(etcSys, "multi-user.target.wants/stray.service"))
 	makeTestLink(t, "/nonexistent/readme", filepath.Join(etcSys, "multi-user.target.wants/README"))
+	// - aliases of units whose file is in another directory than the link says
+	makeTestLink(t, "/etc/systemd/system/ok.service", filepath.Join(etcSys, "alias.service"))
+	makeTestLink(t, "moved.service", filepath.Join(etcSys, "alias-rel.service"))
 	// - Debian/Ubuntu apt-get remove mask pattern (broken .wants target + top-level /dev/null mask)
 	makeTestLink(t, "/dev/null", filepath.Join(etcSys, "apt-removed.service"))
 	makeTestLink(t, "/usr/lib/systemd/system/apt-removed.service", filepath.Join(etcSys, "multi-user.target.wants/apt-removed.service"))
