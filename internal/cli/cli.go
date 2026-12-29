@@ -43,6 +43,7 @@ const usage = `usage: arcus <command> [flags] [arguments]
   rebuild <package...>     build and reinstall own builds even if their recipes didn't change
   clean                    remove packages no module lists; mark the rest's install reasons
   machine                  write this machine's module (kernel, bootloader, filesystems, swap)
+  claim                    manage this machine's system state from this account and home
   update                   replace arcus with the latest release from GitHub
   history [count]          list the latest entries of the state history
   rollback [-f] <entry>    put the host file's lists back as of an entry and apply them
@@ -195,6 +196,8 @@ func (a *app) runUserCommand(cmd string, args []string) error {
 		return a.cmdClean(args)
 	case "machine":
 		return a.cmdMachine(args)
+	case "claim":
+		return a.cmdClaim(args)
 	case "update":
 		return a.cmdUpdate(args)
 	case "history":
@@ -328,12 +331,32 @@ type half struct {
 	name  string
 	dir   string
 	layer *layer.Stacker
-	kinds []string // ownership kinds of this half that doctor prunes
+	kinds []string     // ownership kinds of this half that doctor prunes
+	owner *state.Owner // on the root side: the owner to record, if it isn't yet
 }
 
 func (h *half) statePath() string { return filepath.Join(h.dir, "state.json") }
 
-func (h *half) loadState() (*state.State, error) { return state.Load(h.statePath()) }
+func (h *half) loadState() (*state.State, error) {
+	st, err := state.Load(h.statePath())
+	if err == nil && h.owner != nil {
+		st.Owner = h.owner
+	}
+	return st, err
+}
+
+// saveOwner records a new owner. It comes right before the first change, when
+// nothing can refuse the run any more.
+func (h *half) saveOwner() error {
+	if h.owner == nil {
+		return nil
+	}
+	st, err := h.loadState()
+	if err != nil {
+		return err
+	}
+	return st.Save(h.statePath())
+}
 
 // lock takes the half's lock. An exclusive lock creates the state directory.
 func (h *half) lock(exclusive bool) (*flock.Lock, error) {

@@ -464,7 +464,7 @@ func TestSwapOfAUnitFile(t *testing.T) {
 		e.module("b", lists("system", "s.service"), nil)
 		e.module("a", "", files{etc + "s.socket": direct})
 		e.module("c", "conflicts = [\"a\"]\n", files{etc + "s.socket": direct})
-		e.module("over", "", files{etc + "s.service": direct})
+		e.module("over", "", files{etc + "s.service": "# over\n" + direct + "Also=s.timer s.socket\n"})
 		must(t, e.run("on", "-y", "b"))
 		must(t, e.run("on", "-y", "a"))
 		for _, args := range [][]string{{"on", "-y", "c"}, {"on", "-y", "over"}, {"off", "-y", "over"}} {

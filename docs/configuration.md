@@ -37,11 +37,11 @@ Run a command with `--help` for its flags. Flags go before arguments; `on` and `
 | `XDG_STATE_HOME` | `~/.local/state` | The host file (`arcus/host.toml`), and the user half's state, ledgers and [history](state.md) in `arcus/` |
 | `XDG_CACHE_HOME` | `~/.cache` | Own builds, their packages and sources in `arcus/` |
 
-The system half's state is in `/var/lib/arcus`, and the [machine module](existing-system.md#the-machine-module) in `/etc/arcus/modules/machine`.
+The system half's state is in `/var/lib/arcus`, which remembers [the home and the directories it is managed from](state.md#whose-system-it-is), and the [machine module](existing-system.md#the-machine-module) in `/etc/arcus/modules/machine`.
 
 ## Root access
 
-arcus runs as you and asks sudo only for root steps. The root side refuses unless it recomputes exactly the steps you confirmed.
+arcus runs as you and asks sudo only for root steps. The root side refuses unless it recomputes exactly the steps you confirmed, from [the account and home that the system belongs to](state.md#whose-system-it-is).
 
 Modules and `sudo` access to `arcus` are both equivalent to root: only turn on modules you trust, and treat the user who runs `arcus` as an administrator.
 

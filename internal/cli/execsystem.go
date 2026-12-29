@@ -36,7 +36,7 @@ var rootProtocol = execsys.Spec{
 	ProtoFlag: "--proto",
 	OpFlag:    "--op",
 	Ops: map[string]execsys.OpMode{
-		"stage": execsys.OpOperands,
+		"stage": execsys.OpOperands, "claim": execsys.OpOperands,
 		"clean": execsys.OpOperands, "doctor": execsys.OpOperands,
 		"machine": execsys.OpOperands, "mv": execsys.OpOperands,
 		"update": execsys.OpOperands,
@@ -93,11 +93,11 @@ func (a *app) execSystem(args []string) error {
 		return a.execRootStage(args)
 	}
 
-	want := map[string]int{"doctor": 2, "machine": 3, "mv": 6, "clean": 3}[cmd.Op]
+	want := map[string]int{"claim": 3, "doctor": 3, "machine": 4, "mv": 7, "clean": 4}[cmd.Op]
 	if len(args) < want || (cmd.Op != "clean" && len(args) != want) {
 		return fmt.Errorf("exec-system %s: invalid operand count", cmd.Op)
 	}
-	if err := a.loadRootPaths(args[0], args[1], "", ""); err != nil {
+	if err := a.loadRootPaths(args[0], args[1], "", args[2]); err != nil {
 		return err
 	}
 	h := a.systemHalf()
@@ -106,10 +106,21 @@ func (a *app) execSystem(args []string) error {
 		return err
 	}
 	defer lock.Close()
+	if cmd.Op == "claim" {
+		owner := a.runOwner()
+		h.owner = &owner
+		return h.saveOwner()
+	}
+	if err := a.checkRootOwner(h); err != nil {
+		return err
+	}
 	switch cmd.Op {
 	case "doctor":
 		st, err := h.loadState()
 		if err != nil {
+			return err
+		}
+		if err := h.saveOwner(); err != nil {
 			return err
 		}
 		r := &report{w: a.stdout, ctx: a.ctx}
@@ -117,9 +128,9 @@ func (a *app) execSystem(args []string) error {
 		a.doctorHalf(h, st, true, r)
 		return r.err()
 	case "machine":
-		return a.writeMachine(args[2])
+		return a.writeMachine(h, args[3])
 	case "mv":
-		oldName, newName, oldDir, newDir := args[2], args[3], args[4], args[5]
+		oldName, newName, oldDir, newDir := args[3], args[4], args[5], args[6]
 		m := a.modules[oldName]
 		if m == nil {
 			return fmt.Errorf("exec-system mv: unknown module %q", oldName)
@@ -138,7 +149,7 @@ func (a *app) execSystem(args []string) error {
 		}
 		return h.layer.FinishRename()
 	case "clean":
-		in, err := a.resolvedRootInput(args[3:])
+		in, err := a.resolvedRootInput(args[4:])
 		if err != nil {
 			return err
 		}
@@ -146,8 +157,11 @@ func (a *app) execSystem(args []string) error {
 		if err != nil {
 			return err
 		}
-		if plan.Hash(steps) != args[2] {
+		if plan.Hash(steps) != args[3] {
 			return errors.New("the packages to clean changed since the plan was shown; nothing was done, run the command again")
+		}
+		if err := h.saveOwner(); err != nil {
+			return err
 		}
 		return a.runClean(steps, &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: true})
 	}
@@ -155,7 +169,7 @@ func (a *app) execSystem(args []string) error {
 }
 
 func (a *app) loadRootPaths(home, configDir, cacheDir, stateDir string) error {
-	for _, dir := range []string{home, configDir} {
+	for _, dir := range []string{home, configDir, stateDir} {
 		if !filepath.IsAbs(dir) {
 			return fmt.Errorf("exec-system: %q is not an absolute path", dir)
 		}
@@ -164,18 +178,12 @@ func (a *app) loadRootPaths(home, configDir, cacheDir, stateDir string) error {
 	if err != nil {
 		return err
 	}
-	paths.Config = configDir
+	paths.Config, paths.UserState = configDir, stateDir
 	if cacheDir != "" {
 		if !filepath.IsAbs(cacheDir) {
 			return fmt.Errorf("exec-system: %q is not an absolute path", cacheDir)
 		}
 		paths.Cache = cacheDir
-	}
-	if stateDir != "" {
-		if !filepath.IsAbs(stateDir) {
-			return fmt.Errorf("exec-system: %q is not an absolute path", stateDir)
-		}
-		paths.UserState = stateDir
 	}
 	return a.loadPaths(paths)
 }
@@ -238,6 +246,9 @@ func (a *app) execRootStage(args []string) error {
 		return err
 	}
 	defer lock.Close()
+	if err := a.checkRootOwner(h); err != nil {
+		return err
+	}
 	in, err := a.resolvedRootInput(args[12:])
 	if err != nil {
 		return err
@@ -245,6 +256,12 @@ func (a *app) execRootStage(args []string) error {
 	var shown []string // see plan.StageHash
 	if shownList != "" {
 		shown = strings.Split(shownList, ",")
+	}
+	in.Unwant = []string{}
+	for _, n := range shown {
+		if link, ok := strings.CutPrefix(n, plan.LinkPrefix); ok {
+			in.Unwant = append(in.Unwant, link)
+		}
 	}
 	if stage == plan.SystemSetup {
 		in.Enable = append([]string{}, shown...)
@@ -291,6 +308,9 @@ func (a *app) execRootStage(args []string) error {
 	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil {
 		return err
 	}
+	if err := h.saveOwner(); err != nil {
+		return err
+	}
 	return a.runSteps(h, sit.State, steps, in, r, force)
 }
 
@@ -327,6 +347,9 @@ func (a *app) renameHalf(h *half, oldName, newName, oldDir, newDir string) error
 	}
 	if begun == nil && st.Has(newName) {
 		return fmt.Errorf("the %s half still records resources of %q; run 'arcus apply' or 'arcus doctor --fix' first", h.name, newName)
+	}
+	if err := h.saveOwner(); err != nil {
+		return err
 	}
 	if err := h.layer.Rename(oldName, newName, oldDir, newDir, st.Modules); err != nil {
 		return fmt.Errorf("renaming the %s layer: %w", h.name, err)

@@ -72,6 +72,7 @@ const (
 	Disable  = "disable" // units
 	Enable   = "enable"
 	ReEnable = "re-enable" // units in a staying module's Also= closure restored after disable took them along
+	Unwant   = "unwant"    // links of units that stay enabled, which their new files don't ask for
 	Leave    = "leave"     // groups
 	Join     = "join"
 
@@ -168,6 +169,10 @@ type Input struct {
 	// the user couldn't read it. Root still enables them, as it was shown. It
 	// is nil only while planning anything but the setup in the root process.
 	Enable []string
+	// Unwant, in the root process, lists the unit links that the confirmed plan
+	// removes at this stage. Root removes these and no others: by now the files
+	// that asked for them can be gone. It is nil only in the user's process.
+	Unwant []string
 }
 
 // RepositoryKind returns the package ownership kind for this host.
@@ -227,17 +232,18 @@ func (in Input) Declares(kind string) map[string][]string {
 	return out
 }
 
-// packagesCome reports whether a desired module lists a package that isn't
-// installed, so that the run installs one.
-func (in Input) packagesCome(installed map[string]bool) bool {
-	for _, kind := range []string{in.RepositoryKind(), state.Local, state.AUR} {
+// packagesCome reports whether the run installs a package or an own build, going
+// by the packages in installed and the state of the system half.
+func (in Input) packagesCome(installed map[string]bool, st *state.State) (bool, error) {
+	for _, kind := range []string{in.RepositoryKind(), state.AUR} {
 		for _, pkgs := range in.Declares(kind) {
 			if slices.ContainsFunc(pkgs, func(p string) bool { return !installed[p] }) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	local, err := localInstalls(in, Half{State: st, Installed: installed})
+	return len(local) > 0, err
 }
 
 // protected applies only to packages.
@@ -417,6 +423,7 @@ type Half struct {
 	UnitDirs   []string
 	UnitRoot   string
 	Groups     map[string]bool // system half: the main user's groups
+	System     *Half           // user half: the system half's State and Layer, as that can bring user unit files
 	Dirs       map[string]bool // user half: home directories that exist
 	Links      map[string]bool // user half: home links that point at their target
 	// Note, if set, receives what planning leaves alone that a user would
@@ -451,7 +458,14 @@ func System(in Input, h Half) ([]Step, error) {
 	if err != nil {
 		return nil, err
 	}
+	if layers.others, err = in.packagesCome(h.Installed, h.State); err != nil {
+		return nil, err
+	}
 	unitOff, err := unitRemovals(in, h, layers, SystemTeardown, state.SystemUnits)
+	if err != nil {
+		return nil, err
+	}
+	unwant, missing, err := h.linkChanges(in, layers, unitOff, SystemSetup, state.SystemUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +491,8 @@ func System(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, local...)
 	steps = append(steps, layers.on...)
-	enabled, err := unitsLeft(in, h, layers, packagesGo)
+	steps = append(steps, unwant...)
+	enabled, err := unitsLeft(in, h, layers, missing, packagesGo)
 	if err != nil {
 		return nil, err
 	}
@@ -551,10 +566,32 @@ func User(in Input, h Half) ([]Step, error) {
 	})
 	mkdirs := additions(in, h.State, Mkdir, UserSetup, state.HomeDirs, left)
 	links := additions(in, h.State, Link, UserSetup, state.HomeLinks, h.Links)
-	var steps []Step
+	var steps, unwant []Step
+	var files layerPlan // of both halves
+	var missing map[string]bool
 	layers, err := layerSteps(in, h, UserTeardown, UserSetup, unlinked)
 	if err == nil {
-		steps, err = unitRemovals(in, h, layers, UserTeardown, state.UserUnits)
+		files, err = withSystem(in, h, layers)
+	}
+	if err == nil {
+		steps, err = unitRemovals(in, h, files, UserTeardown, state.UserUnits)
+	}
+	if err == nil {
+		// A [links] entry can bring a unit's file too, or be a link of a unit.
+		for _, names := range in.Declares(state.HomeLinks) {
+			for _, n := range names {
+				p, _, _ := module.SplitLink(n)
+				path := filepath.Join(h.Layer.Target, p)
+				files.below[path] = ""
+				files.others = files.others || !h.Links[n] && slices.Contains(h.UnitDirs, filepath.Dir(path))
+			}
+		}
+		for _, path := range unlinked {
+			if _, ok := files.after[path]; !ok {
+				files.after[path] = ""
+			}
+		}
+		unwant, missing, err = h.linkChanges(in, files, steps, UserSetup, state.UserUnits)
 	}
 	units := unitsGone(h, steps)
 	if err != nil {
@@ -589,7 +626,8 @@ func User(in Input, h Half) ([]Step, error) {
 	}
 	steps = append(steps, downloads...)
 	steps = append(steps, layers.on...)
-	enabled, err := unitsLeft(in, h, layers, false)
+	steps = append(steps, unwant...)
+	enabled, err := unitsLeft(in, h, files, missing, false)
 	if err != nil {
 		return nil, err
 	}
@@ -608,11 +646,12 @@ func User(in Input, h Half) ([]Step, error) {
 //   - Their file goes with a layer, and another one was below it or may come
 //     with a package. That only matters for a unit that is enabled by what its
 //     file says, an Alias= or Also=.
+//   - They lack links of their new file (see linkChanges).
 //
 // Nothing can enable a unit without a file. One that loses its only file still
 // counts as enabled here, so that the module that brought it can go. Root goes
 // by the same: it leaves such a unit alone unless the plan showed it.
-func unitsLeft(in Input, h Half, layers layerPlan, packagesGo bool) (map[string]bool, error) {
+func unitsLeft(in Input, h Half, layers layerPlan, missing map[string]bool, packagesGo bool) (map[string]bool, error) {
 	left := maps.Clone(h.Units)
 	for unit, files := range h.UnitFiles {
 		for u, file := range files {
@@ -624,7 +663,7 @@ func unitsLeft(in Input, h Half, layers layerPlan, packagesGo bool) (map[string]
 				if err != nil {
 					return nil, err
 				}
-				again = ok || in.packagesCome(h.Installed)
+				again = ok || layers.others
 			}
 			if again {
 				delete(left, unit)
@@ -632,6 +671,7 @@ func unitsLeft(in Input, h Half, layers layerPlan, packagesGo bool) (map[string]
 		}
 	}
 	if in.Enable == nil {
+		maps.DeleteFunc(left, func(u string, _ bool) bool { return missing[u] })
 		return left, nil
 	}
 	for _, listed := range in.Declares(state.SystemUnits) {
@@ -670,6 +710,191 @@ func (h Half) canEnable(unit string, after map[string]string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// withSystem returns layers, those of the user half, with the files of the system
+// half's, which can bring user units too.
+func withSystem(in Input, h Half, layers layerPlan) (layerPlan, error) {
+	if h.System == nil {
+		return layers, nil
+	}
+	sys, err := layerSteps(in, *h.System, SystemTeardown, SystemSetup, nil)
+	if err != nil {
+		return layers, err
+	}
+	files := layers.with(sys)
+	files.others, err = in.packagesCome(h.Installed, h.System.State)
+	return files, err
+}
+
+// linkChanges compares the links that the units which modules list, and what their
+// Also= leads to, have after unitOff, the steps that disable units, with what their
+// files ask for once the layers are in place.
+//
+// The step it returns removes, once the new files are there, those that only the
+// old file asked for, if a module brought that. Where one of the files can't be read
+// or a package may bring another one, all stay. missing holds the listed units to
+// enable again: they lack a link that only the new files ask for, or they or what
+// they lead to would have none left. A unit whose new files ask for no link at all
+// is left alone, as nothing could enable it.
+func (h Half) linkChanges(in Input, layers layerPlan, unitOff []Step, stage Stage, kind string) (unwant []Step, missing map[string]bool, err error) {
+	step := func(links []string) []Step {
+		if len(links) == 0 {
+			return nil
+		}
+		return []Step{{Stage: stage, Op: Unwant, Of: kind, Names: links}}
+	}
+	if in.Unwant != nil || len(layers.after) == 0 {
+		return step(in.Unwant), nil, nil
+	}
+	lost, back := map[string]bool{}, map[string]bool{}
+	for _, s := range unitOff {
+		switch s.Op {
+		case Disable:
+			for _, u := range s.Names {
+				lost[u] = true
+				for _, along := range h.UnitDisable[u].Units {
+					lost[along] = true
+				}
+			}
+		case ReEnable: // by the old files
+			units, err := system.WithAlso(h.UnitRoot, h.UnitDirs, nil, s.Names)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, u := range units {
+				back[u] = true
+			}
+		}
+	}
+	// has reports whether unit has link after unitOff, if no module takes it away.
+	has := func(link, unit string) (bool, error) {
+		if at, ok := layers.after[filepath.Join(h.UnitDirs[0], link)]; ok {
+			return at != "", nil
+		}
+		if back[unit] {
+			old, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, nil, unit)
+			if err != nil || slices.Contains(old, link) {
+				return true, err
+			}
+		}
+		if lost[unit] {
+			return false, nil
+		}
+		return system.HasUnitLink(h.UnitRoot, h.UnitDirs, link, unit)
+	}
+	// asked returns the links of unit and what its Also= leads to, each with the
+	// unit that it is for.
+	asked := func(moved map[string]string, unit string) (units []string, links map[string]string, err error) {
+		if units, err = system.WithAlso(h.UnitRoot, h.UnitDirs, moved, []string{unit}); err != nil {
+			return nil, nil, err
+		}
+		links = map[string]string{}
+		for _, u := range units {
+			own, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, moved, u)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, link := range own {
+				links[link] = u
+			}
+		}
+		return units, links, nil
+	}
+
+	missing = map[string]bool{}
+	look, stays := map[string]bool{}, map[string]bool{}
+	for _, listed := range in.Declares(kind) {
+		for _, unit := range listed {
+			later, after, err := asked(layers.after, unit)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(after) == 0 {
+				stays[unit] = true
+				continue
+			}
+			units, before, err := asked(nil, unit)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, u := range slices.Concat(units, later) {
+				look[u] = true
+			}
+			if maps.Equal(before, after) {
+				continue
+			}
+			had := map[string]bool{}
+			for link, u := range before {
+				there, err := has(link, u)
+				if err != nil {
+					return nil, nil, err
+				}
+				had[u] = had[u] || there
+			}
+			own, on := false, map[string]bool{}
+			for link, u := range after {
+				there, err := has(link, u)
+				if err != nil {
+					return nil, nil, err
+				}
+				own = own || u == unit
+				on[u] = on[u] || there
+				if !there && before[link] != u {
+					missing[unit] = true
+				}
+			}
+			// Without links of its own, it is enabled if all that it leads to are.
+			for u, ok := range on {
+				if !ok && (u == unit || !own || had[u]) {
+					missing[unit] = true
+				}
+			}
+		}
+	}
+
+	var stale []string
+	for _, u := range slices.Sorted(maps.Keys(look)) {
+		if stays[u] {
+			continue
+		}
+		old, _, _, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, nil, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		keep, file, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.after, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !known || layers.others && !layers.brought[file] {
+			continue
+		}
+		// These aren't arcus's to remove: the package that brought a file which no
+		// layer did may have made them.
+		below, _, known, err := system.InstallLinks(h.UnitRoot, h.UnitDirs, layers.below, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !known {
+			continue
+		}
+		keep = append(keep, below...)
+		for _, link := range old {
+			path := filepath.Join(h.UnitDirs[0], link)
+			if _, ok := layers.below[path]; ok || layers.after[path] != "" || slices.Contains(keep, link) {
+				continue
+			}
+			there, err := has(link, u)
+			if err != nil {
+				return nil, nil, err
+			}
+			if there {
+				stale = append(stale, link)
+			}
+		}
+	}
+	slices.Sort(stale)
+	return step(slices.Compact(stale)), missing, nil // a file can ask twice
 }
 
 // alsoAfter returns UnitAlso as it is once the layers are in place. What a unit
@@ -1118,6 +1343,11 @@ func Hash(steps []Step) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
+
+// LinkPrefix tells the links of units (see Input.Unwant) from the names of units
+// and packages in what was shown, as an Alias= link looks like a unit. None of
+// them can have a slash in its name.
+const LinkPrefix = "link/"
 
 // StageHash is the Hash of one root stage that the user and root compare.
 // shown are the units that the user's steps enable or disable and the
@@ -2264,6 +2494,27 @@ type layerPlan struct {
 	after map[string]string
 	// brought holds those of after that come from modules.
 	brought map[string]bool
+	// below is after as it would be without any layer. Its keys are the paths that
+	// modules have now.
+	below map[string]string
+	// others says that the run installs a package or links a unit's file, so that
+	// one that the layers don't bring can be another one afterwards.
+	others bool
+}
+
+// with returns p with the files of the other half's layers.
+func (p layerPlan) with(other layerPlan) layerPlan {
+	merge := func(a, b map[string]bool) map[string]bool {
+		a = maps.Clone(a)
+		maps.Copy(a, b)
+		return a
+	}
+	p.goes, p.comes = merge(p.goes, other.goes), merge(p.comes, other.comes)
+	p.brought = merge(p.brought, other.brought)
+	p.after, p.below = maps.Clone(p.after), maps.Clone(p.below)
+	maps.Copy(p.after, other.after)
+	maps.Copy(p.below, other.below)
+	return p
 }
 
 // layerSteps plans the layers of one half. Layers that are no longer
@@ -2368,10 +2619,22 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	for host := range under {
 		p.goes[host] = true
 	}
+	all := map[string]bool{}
+	for _, name := range h.State.Modules {
+		all[name] = true
+	}
+	if p.below, err = h.Layer.Uncovers(h.State.Modules, all); err != nil {
+		return p, err
+	}
 	down := maps.Clone(offBase)
 	maps.Copy(down, restacked)
 	if p.after, err = h.Layer.Uncovers(h.State.Modules, down); err != nil {
 		return p, err
+	}
+	for host, at := range p.after {
+		if at != p.below[host] {
+			p.brought[at] = true // of a layer that stays
+		}
 	}
 	var restackDigests map[string]string
 	for j := from; j < len(target); j++ {

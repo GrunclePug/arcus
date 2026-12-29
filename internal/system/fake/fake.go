@@ -1,6 +1,6 @@
 // Package fake puts stand-ins for pacman, yay, paru, aurlock, makepkg,
-// apt and dpkg, systemctl, id and gpasswd on PATH for tests. They keep their "system" in
-// text files in a temporary directory and log every call, so nothing real
+// apt and dpkg, systemctl, id, getent and gpasswd on PATH for tests. They keep their
+// "system" in text files in a temporary directory and log every call, so nothing real
 // is touched.
 package fake
 
@@ -242,8 +242,10 @@ esac
 root=$(cat "$dir/unit-root")
 cfg=$(cat "$dir/unit-config")
 if [ -f "$dir/real-systemctl" ]; then
-  # For user units it takes no other root than /, but $HOME is in the sandbox.
+  # For user units it takes no other root than /, but $HOME is in the sandbox,
+  # and the directories of the root are in the search path before those of /.
   unset XDG_CONFIG_HOME XDG_DATA_HOME
+  export XDG_CONFIG_DIRS="$root/etc" XDG_DATA_DIRS="$root/usr/local/share:$root/usr/share:$root/usr/local/lib:$root/usr/lib"
   if [ "$user" = 1 ]; then set -- --user --root=/ "$op" "$@"; else set -- --root="$root" "$op" "$@"; fi
   exec "$(cat "$dir/real-systemctl")" "$@"
 fi
@@ -512,6 +514,12 @@ if [ "$flag" = -nGz ]; then tr '\n' '\0' < "$dir/groups"; exit 0; fi
 tr '\n' ' ' < "$dir/groups"; echo
 `
 
+const getentScript = `#!/bin/sh
+dir=%DIR%
+[ "$1" = passwd ] && [ -f "$dir/home" ] || exit 2
+echo "u:x:$2:$2::$(cat "$dir/home"):/bin/sh"
+`
+
 const gpasswdScript = `#!/bin/sh
 dir=%DIR%
 echo "gpasswd $*" >> "$dir/log"
@@ -534,7 +542,7 @@ func New(t *testing.T) *System {
 	stubs := teststub.New(t)
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
-		"systemctl": systemctlScript, "id": idScript, "gpasswd": gpasswdScript,
+		"systemctl": systemctlScript, "id": idScript, "getent": getentScript, "gpasswd": gpasswdScript,
 		"apt-cache": aptScript, "apt-config": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
 	}
 	for name, script := range scripts {
@@ -618,9 +626,8 @@ func (s *System) SetUnitDirs(root, configHome string) {
 }
 
 // RealSystemctl makes systemctl enable and disable run the real one inside the
-// sandboxed root, for tests that need the links that it makes from [Install].
-// Of the user unit files it only sees those in $HOME. It skips the test if
-// systemctl isn't installed.
+// sandboxed root, for tests that need the links that it makes from [Install]. It
+// skips the test if systemctl isn't installed.
 func (s *System) RealSystemctl() {
 	s.t.Helper()
 	if s.systemctl == "" {
@@ -776,6 +783,9 @@ func (s *System) SetGroups(groups ...string) { s.set("groups", groups) }
 // SetPrimaryGroup sets the main user's primary group, which is otherwise
 // named after the user.
 func (s *System) SetPrimaryGroup(group string) { s.set("primary", []string{group}) }
+
+// SetHome sets the home directory that the passwd entry of any uid has.
+func (s *System) SetHome(home string) { s.set("home", []string{home}) }
 
 // Log returns every changing or querying call made so far, in order.
 func (s *System) Log() []string { return s.lines("log") }

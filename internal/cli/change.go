@@ -347,6 +347,15 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			return err
 		}
 	}
+	var refused error // of a real run
+	if slices.ContainsFunc(steps, func(s plan.Step) bool {
+		return s.Stage.Root() || s.Stage == plan.AURRemove || s.Stage == plan.AURInstall
+	}) {
+		refused = a.checkOwner()
+	}
+	if o.dry && refused != nil {
+		notes = append(notes, "only a plan, a real run is refused: "+refused.Error())
+	}
 	reasons := interactiveReasons(steps)
 	reviewReasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root)
 
@@ -378,6 +387,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	}
 	if o.dry {
 		return nil
+	}
+	if refused != nil {
+		return refused
 	}
 
 	if o.planHash != "" && planDigest != o.planHash {
@@ -1035,6 +1047,13 @@ func (a *app) plan(in plan.Input, force bool, note func(string)) ([]plan.Step, e
 		return nil, err
 	}
 	us.Note = note
+	if needs(in, us.State, state.UserUnits) {
+		st, err := sh.loadState()
+		if err != nil {
+			return nil, err
+		}
+		us.System = &plan.Half{State: st, Layer: sh.layer}
+	}
 	usr, err := plan.User(in, us)
 	if err != nil {
 		return nil, err
@@ -1190,6 +1209,8 @@ func describe(s plan.Step) string {
 			desc += fmt.Sprintf("; keep %s, which another module's units enable", strings.Join(s.Kept, " "))
 		}
 		return desc
+	case plan.Unwant:
+		return fmt.Sprintf("remove links of %s that their new files don't ask for: %s", units, names)
 	case plan.ReEnable:
 		return fmt.Sprintf("re-enable %s disabled with another unit: %s", units, names)
 	case plan.Enable:
@@ -1266,6 +1287,10 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 					local = append(local, s.Names...)
 				case plan.Enable, plan.Disable, plan.RemoveConflicting:
 					shown = append(shown, s.Names...)
+				case plan.Unwant:
+					for _, n := range s.Names {
+						shown = append(shown, plan.LinkPrefix+n)
+					}
 				}
 			}
 			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, shown),
@@ -1430,6 +1455,10 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				i = j
 			} else {
 				i = j - 1
+			}
+		case plan.Unwant:
+			if err := system.RemoveUnitLinks(a.root, a.unitDirs(s.Of == state.UserUnits), s.Names); err != nil {
+				return err
 			}
 		case plan.Remove, plan.RemoveLocal, plan.Leave, plan.RemoveAppImage:
 			var installs []plan.Step
