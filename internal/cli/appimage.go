@@ -49,6 +49,9 @@ func (a *app) appImage(h *half, st *state.State, s plan.Step, in plan.Input, sav
 			if act == appimage.Update {
 				old = st.AppImages[p]
 			}
+			if err := errors.Join(a.mkdir(st, s.Module, filepath.Dir(p)), save()); err != nil {
+				return err
+			}
 			fmt.Fprintf(a.stdout, "Downloading %s\n", d.URL)
 			placed, err := appimage.Fetch(a.ctx, d.URL, d.SHA256, path, old)
 			if !placed {

@@ -145,7 +145,7 @@ func entries(t *testing.T, dir string) []string {
 
 func TestFetchInstall(t *testing.T) {
 	url := serve(t, body("v1"))
-	dir := filepath.Join(t.TempDir(), "Applications")
+	dir := t.TempDir()
 	path := filepath.Join(dir, "a.AppImage")
 	placed, err := Fetch(context.Background(), url, sum("v1"), path, "")
 	if err != nil || !placed {

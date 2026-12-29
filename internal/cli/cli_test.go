@@ -1613,7 +1613,9 @@ func TestNestedHomeDirs(t *testing.T) {
 		{name: "the module of the inner first", a: code, b: `dirs = ["code/go"]`, runs: []string{"off b", "off a"}, plan: "remove home directories that are empty: code/go\n", left: []string{"code", ""}},
 		{name: "the module of both first", a: both, b: `dirs = ["code/go"]`, runs: []string{"off a", "off b"}, plan: "code: a → b", left: []string{"code code/go", ""}},
 		{name: "an outer one that its module stops listing", a: both, edit: `dirs = ["code/go"]`, runs: []string{"apply", "off a"}, plan: "Nothing to do.", left: []string{"code code/go", ""}},
-		{name: "an outer one that no module lists", a: `dirs = ["code/go"]`, mine: "code", runs: []string{"off a"}, left: []string{"code"}},
+		{name: "an outer one that no module lists", a: `dirs = ["code/go"]`, runs: []string{"off a"}, plan: "remove home directories that are empty: code/go code", left: []string{""}},
+		{name: "one that no module lists, with a file", a: `dirs = ["code/go"]`, file: "code/notes", runs: []string{"off a"}, left: []string{"code"}},
+		{name: "one that no module lists, from before", a: `dirs = ["code/go"]`, mine: "code", runs: []string{"off a"}, left: []string{"code"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1654,6 +1656,20 @@ func TestNestedHomeDirs(t *testing.T) {
 	}
 }
 
+func TestHomeDirUnderTwoNames(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.Mkdir(filepath.Join(e.home, "S"), 0o755))
+	must(t, os.Symlink("S", filepath.Join(e.home, "x")))
+	e.module("a", `dirs = ["x/notes"]`, nil)
+	e.module("b", "requires = [\"a\"]\ndirs = [\"S/notes\"]\n", nil)
+	must(t, e.run("on", "-y", "b"))
+	e.plans("Nothing to do.")
+	must(t, e.run("off", "-y", "b"))
+	if got := e.homeTree(); got != "S x>S" {
+		t.Errorf("off left %q", got)
+	}
+}
+
 // What the plan shows is there after the run, also when a layer or a link that
 // goes has a listed directory of its own in it, and nothing is left behind. In
 // the trees, x>y is a link to ~/y.
@@ -1674,7 +1690,7 @@ func TestHomeDirsInOneRun(t *testing.T) {
 		{name: "a directory that the files made", home: pic, edit: `dirs = ["Pictures"]`, want: []string{"apply: Pictures Pictures/w.png", "off a: "}},
 		{name: "one below others that the files made", home: map[string]string{"p/q/w": "w"}, edit: `dirs = ["p/q"]`, want: []string{"apply: p p/q p/q/w", "off a: "}},
 		{name: "one in a link", a: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\" }", edit: "dirs = [\"S\", \"x/y\"]\nlinks = { \"x\" = \"S\" }", want: []string{"apply: S S/y x>S", "off a: "}},
-		{name: "one in a link to a longer name", a: "dirs = [\"long/name\"]\nlinks = { \"x\" = \"long/name\" }", edit: "dirs = [\"long/name\", \"x/y\"]\nlinks = { \"x\" = \"long/name\" }", want: []string{"apply: long long/name long/name/y x>long/name", "off a: long"}},
+		{name: "one in a link to a longer name", a: "dirs = [\"long/name\"]\nlinks = { \"x\" = \"long/name\" }", edit: "dirs = [\"long/name\", \"x/y\"]\nlinks = { \"x\" = \"long/name\" }", want: []string{"apply: long long/name long/name/y x>long/name", "off a: "}},
 		{name: "a link in a link", a: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\" }", edit: "dirs = [\"S\"]\nlinks = { \"x\" = \"S\", \"x/y\" = \"T\" }", want: []string{"apply: S S/y>T x>S", "off a: "}},
 
 		{name: "a link in one that the files made", home: pic, edit: `links = { "Pictures/x" = "S" }`, want: []string{"apply: Pictures Pictures/w.png Pictures/x>S", "off a: "}},
@@ -1692,6 +1708,13 @@ func TestHomeDirsInOneRun(t *testing.T) {
 		{name: "one at a link to another module's", mine: "data", a: `links = { "P" = "data" }`, edit: "dirs = [\"P\"]\nlinks = { \"P\" = \"data\" }", b: `dirs = ["data"]`, want: []string{"on b: P>data data", "off b: P>data data", "off a: data"}},
 		{name: "one with another module's file", a: `dirs = ["Apps"]`, file: "Apps/x", want: []string{"on b: Apps Apps/x", "off a: Apps Apps/x", "off b: "}},
 		{name: "one with another module's link", a: `dirs = ["Apps"]`, b: `links = { "Apps/x" = "S" }`, want: []string{"on b: Apps Apps/x>S", "off a: Apps Apps/x>S", "off b: "}},
+
+		{name: "those above a link", a: `links = { "p/q/x" = "S" }`, b: `links = { "p/y" = "S" }`, want: []string{"on b: p p/q p/q/x>S p/y>S", "off a: p p/y>S", "off b: "}},
+		{name: "those above a link, one from before", mine: "p", a: `links = { "p/q/x" = "S" }`, want: []string{"off a: p"}},
+		{name: "one above a link, with another module's file", a: `links = { "p/x" = "S" }`, file: "p/w", want: []string{"on b: p p/w p/x>S", "off a: p p/w", "off b: "}},
+		{name: "one above a link that its module moves", a: `links = { "p/x" = "S" }`, edit: `links = { "q/x" = "S" }`, want: []string{"apply: q q/x>S", "off a: "}},
+		{name: "one above a link in a link", mine: "S", a: `links = { "x" = "S", "x/p/y" = "T" }`, want: []string{"apply: S S/p S/p/y>T x>S", "off a: S"}},
+		{name: "one above two listed ones", a: `dirs = ["p/q"]`, b: `dirs = ["p/r"]`, want: []string{"on b: p p/q p/r", "off a: p p/r", "off b: "}},
 
 		{name: "one that the files made, with another module's link", home: map[string]string{"p/q/r/w": "w"}, b: `links = { "p/q/x" = "S" }`, want: []string{"on b: p p/q p/q/r p/q/r/w p/q/x>S", "off a: p p/q p/q/x>S", "off b: "}},
 		{name: "one that the files made, with another module's listed one", home: pic, b: `dirs = ["Pictures/d"]`, want: []string{"on b: Pictures Pictures/d Pictures/w.png", "off a: Pictures Pictures/d", "off b: "}},
@@ -2370,7 +2393,7 @@ func TestHomeLinkInTheWay(t *testing.T) {
 			must(t, os.Rename(filepath.Join(e.home, "app"), filepath.Join(e.home, "real")))
 			link("app", "real")(t, e)
 		}, links: `"app" = "Sync/app"`, want: "module b links ~/app, which already exists", move: "app"},
-		{name: "a directory a lists, with a user's file, in another link", a: `dirs = ["Sync/old/bar"]`, then: file("Sync/old/bar/data"), links: `"foo" = "Sync/old", "foo/bar" = "Sync/bar"`,
+		{name: "a directory a lists, with a user's file, in another link", setup: file("Sync/old/x"), a: `dirs = ["Sync/old/bar"]`, then: file("Sync/old/bar/data"), links: `"foo" = "Sync/old", "foo/bar" = "Sync/bar"`,
 			want: "module b links ~/foo/bar to ~/Sync/bar, but there is something at ~/Sync/old/bar already: move it away", move: "Sync/old/bar"},
 		{name: "a directory a lists, with a unit the user enabled", setup: func(t *testing.T, e *env) {
 			must(t, os.Remove(filepath.Join(e.home, ".config/systemd/user")))
@@ -2397,7 +2420,7 @@ func TestHomeLinkInTheWay(t *testing.T) {
 		{name: "a directory a lists", a: `dirs = ["app"]`, links: `"app" = "Sync/app"`},
 		{name: "a directory a lists, with what goes with a", a: "dirs = [\"app\", \"app/sub\"]\nlinks = { \"app/sub/data\" = \"Sync/data\" }",
 			files: map[string]string{"home/app/rc": "a", "home/app/more/rc": "a"}, links: `"app" = "Sync/app"`},
-		{name: "a directory a lists, in another link", a: `dirs = ["Sync/old/bar"]`, links: `"foo" = "Sync/old", "foo/bar" = "Sync/bar"`},
+		{name: "a directory a lists, in another link", setup: file("Sync/old/x"), a: `dirs = ["Sync/old/bar"]`, links: `"foo" = "Sync/old", "foo/bar" = "Sync/bar"`},
 		{name: "a directory a lists, with a unit it enables", setup: func(t *testing.T, e *env) {
 			must(t, os.Remove(filepath.Join(e.home, ".config/systemd/user")))
 		}, a: "dirs = [\".config/systemd/user\"]\n[units]\nuser = [\"x.service\"]",
@@ -4162,7 +4185,7 @@ func TestHomeLinkRefusesDeployedFiles(t *testing.T) {
 
 		a := e.app("")
 		must(t, a.load(&opts{}))
-		err := a.link(".config/app -> Sync/app")
+		err := a.link(&state.State{}, "b", ".config/app -> Sync/app")
 		if err == nil || !strings.Contains(err.Error(), "alpha") || strings.Contains(err.Error(), "move it away") {
 			t.Fatalf("link() = %v, want refusal naming module alpha", err)
 		}

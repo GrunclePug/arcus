@@ -1434,7 +1434,18 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 			if err := r.PacmanRemoveConflicting(names); err != nil {
 				return err
 			}
-		case plan.Install, plan.Enable, plan.Join, plan.Mkdir, plan.Link:
+		case plan.Mkdir:
+			var err error
+			for _, d := range s.Names {
+				if err = a.mkdir(st, s.Module, d); err != nil {
+					break
+				}
+				st.Own(state.HomeDirs, s.Module, []string{d}) // maybe made just now, under another name
+			}
+			if err := errors.Join(err, save()); err != nil {
+				return err
+			}
+		case plan.Install, plan.Enable, plan.Join, plan.Link:
 			if err := a.add(st, steps[i:j], r, save); err != nil {
 				return err
 			}
@@ -1566,25 +1577,16 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 				break
 			}
 		}
-	case plan.Mkdir:
-		uh := a.userHalf()
-		for _, d := range all {
-			host := filepath.Join(a.paths.Home, d)
-			if uh.layer.OwnData(host) {
-				runErr = fmt.Errorf("~/%s: refusing to place a directory inside arcus's own data", d)
-				break
-			}
-			if runErr = layer.MkdirAll(host); runErr != nil {
-				break
-			}
-		}
 	case plan.Link:
 		linked = make(map[string]bool, len(all))
-		for _, n := range all {
-			if runErr = a.link(n); runErr != nil {
-				break
+	links:
+		for _, s := range steps {
+			for _, n := range s.Names {
+				if runErr = a.link(st, s.Module, n); runErr != nil {
+					break links
+				}
+				linked[n] = true
 			}
-			linked[n] = true
 		}
 	}
 
@@ -1900,11 +1902,27 @@ func (a *app) reEnableUnits(kind string, names []string, r *system.Runner) error
 	return enableErr
 }
 
-// link creates a home link and its parent directories, or accepts an existing
-// symlink that already points at the exact target. It refuses to replace
-// anything else at the path, and refuses if any ledger records deployed files
-// at, below, or above the path.
-func (a *app) link(name string) error {
+// mkdir makes dir in $HOME and what is missing above it, and records for mod,
+// which needs them, those that weren't there.
+func (a *app) mkdir(st *state.State, mod, dir string) error {
+	host := filepath.Join(a.paths.Home, dir)
+	if a.userHalf().layer.OwnData(host) {
+		return fmt.Errorf("~/%s: refusing to place a directory inside arcus's own data", dir)
+	}
+	var made []string
+	for d := dir; d != "." && !exists(filepath.Join(a.paths.Home, d)); d = filepath.Dir(d) {
+		made = append(made, d)
+	}
+	err := layer.MkdirAll(host)
+	st.Own(state.HomeDirs, mod, slices.DeleteFunc(made, func(d string) bool { return !exists(filepath.Join(a.paths.Home, d)) }))
+	return err
+}
+
+// link creates a home link of mod and its parent directories, or accepts an
+// existing symlink that already points at the exact target. It refuses to
+// replace anything else at the path, and refuses if any ledger records deployed
+// files at, below, or above the path.
+func (a *app) link(st *state.State, mod, name string) error {
 	p, target, ok := module.SplitLink(name)
 	if !ok {
 		return fmt.Errorf("bad link %q", name)
@@ -1934,7 +1952,7 @@ func (a *app) link(name string) error {
 	} else if !errors.Is(err, iofs.ErrNotExist) {
 		return err
 	}
-	if err := layer.MkdirAll(filepath.Dir(host)); err != nil {
+	if err := a.mkdir(st, mod, filepath.Dir(p)); err != nil {
 		return err
 	}
 	return os.Symlink(want, host)

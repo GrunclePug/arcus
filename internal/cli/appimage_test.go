@@ -225,6 +225,11 @@ func TestAppImageDownloadFails(t *testing.T) {
 			if len(e.state(false).AppImages) != 0 || len(e.hostModules()) != 0 {
 				t.Error("a failed download was recorded")
 			}
+			e.module("other", "", nil)
+			must(t, e.run("on", "-y", "other"))
+			if got := e.homeTree(); got != "" {
+				t.Errorf("the next run left %q", got)
+			}
 		})
 	}
 }
@@ -357,6 +362,27 @@ func TestAppImageOffWhenTheRemoveFails(t *testing.T) {
 	}
 	if st := e.state(false); len(st.AppImages) != 0 || len(st.Owned) != 0 {
 		t.Errorf("records left: %+v", st)
+	}
+}
+
+// The directories made for an AppImage go with it, unless there is something
+// else in them.
+func TestAppImageDirectories(t *testing.T) {
+	for _, tc := range []struct{ file, want string }{{"", ""}, {"opt/notes", "opt opt/notes"}} {
+		e := newEnv(t)
+		r := e.serveAppImages(map[string]string{"/app": "app"})
+		e.appImageModule(r, "/app", "app", `path = "opt/apps/app.AppImage"`)
+		must(t, e.run("on", "-y", "desk"))
+		if tc.file != "" {
+			must(t, os.WriteFile(filepath.Join(e.home, tc.file), []byte("mine"), 0o644))
+		}
+		must(t, e.run("off", "-y", "desk"))
+		if got := e.homeTree(); got != tc.want {
+			t.Errorf("off left %q, want %q", got, tc.want)
+		}
+		if got := e.state(false).Owned; len(got) != 0 {
+			t.Errorf("still recorded: %v", got)
+		}
 	}
 }
 
