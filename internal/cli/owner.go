@@ -173,7 +173,7 @@ func (a *app) cmdClaim(args []string) (err error) {
 		fmt.Fprintf(a.stdout, "        %s\n", sanitizeTerminal(d))
 	}
 	fmt.Fprintf(a.stdout, "The next 'arcus apply' turns off what %s doesn't have on.\n", sanitizeTerminal(a.paths.HostFile()))
-	if !a.confirm("Proceed?") {
+	if !a.confirm("Proceed?", false) {
 		return errors.New("cancelled, nothing was changed")
 	}
 	if err := a.begin(); err != nil {

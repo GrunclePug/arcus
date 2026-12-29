@@ -171,9 +171,9 @@ func TestEveryChangeChecksTheOwner(t *testing.T) {
 		must(e.t, a.load(&opts{}))
 		in, err := a.hostSelection(&opts{})
 		must(e.t, err)
-		steps, err := a.clean(in)
+		steps, err := a.clean(in, false)
 		must(e.t, err)
-		return plan.Hash(steps)
+		return cleanHash(steps, false)
 	}
 	modules := func(e *env, name string) string { return filepath.Join(e.home, ".config/arcus/modules", name) }
 	for _, tc := range []struct {

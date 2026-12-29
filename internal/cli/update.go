@@ -67,7 +67,7 @@ func (a *app) cmdUpdate(args []string) error {
 	if o.dry {
 		return nil
 	}
-	if !o.yes && !a.confirm("Proceed?") {
+	if !o.yes && !a.confirm("Proceed?", true) {
 		return errors.New("aborted")
 	}
 

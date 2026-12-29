@@ -170,11 +170,32 @@ func (r *Runner) PacmanRemoveConflicting(pkgs []string) error {
 	return r.run("pacman", r.pkgArgs("-Rdd", nil, pkgs, true)...)
 }
 
+// InstallBuildDeps installs what a build needs through sudo, as dependencies.
+// It is for what the user agreed to, so pacman doesn't ask; where it would have
+// to remove another package, it refuses.
+func (r *Runner) InstallBuildDeps(deps []string) error {
+	if err := rejectOptionNames("package", deps); err != nil {
+		return err
+	}
+	return r.run("sudo", append([]string{"pacman", "-S", "--needed", "--asdeps", "--noconfirm", "--"}, deps...)...)
+}
+
+// RemoveBuildDeps removes exactly these packages through sudo, less those that
+// another package needs by now.
+func (r *Runner) RemoveBuildDeps(pkgs []string) error {
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return err
+	}
+	return r.run("sudo", append([]string{"pacman", "-Rnu", "--noconfirm", "--"}, pkgs...)...)
+}
+
 // Makepkg builds the PKGBUILD in dir, as the user, writing the package to
 // pkgdest and downloads to srcdest. Interactive runs install missing build
 // dependencies through sudo (--syncdeps --rmdeps). Non-interactive runs omit
 // --syncdeps so makepkg never invokes sudo; missing dependencies fail closed.
-func (r *Runner) Makepkg(dir, pkgdest, srcdest string) error {
+// profile, if not empty, is read first, as makepkg does itself after it
+// installed dependencies: they can extend PATH there.
+func (r *Runner) Makepkg(dir, pkgdest, srcdest, profile string) error {
 	args := []string{"--force", "--clean"}
 	if !r.NonInteractive {
 		args = append([]string{"--syncdeps", "--rmdeps"}, args...)
@@ -182,7 +203,16 @@ func (r *Runner) Makepkg(dir, pkgdest, srcdest string) error {
 	if r.NoConfirm {
 		args = append(args, "--noconfirm")
 	}
-	err := r.runIn(dir, []string{"PKGDEST=" + pkgdest, "SRCDEST=" + srcdest}, "makepkg", args...)
+	name := "makepkg"
+	if profile != "" {
+		const script = `if [ -r "$0" ]; then source "$0" &>/dev/null; umask 0022; fi; exec makepkg "$@"`
+		name, args = "bash", append([]string{"-c", script, profile}, args...)
+	}
+	err := r.runIn(dir, []string{"PKGDEST=" + pkgdest, "SRCDEST=" + srcdest}, name, args...)
+	var status *exec.ExitError
+	if profile != "" && errors.As(err, &status) {
+		return fmt.Errorf("makepkg: %w", status) // without the script
+	}
 	if err != nil && r.NonInteractive {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 8 {
@@ -425,6 +455,62 @@ func Resolve(names []string) (map[string]Package, error) {
 		}
 	}
 	return out, nil
+}
+
+// Coming returns the names of what pacman -S would install now for deps, which
+// are packages or dependencies such as "foo>=1.2": them and what comes along.
+// Like Resolve, it picks what --noconfirm does.
+func Coming(deps []string) ([]string, error) {
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	if err := rejectOptionNames("package", deps); err != nil {
+		return nil, err
+	}
+	return simulate("-Sp", deps)
+}
+
+// Going returns the names of what pacman -Rns would remove now for packages:
+// them and the dependencies that nothing else needs.
+func Going(pkgs []string) ([]string, error) {
+	if err := rejectOptionNames("package", pkgs); err != nil {
+		return nil, err
+	}
+	// -n only decides about backups of configuration files, and pacman
+	// doesn't take it together with -p.
+	return simulate("-Rsp", pkgs)
+}
+
+// simulate returns the names of the packages of a pacman transaction that it
+// only prints.
+func simulate(op string, names []string) ([]string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("pacman", append([]string{op, "--print-format", "%n", "--"}, names...)...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("pacman %s: %w: %s", op, err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.Fields(stdout.String()), nil
+}
+
+// Missing returns the dependencies that no installed package meets.
+func Missing(deps []string) ([]string, error) {
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	if err := rejectOptionNames("package", deps); err != nil {
+		return nil, err
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("pacman", append([]string{"-T", "--"}, deps...)...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 127) { // some are missing
+		return nil, fmt.Errorf("pacman -T: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.Fields(stdout.String()), nil
 }
 
 func info(args []string) (map[string]Package, error) {

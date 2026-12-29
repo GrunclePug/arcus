@@ -399,6 +399,9 @@ apt-get update -qq
 apt-get -qy install arcus-old=1 arcus-base
 printf '[packages]\napt = ["arcus-old", "arcus-base"]\n' > "$modules/provider/module.toml"
 arcus apply -y
+printf '[packages]\napt = ["arcus-new"]\n' > "$modules/provider/module.toml"
+arcus plan | tee "$test_home/along.log"
+grep -Fx '        + with the dependencies: arcus-extra' "$test_home/along.log"
 provider arcus-new
 test "$(status arcus-old 2>/dev/null || :)" != "ii "
 test "$(status arcus-helper 2>/dev/null || :)" != "ii "

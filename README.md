@@ -61,7 +61,7 @@ The installer asks for a disk, a user and modules, or for the git repository you
 ## Features
 
 * **Layered modules**: modules stack in order, the later one wins a shared file, and any module can be turned off in any order with the files below it restored byte for byte.
-* **Plan, then act**: every change is shown before it runs, including diffs of changed copied files.
+* **Plan, then act**: every change is shown before it runs, with diffs of changed copied files and the dependencies that come or go along, and is asked about once.
 * **Only what you asked for**: `apply` leaves packages alone that arcus neither installed nor took over, unless one conflicts with a package it installs; `arcus clean` removes the ones no module lists, after showing its plan.
 * **Own builds and AppImages**: a module can carry PKGBUILD recipes, which arcus builds as you and rebuilds when they change, and pin vendor AppImages by checksum.
 * **State history**: every command that changes the machine is recorded in a private git repository, and `arcus rollback` turns the same modules on as at any entry.
@@ -122,6 +122,8 @@ description = "nano, with line numbers"
 [packages]
 pacman = ["nano"]
 ```
+
+A command that changes the machine shows its plan and asks once. Enter is a yes to a plan that only adds or updates, and a no to one that removes, replaces or disables something ([the exact list](docs/configuration.md#confirmation)).
 
 `arcus help` lists every command. [examples/](examples/) is a working starter configuration to read or copy.
 

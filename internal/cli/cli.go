@@ -26,6 +26,7 @@ import (
 	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
 	"github.com/grunclepug/rig/flock"
+	"github.com/grunclepug/rig/tty"
 )
 
 const usage = `usage: arcus <command> [flags] [arguments]
@@ -51,6 +52,7 @@ const usage = `usage: arcus <command> [flags] [arguments]
 
 Flags (before arguments, or anywhere for on and off):
   -y                       don't ask for confirmation
+  --yes-to-routine         apply: ask only about a plan for which Enter isn't a yes
   -n                       only show the plan
   -f                       off: also turn off modules that require it; off, apply, rollback:
                         move files edited since deployment aside to <dir>/.arcus/<file>/foreign
@@ -106,6 +108,9 @@ type app struct {
 	actionTarget   string   // target module/profile or rollback ref for JSON output
 	rollbackRev    string   // full 40-char commit hash for rollback (bound into PlanDigest)
 	hostChanges    []string // structured host.toml change lines for JSON preview
+	terminal       bool     // questions show up on a terminal and are answered there, so Enter can be an answer
+	showAlong      bool     // plans look up what comes along with installs and builds
+	unknownAlong   bool     // the plan can't tell that
 
 	// crashHook, when set, runs between the individual changes of mv, in the
 	// layers too. Tests panic from it to simulate a crash at that point.
@@ -135,6 +140,7 @@ func Run(ctx context.Context, version string, args []string) error {
 		exe:      os.Executable,
 		version:  version,
 		releases: Releases,
+		terminal: tty.IsTerminal(os.Stdin) && tty.IsTerminal(os.Stdout),
 	}
 	a.sudo = a.execSudo
 	a.sudoProbe = a.execSudoProbe
@@ -215,6 +221,7 @@ func (a *app) runUserCommand(cmd string, args []string) error {
 // opts are the flags shared by the commands.
 type opts struct {
 	yes, dry, force, fix           bool
+	routine                        bool // apply: -y, but only for a plan without surprises
 	jsonOut, nonInteractive, probe bool
 	planHash, safeDotRev           string
 }
@@ -499,12 +506,32 @@ func (a *app) binaryPath() (string, error) {
 	return exe, nil
 }
 
-// confirm asks a yes/no question. It reads one byte at a time so nothing
-// meant for a later prompt (pacman, sudo) is swallowed by a buffer, and it
-// gives up when the context is cancelled: arcus traps Ctrl-C, so the prompt
+// proceed asks whether to go on with a plan. Enter is a yes, unless there are
+// surprises, which it names (see plan.Surprises).
+func (a *app) proceed(surprises []string) bool {
+	question := "Proceed?"
+	if n := len(surprises); n > 1 {
+		question = fmt.Sprintf("This %s and %s. Proceed?", strings.Join(surprises[:n-1], ", "), surprises[n-1])
+	} else if n == 1 {
+		question = fmt.Sprintf("This %s. Proceed?", surprises[0])
+	}
+	return a.confirm(question, len(surprises) == 0)
+}
+
+// confirm asks a yes/no question. enter is what Enter answers, but only on a
+// terminal, and an Enter from before the question doesn't count: elsewhere, and
+// at the end of the input, it takes a typed yes. It reads one byte at a time so
+// nothing meant for a later prompt (pacman, sudo) is swallowed by a buffer, and
+// it gives up when the context is cancelled: arcus traps Ctrl-C, so the prompt
 // must not wait for Enter after one.
-func (a *app) confirm(question string) bool {
-	fmt.Fprintf(a.stdout, "%s [y/N] ", question)
+func (a *app) confirm(question string, enter bool) bool {
+	enter = enter && a.terminal
+	keys := "[y/N]"
+	if enter {
+		keys = "[Y/n]"
+	}
+	a.dropTyped()
+	fmt.Fprintf(a.stdout, "%s %s ", question, keys)
 	answer := make(chan string, 1)
 	go func() {
 		var line []byte
@@ -515,7 +542,13 @@ func (a *app) confirm(question string) bool {
 				line = append(line, b[0])
 				continue
 			}
-			if n == 1 || err != nil {
+			if n == 1 {
+				if len(line) == 0 && enter {
+					line = []byte("y")
+				}
+				break
+			}
+			if err != nil {
 				break
 			}
 		}
@@ -528,4 +561,15 @@ func (a *app) confirm(question string) bool {
 		fmt.Fprintln(a.stdout)
 		return false
 	}
+}
+
+// dropTyped throws away what was typed on the terminal and not read yet. It does
+// nothing if stdin isn't one.
+func (a *app) dropTyped() {
+	f, ok := a.stdin.(*os.File)
+	if !ok {
+		return
+	}
+	const tcflsh, tciflush = 0x540b, 0
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), tcflsh, tciflush)
 }

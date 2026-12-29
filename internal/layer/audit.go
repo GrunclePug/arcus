@@ -199,6 +199,9 @@ func (s *Stacker) attrDrift(e Entry, loc string) (string, bool) {
 		return s.classifyInspect(loc, err)
 	}
 	mode := fmt.Sprintf("%04o", info.Mode().Perm())
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		mode = info.Mode().String() // arcus never sets these
+	}
 	uid, gid := -1, -1
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		uid, gid = int(st.Uid), int(st.Gid)

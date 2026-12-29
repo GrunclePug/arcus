@@ -268,7 +268,7 @@ func (a *app) doctorHostWithPlan(in plan.Input, steps []plan.Step, r *report) {
 		r.problem("the system doesn't match the host file: 'arcus plan' shows %d step(s); run 'arcus apply'", len(steps))
 	}
 
-	clean, err := a.clean(in)
+	clean, err := a.clean(in, false)
 	if err != nil {
 		r.problem("querying packages: %v", err)
 		return

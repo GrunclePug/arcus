@@ -1457,7 +1457,7 @@ func TestClean(t *testing.T) {
 	for _, want := range []string{
 		"mark as explicitly installed (a module lists them or they are protected): foot",
 		"mark as dependencies (no module lists them; other packages need them): lib",
-		"remove packages no module lists, with the dependencies nothing else needs: orphan tool",
+		"remove packages no module lists, with the dependencies nothing else needs: orphan tool\n        - these dependencies: tool-lib\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("clean -n lacks %q:\n%s", want, out)

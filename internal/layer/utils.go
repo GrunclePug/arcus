@@ -310,16 +310,17 @@ func parseMode(mode string) (os.FileMode, error) {
 	return os.FileMode(m), nil
 }
 
-// Deployed reports whether the path of a ledger entry still holds what arcus put
-// there, a copy with the same mode and owner. It doesn't if arcus can't tell.
-func (s *Stacker) Deployed(e Entry) bool {
-	if mine, err := owns(e, e.Host); err != nil || !mine {
+// Deployed reports whether at still holds what arcus put there for a ledger entry,
+// a copy with the same mode and owner. at is its path, or the backup of the layer
+// that covers it. It doesn't if arcus can't tell.
+func (s *Stacker) Deployed(e Entry, at string) bool {
+	if mine, err := owns(e, at); err != nil || !mine {
 		return false
 	}
 	if e.Kind != KindCopy {
 		return true
 	}
-	drift, _ := s.attrDrift(e, e.Host)
+	drift, _ := s.attrDrift(e, at)
 	return drift == ""
 }
 

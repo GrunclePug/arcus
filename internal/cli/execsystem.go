@@ -153,17 +153,18 @@ func (a *app) execSystem(args []string) error {
 		if err != nil {
 			return err
 		}
-		steps, err := a.clean(in)
+		shown := strings.HasPrefix(args[3], wasShown)
+		steps, err := a.clean(in, shown)
 		if err != nil {
 			return err
 		}
-		if plan.Hash(steps) != args[3] {
+		if cleanHash(steps, shown) != args[3] {
 			return errors.New("the packages to clean changed since the plan was shown; nothing was done, run the command again")
 		}
 		if err := h.saveOwner(); err != nil {
 			return err
 		}
-		return a.runClean(steps, &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: true})
+		return a.runClean(steps, shown, &system.Runner{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, NoConfirm: true})
 	}
 	return fmt.Errorf("exec-system: unknown operation %q", cmd.Op)
 }

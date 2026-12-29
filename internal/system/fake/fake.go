@@ -37,11 +37,13 @@ type System struct {
 // needs to build) and pkgdepends (the package's own depends, which only
 // installing it needs). Like pacman, -S also installs the depends that nothing
 // installed meets, always as the package of that name, and -Sp only reports
-// what it would install. -U refuses to install a package whose
+// what it would install; for a name that meta says "resolves" to another, that
+// one, as pacman does for a name that only an installed package provides. -U refuses to install a package whose
 // depends or pkgdepends are neither installed nor installed with it, and
 // -Rns also removes the dependencies nothing else needs, then refuses if a
 // package that stays needs one that goes. Neither -Rns nor -Rdd removes a
-// package that isn't installed.
+// package that isn't installed. -Rsp prints what -Rns would remove, and what
+// $dir/also-going lists; -Rnu leaves what a package that stays needs.
 // Every call is appended to $dir/log. If $dir/slow exists, a package
 // transaction writes $dir/started, sleeps that many seconds and writes
 // $dir/done when it finishes.
@@ -58,6 +60,7 @@ for a in "$@"; do
     *) names="$names $a" ;;
   esac
 done
+[ "$op" != -S ] || names=$(echo "$names" | sed 's/[<>=][^ ]*//g')
 touch "$dir/pkgs" "$dir/deps" "$dir/foreign" "$dir/requires" "$dir/meta"
 meta() {
   awk -v p="$1" -v f="$2" '$1 == p && $2 == f { printf "%s  ", $3 }' "$dir/meta"
@@ -117,8 +120,15 @@ case $op in
   -Si|-Qip) for p in $names; do info "$p"; echo; done; exit 0 ;;
   -Sp)
     if [ -f "$dir/fail" ] && grep -qx -e "pacman -Sp" "$dir/fail"; then echo "error: failed to prepare transaction" >&2; exit 1; fi
+    format=$2
     shift 3 # --print-format, its value and --
+    if [ "$format" = %n ]; then printf '%s\n' $(resolve $(for p in $(printf '%s\n' "$@" | sed 's/[<>=].*//'); do by=$(meta "$p" resolves); echo "${by:-$p}"; done)); exit 0; fi
     for p in $(resolve "$@"); do info "$p"; echo; done; exit 0 ;;
+  -T)
+    code=0
+    for d in $names; do satisfied "$(echo "$d" | sed 's/[<>=].*//')" "$(cat "$dir/pkgs")" || { echo "$d"; code=127; }; done
+    exit $code ;;
+  -Rsp) shift 3; names=$* ;;
 esac
 if [ -f "$dir/fail" ] && grep -qx -e "$(basename "$0")" -e "$(basename "$0") $op" "$dir/fail"; then exit 1; fi
 if [ -f "$dir/slow" ]; then touch "$dir/started"; sleep "$(cat "$dir/slow")"; fi
@@ -139,6 +149,7 @@ case $op in
     fi
     for p in $names; do
       grep -qx "$p" "$dir/pkgs" || echo "$p" >> "$dir/pkgs"
+      case " $* " in *" --asdeps "*) echo "$p" >> "$dir/deps" ;; esac
       case " $* " in *" --asexplicit "*) grep -vx "$p" "$dir/deps" > "$dir/deps.tmp"; mv "$dir/deps.tmp" "$dir/deps" ;; esac
     done ;;
   -D)
@@ -149,7 +160,16 @@ case $op in
   -Rdd)
     for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
     for p in $names; do drop "$p"; done ;;
-  -Rns)
+  -Rnu)
+    for p in $names; do
+      needed=
+      while read -r q d; do
+        [ "$d" = "$p" ] && grep -qx "$q" "$dir/pkgs" || continue
+        case " $names " in *" $q "*) ;; *) needed=1 ;; esac
+      done < "$dir/requires"
+      [ -n "$needed" ] || drop "$p"
+    done ;;
+  -Rns|-Rsp)
     for p in $names; do grep -qx "$p" "$dir/pkgs" || { echo "error: target not found: $p" >&2; exit 1; }; done
     # As libalpm does: take every dependency along that isn't explicitly
     # installed, then leave those that a package that stays needs.
@@ -175,9 +195,20 @@ case $op in
         gone=$(echo "$gone" | sed "s/ $d / /"); changed=1
       done < "$dir/requires"
     done
+    if [ "$op" = -Rsp ]; then
+      printf '%s\n' $gone
+      [ ! -f "$dir/also-going" ] || cat "$dir/also-going"
+      exit 0
+    fi
     for p in $gone; do drop "$p"; done ;;
 esac
 if [ -f "$dir/slow" ]; then touch "$dir/done"; fi
+`
+
+// sudo only runs the command.
+const sudoScript = `#!/bin/sh
+echo "sudo $*" >> %DIR%/log
+exec "$@"
 `
 
 // makepkg builds the PKGBUILD in the current directory into
@@ -541,7 +572,7 @@ func New(t *testing.T) *System {
 	s.systemctl, _ = exec.LookPath("systemctl")
 	stubs := teststub.New(t)
 	scripts := map[string]string{
-		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
+		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript, "sudo": sudoScript,
 		"systemctl": systemctlScript, "id": idScript, "getent": getentScript, "gpasswd": gpasswdScript,
 		"apt-cache": aptScript, "apt-config": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
 	}
@@ -587,6 +618,9 @@ func (s *System) Packages() []string { return sorted(s.lines("pkgs")) }
 
 // SetPackages replaces the installed packages.
 func (s *System) SetPackages(pkgs ...string) { s.set("pkgs", pkgs) }
+
+// SetAlsoGoing makes pacman -Rsp report more packages than arcus expects.
+func (s *System) SetAlsoGoing(pkgs ...string) { s.set("also-going", pkgs) }
 
 // Deps returns the packages installed as a dependency, sorted.
 func (s *System) Deps() []string { return sorted(s.lines("deps")) }

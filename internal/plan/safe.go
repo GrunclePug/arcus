@@ -87,9 +87,13 @@ func loginPaths(s Step, root, home string) []string {
 	return found
 }
 
-// touchesSensitive starts the reasons of ReviewReasons about a path that decides
-// who can log in or use sudo.
-const touchesSensitive = "touches sensitive path: "
+const (
+	// touchesSensitive starts the reasons of ReviewReasons about a path that
+	// decides who can log in or use sudo.
+	touchesSensitive = "touches sensitive path: "
+	// touchesLogin is what Surprises says about one.
+	touchesLogin = "touches files that decide who can log in or use sudo"
+)
 
 // ReviewReasons classifies steps against a default-deny allowlist of routine,
 // non-destructive operations safe for unattended --safe-dot-rev execution.
@@ -143,6 +147,57 @@ func ReviewReasons(steps []Step, in Input, home, root string) []string {
 		}
 	}
 	return reasons
+}
+
+// Surprises says what in steps somebody has to say yes to, rather than only press
+// Enter: it removes or replaces something, turns something off, or can lock them
+// out. It is empty for a plan that only adds and updates what arcus owns. An
+// operation it doesn't know is a surprise. in, home and root are as for
+// ReviewReasons, which is stricter: nobody looks at an unattended run.
+func Surprises(steps []Step, in Input, home, root string) []string {
+	var found []string
+	add := func(what string) {
+		if !slices.Contains(found, what) {
+			found = append(found, what)
+		}
+	}
+	for _, s := range steps {
+		switch s.Op {
+		case Install, BuildLocal, InstallLocal, InstallAppImage, Adopt, HandOver, MarkAdopted, MarkExplicit, MarkDeps,
+			Enable, ReEnable, Join, LayerOn, Restack, Mkdir, Rmdir, Link, Unlink:
+		case LayerOff:
+			if in.Modules[s.Module] == nil {
+				add("removes the files of a module that no longer exists")
+			}
+		case Remove, RemoveLocal, RemoveUnlisted:
+			if len(s.Names) > 0 { // otherwise it only marks packages
+				add("removes packages")
+			}
+		case RemoveConflicting:
+			add("replaces packages")
+		case RemoveAppImage:
+			if len(s.Names) > 0 {
+				add("removes AppImages")
+			}
+		case Disable:
+			if len(s.Names) > 0 {
+				add("disables units")
+			}
+		case Unwant:
+			add("removes links of units")
+		case Leave:
+			add("takes you out of groups")
+		default:
+			add(fmt.Sprintf("has a step that needs a look (%s)", s.Op))
+		}
+		for _, what := range s.Look {
+			add(what)
+		}
+		if len(s.Sensitive)+len(loginPaths(s, root, home)) > 0 {
+			add(touchesLogin)
+		}
+	}
+	return found
 }
 
 func checkLayerChanges(s Step, root, home string, rejectRemovals bool, add func(string)) {

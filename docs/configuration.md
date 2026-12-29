@@ -7,6 +7,7 @@ Run a command with `--help` for its flags. Flags go before arguments; `on` and `
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-y` | off | Don't ask for confirmation |
+| `--yes-to-routine` | off | `apply`: ask only about a plan for which Enter [isn't a yes](#confirmation) |
 | `-n` | off | Only show the plan |
 | `-f` | off | `off`: also turn off modules that require it; `off`, `apply`, `rollback`: move files edited since deployment aside to `<dir>/.arcus/<file>/foreign` |
 | `--json` | off | `status` emits JSON. `apply`, `on`, `off` and `rollback` emit a JSON plan when used with `-n`. |
@@ -18,6 +19,21 @@ Run a command with `--help` for its flags. Flags go before arguments; `on` and `
 | `--unlisted` | off | `new` (Arch only): list what this machine has that no module that's on lists |
 | `--yes` | off | `arcus-install run`: don't ask to type the device name |
 | `--version` | | Print the version (both binaries) |
+
+## Confirmation
+
+A command that changes the machine shows its plan and asks once: after a yes, neither pacman nor makepkg asks about what the plan showed. The plan names the dependencies that an installation, a build or a removal brings or takes along. If pacman would remove more than that when it comes to it, arcus asks again, or stops if the removal runs as root. AUR packages are still installed the way the AUR helper does it, with its questions.
+
+On a terminal, Enter is a yes if the plan only installs, builds or updates something, marks packages as dependencies, turns units on, or places or takes away files that arcus owns. It is a no, and the question says why, if the plan
+
+* removes or replaces packages, also with an own build, or removes AppImages
+* disables units, removes links of units, or takes you out of groups
+* touches files that arcus didn't put there, or that aren't exactly as it left them: edited, deleted or replaced since, or files that you can't read. Copies that another module's file covers count too, and so do files that are already there through a link.
+* removes the files of a module that no longer exists
+* touches files that decide who can log in or use sudo: `~/.ssh/authorized_keys`, and in `/etc` the configuration of sudo, PAM and the SSH server, `passwd`, `shadow`, `group` and `gshadow`. A link in place of a directory of these counts too, but arcus doesn't look where a link leads.
+* can't tell which packages come along
+
+`arcus rm` and `arcus claim` always take a typed `y`, and `arcus machine` does when it removes files, or lines from one, which can be your own. What you typed before the question doesn't count. Without a terminal, or with the output sent somewhere else, only a `y` on the input is a yes.
 
 ## config.toml
 

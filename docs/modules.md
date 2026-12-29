@@ -85,6 +85,7 @@ A module can carry PKGBUILD recipes in `pkg/<name>/`. arcus builds them with mak
 To plan a new or changed own build, arcus reads its PKGBUILD with `makepkg`, which runs the file's top-level code. That also goes for `plan`, `-n` and `doctor`, so **read a PKGBUILD that isn't yours before you turn its module on, even with `-n`**.
 
 * **Order**: an own build that another pending one needs to build is built and installed in an earlier batch. arcus looks at `depends`, `makedepends` and `checkdepends` as `makepkg --printsrcinfo` lists them, by name or through `provides`. One that a package depends on is installed with it or before it, and unrelated builds share a batch. A batch doesn't remove what one of its builds needs. A dependency cycle is refused before anything changes.
+* **Build dependencies**: arcus installs the ones that are missing before the build and removes them after it. The plan names them.
 * **Moving into `local`** from `pacman` or `aur` doesn't uninstall the package: the own build replaces it in place, and arcus records that it owns it.
 * **Moving out of `local`** ends the tracking as an own build. Your build stays installed until an upstream update or a manual reinstall replaces it (for a repository package, `sudo pacman -S <pkg>`).
 * **Listed twice**: a package in both `local` and `pacman` or `aur` is refused when planning.

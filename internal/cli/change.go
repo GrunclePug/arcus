@@ -153,11 +153,12 @@ func (a *app) cmdApply(args []string) error {
 	fs := a.flags("apply", &o, true, true)
 	addRemoteFlags(fs, &o)
 	fs.StringVar(&o.safeDotRev, "safe-dot-rev", "", "allow unattended apply of routine safe steps at this clean dotfiles commit")
+	fs.BoolVar(&o.routine, "yes-to-routine", false, "ask only about a plan for which Enter isn't a yes")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: arcus apply [-f] [-y] [-n] [--json] [--plan-hash <sha256> | --safe-dot-rev <sha1>] [--non-interactive]")
+		return errors.New("usage: arcus apply [-f] [-y | --yes-to-routine] [-n] [--json] [--plan-hash <sha256> | --safe-dot-rev <sha1>] [--non-interactive]")
 	}
 	a.actionName = "apply"
 	return a.change(&o, false, nil)
@@ -307,6 +308,9 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 		return err
 	}
 	var notes []string
+	// What comes along is looked up for somebody who reads the plan. An
+	// unattended run does without.
+	a.showAlong = !o.jsonOut && (o.dry || !o.yes)
 	steps, err := a.plan(in, o.force, func(n string) { notes = append(notes, n) })
 	if err != nil {
 		return err
@@ -409,7 +413,11 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 
 	hostChanged := !slices.Equal(beforeProfiles, f.Profiles) || !slices.Equal(beforeModules, f.Modules) || a.recreateHost
 	if len(steps) > 0 || a.confirmHost && hostChanged {
-		if !o.yes && !a.confirm("Proceed?") {
+		surprises := plan.Surprises(steps, in, a.paths.Home, a.root)
+		if a.unknownAlong {
+			surprises = append(surprises, "may bring packages along that it doesn't show")
+		}
+		if !o.yes && !(o.routine && len(surprises) == 0) && !a.proceed(surprises) {
 			return errors.New("cancelled, nothing was changed")
 		}
 	}
@@ -1074,8 +1082,166 @@ func (a *app) plan(in plan.Input, force bool, note func(string)) ([]plan.Step, e
 	); err != nil {
 		return nil, err
 	}
-	steps := plan.Merge(sys, usr)
-	return plan.Local(in, sit, steps)
+	steps, err := plan.Local(in, sit, plan.Merge(sys, usr))
+	if err == nil && a.showAlong {
+		a.unknownAlong = false
+		if err := a.along(steps, sit.Incoming); err != nil {
+			a.unknownAlong = true
+			if note != nil {
+				note("can't tell which packages come along: " + err.Error())
+			}
+		}
+	}
+	return steps, err
+}
+
+// along fills in what the packages to install and build bring along, going by
+// the system without what the plan removes before that and by coming, which knows
+// the own builds and what pacman installs before them.
+func (a *app) along(steps []plan.Step, coming map[string]system.Package) error {
+	var install, remove []string
+	pending := map[string]bool{} // own builds that aren't installed yet
+	first, removes := -1, false
+	for i, s := range steps {
+		switch s.Op {
+		case plan.Install:
+			if s.Stage != plan.Packages {
+				continue
+			}
+			if first < 0 {
+				first = i
+			}
+			install = append(install, s.Names...)
+		case plan.Remove:
+			if s.Stage == plan.Packages {
+				remove = append(remove, s.Names...)
+			}
+			removes = true
+		case plan.RemoveLocal, plan.RemoveConflicting:
+			removes = true
+		case plan.InstallLocal:
+			pending[s.Names[0]] = true
+		}
+	}
+	var left map[string]system.Package // of the installed packages, if any go
+	if removes && a.packages.Name() == state.Pacman {
+		var err error
+		if left, err = system.Info("-Qi"); err != nil {
+			return err
+		}
+	}
+	gone := map[string]system.Package{}
+	// brings is system.Coming for dependencies. pacman prefers a provider that is
+	// still installed, and if that one goes, nobody knows what comes instead: then
+	// it returns an error with the others.
+	brings := func(deps []string) ([]string, error) {
+		names, err := system.Coming(deps)
+		names = slices.DeleteFunc(names, func(n string) bool {
+			_, goes := gone[n]
+			if !goes || slices.ContainsFunc(deps, func(dep string) bool { return plan.Meets(map[string]system.Package{n: {}}, dep) }) {
+				return false
+			}
+			err = fmt.Errorf("%s goes, and something else has to provide %s", n, strings.Join(deps, " or "))
+			return true
+		})
+		return names, err
+	}
+	missing := func(deps []string) ([]string, error) {
+		out, err := system.Missing(deps)
+		for _, dep := range deps {
+			if left != nil && !plan.Meets(left, dep) && !slices.Contains(out, dep) {
+				out = append(out, dep)
+			}
+		}
+		return out, err
+	}
+	// pacman resolves dependencies on the system as it still is. rest adds what
+	// all needs of the packages that are gone by then, unless before meets it.
+	rest := func(all []string, before map[string]system.Package) ([]string, error) {
+		for left != nil && len(all) > 0 {
+			info, err := system.Info("-Si", all...)
+			if err != nil {
+				return all, err
+			}
+			var more []string
+			for _, n := range slices.Sorted(maps.Keys(info)) {
+				for _, dep := range info[n].Depends {
+					if !plan.Meets(left, dep) && !plan.Meets(info, dep) && !plan.Meets(before, dep) {
+						more = append(more, dep)
+					}
+				}
+			}
+			more, err = brings(more)
+			more = slices.DeleteFunc(more, func(n string) bool { return slices.Contains(all, n) })
+			all = append(all, more...)
+			if err != nil || len(more) == 0 {
+				return all, err
+			}
+		}
+		return all, nil
+	}
+	// comes adds what a step installs to coming, for the steps after it.
+	coming = maps.Clone(coming)
+	comes := func(names []string) error {
+		names = slices.DeleteFunc(slices.Clone(names), func(n string) bool { _, ok := coming[n]; return ok })
+		if len(names) == 0 || a.packages.Name() != state.Pacman {
+			return nil
+		}
+		info, err := system.Info("-Si", names...)
+		maps.Copy(coming, info)
+		return err
+	}
+	var errs []error
+	for i := range steps {
+		s := &steps[i]
+		switch s.Op {
+		case plan.Remove, plan.RemoveLocal, plan.RemoveConflicting:
+			for _, n := range slices.Concat(s.Names, s.Along) {
+				gone[n] = left[n]
+				delete(left, n)
+				if !pending[n] {
+					delete(coming, n) // an earlier step brought it
+				}
+			}
+		case plan.Install:
+			if i != first { // one transaction carries all of them out
+				continue
+			}
+			all, err := a.packages.Coming(install, remove)
+			if err == nil {
+				all, err = rest(all, nil)
+			}
+			errs = append(errs, err, comes(all))
+			s.Along = slices.DeleteFunc(all, func(n string) bool { return slices.Contains(install, n) })
+		case plan.BuildLocal, plan.InstallLocal:
+			needs := coming[s.Names[0]].BuildDepends
+			if s.Op == plan.InstallLocal {
+				needs = coming[s.Names[0]].Depends
+				for _, t := range steps[i:] { // one transaction installs all of a batch
+					if t.Op != plan.InstallLocal {
+						break
+					}
+					delete(pending, t.Names[0])
+				}
+			}
+			before := maps.Clone(coming)
+			maps.DeleteFunc(before, func(n string, _ system.Package) bool { return pending[n] })
+			deps, err := missing(needs)
+			if err == nil {
+				deps = slices.DeleteFunc(deps, func(dep string) bool { return plan.Meets(before, dep) })
+				s.Along, err = brings(deps)
+			}
+			if err == nil {
+				s.Along, err = rest(s.Along, before)
+			}
+			s.Along = slices.DeleteFunc(s.Along, func(n string) bool { _, ok := before[n]; return ok })
+			if err == nil && s.Op == plan.InstallLocal {
+				err = comes(s.Along)
+			}
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // layersOff returns the layers of stack that steps of one half take off, in
@@ -1164,6 +1330,14 @@ func (a *app) printPlan(steps []plan.Step) {
 			who = "root"
 		}
 		fmt.Fprintf(a.stdout, "%s  %s\n", who, sanitizeTerminal(describe(s)))
+		if len(s.Along) > 0 {
+			switch s.Op {
+			case plan.Install, plan.InstallLocal:
+				fmt.Fprintf(a.stdout, "        + with the dependencies: %s\n", sanitizeTerminal(strings.Join(s.Along, " ")))
+			case plan.BuildLocal:
+				fmt.Fprintf(a.stdout, "        + for the build, and removed after it if new: %s\n", sanitizeTerminal(strings.Join(s.Along, " ")))
+			}
+		}
 		var diffHalf *half
 		if s.Op == plan.Restack {
 			if s.Stage.Root() {
@@ -1306,6 +1480,11 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 			return fmt.Errorf("interrupted before %s steps: %w", group[0].Stage.Name(), err)
 		}
 		stage := group[0].Stage
+		if !o.yes {
+			if err := a.checkGoing(group); err != nil {
+				return failed(stage, err)
+			}
+		}
 		if stage.Root() {
 			var local, shown []string
 			for _, s := range group {
@@ -1337,10 +1516,12 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 			return err
 		}
 		r := &system.Runner{
-			Stdin:          a.stdin,
-			Stdout:         a.stdout,
-			Stderr:         a.stderr,
-			NoConfirm:      o.yes,
+			Stdin:  a.stdin,
+			Stdout: a.stdout,
+			Stderr: a.stderr,
+			// The plan and checkGoing covered what a removal does. A helper that
+			// installs still asks: it shows what no one has reviewed yet.
+			NoConfirm:      o.yes || stage == plan.AURRemove,
 			NonInteractive: o.nonInteractive,
 		}
 		if o.nonInteractive {
@@ -1356,6 +1537,45 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 		done = append(done, stage.Name())
 	}
 	return nil
+}
+
+// checkGoing compares what pacman would remove for the steps of one stage with
+// what the plan showed, and asks again if it is more: nothing below asks.
+func (a *app) checkGoing(steps []plan.Step) error {
+	if a.packages.Name() != state.Pacman {
+		return nil // APT removes only what it is told to
+	}
+	var remove, shown []string
+	for _, s := range steps {
+		if s.Op == plan.Remove || s.Op == plan.RemoveLocal {
+			remove = append(remove, s.Names...)
+			shown = append(shown, s.Along...)
+		}
+	}
+	if len(remove) == 0 {
+		return nil
+	}
+	more, err := unshown(remove, shown)
+	if err != nil {
+		return err
+	}
+	if len(more) == 0 {
+		return nil
+	}
+	fmt.Fprintf(a.stdout, "pacman would also remove what the plan didn't show: %s\n", sanitizeTerminal(strings.Join(more, " ")))
+	if !a.confirm("Remove that too?", false) {
+		return errors.New("cancelled before the removal")
+	}
+	return nil
+}
+
+// unshown returns what pacman would remove along with packages besides shown.
+func unshown(remove, shown []string) ([]string, error) {
+	going, err := system.Going(remove)
+	if err != nil {
+		return nil, fmt.Errorf("checking what goes along: %w", err)
+	}
+	return slices.DeleteFunc(going, func(n string) bool { return slices.Contains(remove, n) || slices.Contains(shown, n) }), nil
 }
 
 // runSteps carries out the steps of one stage in one half, saving the state

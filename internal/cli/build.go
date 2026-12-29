@@ -127,11 +127,88 @@ func (a *app) build(s plan.Step, r *system.Runner) error {
 			return err
 		}
 	}
-	if err := r.Makepkg(work, pkgdest, srcdest); err != nil {
+	added, err := a.installBuildDeps(s, work, r)
+	if err != nil {
+		a.removeBuildDeps(added, r)
+		return fmt.Errorf("building %s: %w", pkg, err)
+	}
+	profile := ""
+	if len(added) > 0 {
+		profile = filepath.Join(a.root, "etc", "profile")
+	}
+	err = r.Makepkg(work, pkgdest, srcdest, profile)
+	a.removeBuildDeps(added, r)
+	if err != nil {
 		return fmt.Errorf("building %s: %w", pkg, err)
 	}
 	_, err = a.packageFile(pkg, recipe)
 	return err
+}
+
+// installBuildDeps installs the packages that the plan said come only for the
+// build in dir, and returns those that weren't there before. What else the build
+// turns out to need is left to makepkg, where pacman asks. So is everything if
+// it would no longer be what the plan showed, or if it conflicts with something.
+func (a *app) installBuildDeps(s plan.Step, dir string, r *system.Runner) ([]string, error) {
+	if len(s.Along) == 0 || r.NoConfirm || r.NonInteractive {
+		return nil, nil
+	}
+	var missing, coming []string
+	info, err := system.SrcInfo(dir, s.Names[0])
+	if err == nil {
+		missing, err = system.Missing(info.BuildDepends)
+	}
+	if err == nil {
+		coming, err = system.Coming(missing)
+	}
+	if err != nil {
+		return nil, err
+	}
+	more := slices.DeleteFunc(slices.Clone(coming), func(n string) bool { return slices.Contains(s.Along, n) })
+	if len(more) > 0 {
+		fmt.Fprintf(a.stdout, "%s now also needs what the plan didn't show, so pacman asks: %s\n", s.Names[0], sanitizeTerminal(strings.Join(more, " ")))
+		return nil, nil
+	}
+	if len(coming) == 0 {
+		return nil, nil
+	}
+	before, err := a.packages.Installed()
+	if err != nil {
+		return nil, err
+	}
+	runErr := r.InstallBuildDeps(missing)
+	after, err := a.packages.Installed()
+	if err != nil {
+		return nil, errors.Join(runErr, err)
+	}
+	added := state.Added(coming, before, after)
+	if runErr != nil && a.ctx.Err() == nil {
+		fmt.Fprintf(a.stderr, "warning: %v; makepkg tries again, and pacman asks\n", runErr)
+	}
+	return added, a.ctx.Err()
+}
+
+// removeBuildDeps removes what installBuildDeps added, less what the user
+// installed explicitly in the meantime. The build is done either way, so an
+// error is only a warning.
+func (a *app) removeBuildDeps(added []string, r *system.Runner) {
+	if len(added) == 0 {
+		return
+	}
+	installed, err := a.packages.Installed()
+	if err == nil {
+		var explicit map[string]bool
+		if explicit, err = a.packages.Explicit(); err == nil {
+			added = slices.DeleteFunc(added, func(n string) bool { return !installed[n] || explicit[n] })
+			if len(added) == 0 {
+				return
+			}
+			err = r.RemoveBuildDeps(added)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(a.stderr, "warning: the build dependencies stay installed: %v\n", err)
+	}
 }
 
 type stagedPkg struct {

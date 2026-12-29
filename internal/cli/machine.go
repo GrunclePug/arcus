@@ -61,7 +61,14 @@ func (a *app) cmdMachine(args []string) (err error) {
 	}
 	defer lock.Close()
 	defer func() { a.record(err != nil) }()
-	if !o.yes && !a.confirm("Proceed?") {
+	var surprises []string
+	if slices.ContainsFunc(changes, func(c string) bool {
+		c = strings.TrimLeft(c, " ")
+		return strings.HasPrefix(c, "- ") || strings.HasPrefix(c, "(") // too large for a diff
+	}) {
+		surprises = []string{"removes lines or files, which can be your own"}
+	}
+	if !o.yes && !a.proceed(surprises) {
 		return errors.New("cancelled, nothing was changed")
 	}
 	if err := a.begin(); err != nil {
@@ -136,19 +143,29 @@ func (a *app) writeMachine(h *half, hash string) error {
 // "+ path" (new), "- path" (gone) and "~ path" with its line diff.
 func fileChanges(dir string, want map[string]string) ([]string, error) {
 	have := map[string]string{}
+	var links []string
 	err := filepath.WalkDir(dir, func(path string, d iofs.DirEntry, err error) error {
+		if path == dir && errors.Is(err, iofs.ErrNotExist) {
+			return nil // no module yet
+		}
 		if err != nil || d.IsDir() {
 			return err
 		}
 		data, err := os.ReadFile(path)
+		if d.Type() == iofs.ModeSymlink && errors.Is(err, iofs.ErrNotExist) {
+			data, err = []byte("a link to nothing"), nil
+		}
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(dir, path)
 		have[rel] = string(data)
+		if d.Type() == iofs.ModeSymlink {
+			links = append(links, rel)
+		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+	if err != nil {
 		return nil, err
 	}
 	var changes []string
@@ -170,6 +187,11 @@ func fileChanges(dir string, want map[string]string) ([]string, error) {
 	for _, path := range slices.Sorted(maps.Keys(have)) {
 		if _, ok := want[path]; !ok {
 			changes = append(changes, "- "+path)
+		}
+	}
+	for _, path := range links {
+		if _, ok := want[path]; ok && len(changes) > 0 {
+			changes = append(changes, "- "+path+" (as a link)")
 		}
 	}
 	return changes, nil

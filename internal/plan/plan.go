@@ -123,9 +123,17 @@ type Step struct {
 	// digest of its planned (host, mode, sha256) entries so root verifies the
 	// exact files shown at confirmation time.
 	Digests map[string]string `json:"digests,omitempty"`
+	// Along are the packages that come or go with Names: dependencies of an
+	// install or a build, or what a removal takes along. It is what the user is
+	// shown and not part of the hash. Installs and builds have it only in a plan
+	// that is made to be asked about.
+	Along []string `json:"-"`
+	// Look says what needs a look before a yes and doesn't show from the
+	// operation (see Surprises). It isn't part of the hash either.
+	Look []string `json:"-"`
 	// Sensitive are the paths that decide who can log in or use sudo among those
 	// that the layer steps of this half change or a new module has. It isn't part
-	// of the hash.
+	// of the hash either.
 	Sensitive []string `json:"-"`
 }
 
@@ -1664,8 +1672,8 @@ func packageRemovals(in Input, h Half, stage Stage, kinds ...string) []Step {
 		}
 		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return !gone[n] })
 		if len(s.Names) > 0 && len(along) > 0 {
-			s.Changes = append(s.Changes, "- with the dependencies nothing else needs: "+strings.Join(along, " "))
-			along = nil // once for the transaction
+			s.Changes = append(s.Changes, goingAlong+strings.Join(along, " "))
+			s.Along, along = along, nil // once for the transaction
 		}
 		if s.Op != RemoveLocal {
 			continue
@@ -1846,6 +1854,7 @@ func Conflicts(in Input, h Half, steps []Step) ([]Step, error) {
 }
 
 const (
+	goingAlong   = "- with the dependencies nothing else needs: "
 	neededBy     = "; needed by "
 	keptAsBackup = " (the file there is kept as a backup)"
 )
@@ -2160,6 +2169,14 @@ func provides(p system.Package, name string) bool {
 		n, _, _ := strings.Cut(prov, "=")
 		return n == name
 	})
+}
+
+// Meets reports whether one of pkgs is or provides what dep names, whatever the
+// version.
+func Meets(pkgs map[string]system.Package, dep string) bool {
+	name := depName(dep)
+	_, ok := pkgs[name]
+	return ok || len(providers(pkgs, name)) > 0
 }
 
 // providers returns the packages of pkgs that provide name, sorted.
@@ -2482,7 +2499,11 @@ func localInstalls(in Input, h Half) ([]Step, error) {
 			if h.Installed[pkg] && ownedLocal[pkg] && h.State.Built[pkg] == hash && !slices.Contains(in.Rebuild, pkg) {
 				continue
 			}
-			steps = append(steps, Step{Stage: LocalPackages, Op: InstallLocal, Module: name, Names: []string{pkg}, Recipe: hash})
+			s := Step{Stage: LocalPackages, Op: InstallLocal, Module: name, Names: []string{pkg}, Recipe: hash}
+			if h.Installed[pkg] && !ownedLocal[pkg] {
+				s.Look = []string{"replaces the installed " + pkg}
+			}
+			steps = append(steps, s)
 		}
 	}
 	return steps, nil
@@ -2702,38 +2723,45 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	if from < len(kept) {
 		p.on = []Step{{Stage: setup, Op: Restack, Module: kept[from], Names: target[from:], Changes: changes, Digests: restackDigests}}
 	}
-	sensitive, err := sensitiveChanges(h, target[:from], placed, changed, setup == SystemSetup)
+	look, sensitive, err := layersLook(h, target[:from], placed, changed, setup == SystemSetup)
 	if err != nil {
 		return p, err
 	}
 	// It is about all of these steps, so the first one says it.
 	if len(p.off) > 0 {
-		p.off[0].Sensitive = sensitive
+		p.off[0].Look, p.off[0].Sensitive = look, sensitive
 	} else if len(p.on) > 0 {
-		p.on[0].Sensitive = sensitive
+		p.on[0].Look, p.on[0].Sensitive = look, sensitive
 	}
 	return p, nil
 }
 
-// sensitiveChanges returns the sensitive ones of the paths that the layer steps
-// of one half change. stay are the layers that stay in place, placed names the
-// layer that each path gets its file from otherwise, and changed are the paths
-// that a module's change is about or that a new module has.
-func sensitiveChanges(h Half, stay []string, placed map[string]string, changed []string, system bool) ([]string, error) {
+// layersLook says whether the layer steps of one half need a look, and which of
+// the paths that they change are sensitive. They need one unless each of these
+// paths is new, with nothing there, or still holds exactly what arcus put there,
+// and so does the backup of each file that another layer covers.
+// stay are the layers that stay in place, placed names the layer that each path
+// gets its file from otherwise, and changed are the paths that a module's change
+// is about or that a new module has.
+func layersLook(h Half, stay []string, placed map[string]string, changed []string, system bool) (look, sensitive []string, err error) {
 	type deployed struct {
 		by string
 		e  layer.Entry
 	}
 	before := map[string]deployed{}
+	asLeft := true
 	for _, name := range h.State.Modules {
 		l, err := h.Layer.LoadLedger(name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if l == nil {
 			continue
 		}
 		for _, e := range l.Entries {
+			if was, ok := before[e.Host]; ok && !slices.Contains(stay, was.by) && !h.Layer.Deployed(was.e, e.Backup) {
+				asLeft = false
+			}
 			before[e.Host] = deployed{name, e}
 		}
 	}
@@ -2743,16 +2771,26 @@ func sensitiveChanges(h Half, stay []string, placed map[string]string, changed [
 		}
 	}
 	for host := range placed {
-		if was, ok := before[host]; !ok || !h.Layer.Deployed(was.e) {
+		if was, ok := before[host]; !ok || !h.Layer.Deployed(was.e, host) {
 			changed = append(changed, host) // new, or somebody changed or deleted it, or may have
 		}
+	}
+	slices.Sort(changed)
+	changed = slices.Compact(changed)
+	if !asLeft || slices.ContainsFunc(changed, func(host string) bool {
+		if was, ok := before[host]; ok {
+			return !h.Layer.Deployed(was.e, host)
+		}
+		_, err := os.Lstat(host)
+		return !errors.Is(err, iofs.ErrNotExist)
+	}) {
+		look = []string{"touches files that arcus didn't put there, that changed since or that you can't read"}
 	}
 	root, home := "", h.Layer.Target
 	if system {
 		root, home = home, ""
 	}
-	slices.Sort(changed)
-	return slices.DeleteFunc(slices.Compact(changed), func(host string) bool { return !decidesLogin(host, root, home) }), nil
+	return look, slices.DeleteFunc(changed, func(host string) bool { return !decidesLogin(host, root, home) }), nil
 }
 
 // Listed returns the packages that a desired module lists for this host,
@@ -2773,13 +2811,18 @@ func (in Input) Listed() map[string]bool {
 }
 
 // Installed is what the package manager reports about the installed packages.
+// Packages, only on Arch, makes the plan show what goes along with those to
+// remove.
 type Installed struct {
 	All, Explicit, Unrequired map[string]bool
+	Packages                  map[string]system.Package
 }
 
 // Clean makes listed and protected packages explicit and removes unlisted
 // unrequired packages. On Arch it also demotes unlisted explicit packages
-// that another package needs. APT keeps the manual marks of unlisted packages.
+// that another package needs, unless p.Packages shows that they would go along
+// with the others: then it removes them by name. APT keeps the manual marks of
+// unlisted packages.
 func Clean(in Input, p Installed) []Step {
 	keep := in.Listed()
 	arch := in.Supports(state.Pacman)
@@ -2795,11 +2838,37 @@ func Clean(in Input, p Installed) []Step {
 			deps = append(deps, n)
 		}
 	}
+	removal := Step{Op: RemoveUnlisted, Names: remove}
+	if p.Packages != nil && len(remove) > 0 {
+		// By then no unlisted package counts as explicitly installed.
+		packages := maps.Clone(p.Packages)
+		for _, n := range deps {
+			pkg := packages[n]
+			pkg.Explicit = false
+			packages[n] = pkg
+		}
+		gone := cascade(remove, packages, keep)
+		deps = slices.DeleteFunc(deps, func(n string) bool {
+			if gone[n] {
+				removal.Names = append(removal.Names, n)
+			}
+			return gone[n]
+		})
+		slices.Sort(removal.Names)
+		for _, n := range slices.Sorted(maps.Keys(gone)) {
+			if !slices.Contains(removal.Names, n) {
+				removal.Along = append(removal.Along, n)
+			}
+		}
+		if len(removal.Along) > 0 {
+			removal.Changes = []string{"- these dependencies: " + strings.Join(removal.Along, " ")}
+		}
+	}
 	var steps []Step
 	for _, s := range []Step{
 		{Op: MarkExplicit, Names: explicit},
 		{Op: MarkDeps, Names: deps},
-		{Op: RemoveUnlisted, Names: remove},
+		removal,
 	} {
 		if len(s.Names) > 0 {
 			if s.Op == RemoveUnlisted && !arch {

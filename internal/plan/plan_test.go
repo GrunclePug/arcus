@@ -507,8 +507,10 @@ func TestOwnBuilds(t *testing.T) {
 	h.Installed = set("waylock-arcus")
 	h.Explicit = set("waylock-arcus")
 	h.State.Built = map[string]string{"waylock-arcus": hash}
-	if steps, _ := System(in, h); !reflect.DeepEqual(steps, []Step{install}) {
-		t.Fatalf("stale unowned Built: %+v, want %+v", steps, []Step{install})
+	over := install
+	over.Look = []string{"replaces the installed waylock-arcus"}
+	if steps, _ := System(in, h); !reflect.DeepEqual(steps, []Step{over}) {
+		t.Fatalf("stale unowned Built: %+v, want %+v", steps, []Step{over})
 	}
 
 	// Installed, owned under Local, and built from this recipe: nothing to do,
@@ -1321,7 +1323,7 @@ func TestLocalCrossKindHandOver(t *testing.T) {
 		want := []Step{
 			{Stage: SystemTeardown, Op: MarkAdopted, Names: []string{"foo"}},
 			{Stage: Packages, Op: HandOver, Of: state.Pacman, Changes: []string{"foo: a, protected and kept, forgotten"}},
-			{Stage: LocalPackages, Op: InstallLocal, Module: "b", Names: []string{"foo"}, Recipe: hash},
+			{Stage: LocalPackages, Op: InstallLocal, Module: "b", Names: []string{"foo"}, Recipe: hash, Look: []string{"replaces the installed foo"}},
 		}
 		if !reflect.DeepEqual(steps, want) {
 			t.Fatalf("got  %+v\nwant %+v", steps, want)

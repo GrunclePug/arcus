@@ -12,6 +12,9 @@ type Packages interface {
 	// Check returns packages to keep as dependencies when releasing ownership.
 	Check(install, release []string) (kept []string, err error)
 	CheckRemove(names []string) error
+	// Coming returns everything that installing packages, and on APT hosts
+	// removing others with them, would install or upgrade now.
+	Coming(install, remove []string) ([]string, error)
 	Install(r *Runner, names []string) error
 	Remove(r *Runner, names []string) error
 	Mark(r *Runner, explicit bool, names []string) error
@@ -27,6 +30,7 @@ func (Pacman) Name() string { return "pacman" }
 // covers AUR packages and own builds.
 func (Pacman) Check(install, release []string) ([]string, error) { return nil, nil }
 func (Pacman) CheckRemove(names []string) error                  { return nil }
+func (Pacman) Coming(install, remove []string) ([]string, error) { return Coming(install) }
 
 func (Pacman) Installed() (map[string]bool, error)          { return Installed() }
 func (Pacman) Explicit() (map[string]bool, error)           { return Explicit() }

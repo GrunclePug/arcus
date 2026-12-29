@@ -240,7 +240,7 @@ func (a *app) cmdRm(args []string) error {
 		fmt.Fprintf(a.stdout, "Would delete %s.\n", m.Dir)
 		return nil
 	}
-	if !o.yes && !a.confirm(fmt.Sprintf("Delete %s?", m.Dir)) {
+	if !o.yes && !a.confirm(fmt.Sprintf("Delete %s?", m.Dir), false) {
 		return errors.New("cancelled, nothing was deleted")
 	}
 

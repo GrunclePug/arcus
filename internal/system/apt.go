@@ -351,6 +351,11 @@ func aptClosure(install, remove []string, options ...string) (map[string]string,
 	return aptSimulatedInstalls(out, native), aptSimulatedRemovals(out, native), nil
 }
 
+func (Apt) Coming(install, remove []string) ([]string, error) {
+	coming, _, err := aptClosure(install, remove)
+	return slices.Sorted(maps.Keys(coming)), err
+}
+
 // aptComing is aptClosure with release still installed, but without what only
 // release needs, such as what its own upgrade would bring.
 func aptComing(install, release []string) (map[string]string, map[string]bool, error) {

@@ -3,6 +3,7 @@ package plan
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,5 +91,38 @@ func TestReviewReasonsRoutineVsDestructiveAndSensitive(t *testing.T) {
 				t.Fatalf("ReviewReasons(%s) = %v, want substring %q", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSurprises(t *testing.T) {
+	in := Input{Modules: map[string]*module.Module{"m": {Name: "m"}}}
+	for _, tc := range []struct {
+		step Step
+		want string // "" if Enter may be a yes
+	}{
+		{Step{Op: Install, Names: []string{"vim"}}, ""},
+		{Step{Op: Remove, Names: []string{"vim"}}, "removes packages"},
+		{Step{Op: Remove, Kept: []string{"vim"}}, ""}, // only marks it
+		{Step{Op: RemoveLocal, Names: []string{"vim"}}, "removes packages"},
+		{Step{Op: RemoveUnlisted, Names: []string{"vim"}}, "removes packages"},
+		{Step{Op: RemoveConflicting, Names: []string{"vim"}}, "replaces packages"},
+		{Step{Op: InstallAppImage, Names: []string{"a"}}, ""},
+		{Step{Op: InstallAppImage, Names: []string{".ssh/authorized_keys"}}, touchesLogin},
+		{Step{Op: RemoveAppImage, Names: []string{"a"}}, "removes AppImages"},
+		{Step{Op: Enable, Names: []string{"a.service"}}, ""},
+		{Step{Op: Disable, Names: []string{"a.service"}}, "disables units"},
+		{Step{Op: Unwant, Names: []string{"a.service"}}, "removes links of units"},
+		{Step{Op: Leave, Names: []string{"video"}}, "takes you out of groups"},
+		{Step{Op: LayerOff, Module: "m"}, ""},
+		{Step{Op: LayerOff, Module: "gone"}, "removes the files of a module that no longer exists"},
+		{Step{Op: "new-op"}, "has a step that needs a look (new-op)"},
+	} {
+		var want []string
+		if tc.want != "" {
+			want = []string{tc.want}
+		}
+		if got := Surprises([]Step{tc.step}, in, "/home/u", "/"); !slices.Equal(got, want) {
+			t.Errorf("Surprises(%s %v) = %q, want %q", tc.step.Op, tc.step.Names, got, want)
+		}
 	}
 }
