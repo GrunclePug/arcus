@@ -75,8 +75,12 @@ func TestParseAptUnfinished(t *testing.T) {
 		"reinst-cfg (rcR)",
 		"unpacked (iU)",
 	}
-	if got := parseAptUnfinished(out, "amd64"); !slices.Equal(got, want) {
+	if got := parseAptUnfinished(out, "amd64", nil); !slices.Equal(got, want) {
 		t.Errorf("unfinished = %v, want %v", got, want)
+	}
+	listed := map[string]bool{"ok": true, "halfconf": true, "foreign": true}
+	if got := parseAptUnfinished(out, "amd64", listed); !slices.Equal(got, []string{"halfconf (iF)"}) {
+		t.Errorf("unfinished listed packages = %v", got)
 	}
 }
 

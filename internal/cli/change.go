@@ -306,6 +306,11 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 	if err != nil {
 		return err
 	}
+	if apt, ok := a.packages.(system.Apt); ok {
+		if err := checkAptReady(apt, in); err != nil {
+			return err
+		}
+	}
 	var notes []string
 	steps, err := a.plan(in, o.force, func(n string) { notes = append(notes, n) })
 	if err != nil {
@@ -1090,6 +1095,28 @@ func layersOff(steps []plan.Step, stack []string) []string {
 		}
 	}
 	return off
+}
+
+// Unfinished packages count as installed for ownership. Refuse to call a
+// desired one done, but still allow turning off the module that listed it.
+func checkAptReady(apt system.Apt, in plan.Input) error {
+	wanted := map[string]bool{}
+	for _, names := range in.Declares(state.Apt) {
+		for _, name := range names {
+			wanted[name] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	bad, err := apt.Unfinished(wanted)
+	if err != nil {
+		return fmt.Errorf("querying dpkg state: %w", err)
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("packages in an unfinished dpkg state: %s; %s", strings.Join(bad, ", "), dpkgRecovery(bad))
+	}
+	return nil
 }
 
 // missingHostPackagesNote returns a compact one-line note when a module lists

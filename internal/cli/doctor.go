@@ -357,7 +357,7 @@ func (a *app) doctorDanglingUnitLinks(r *report) {
 // doctorAptUnfinished reports packages left in an unfinished or reinst-required
 // dpkg state. It only reports; recovering dpkg is left to the user.
 func (a *app) doctorAptUnfinished(apt system.Apt, r *report) {
-	bad, err := apt.Unfinished()
+	bad, err := apt.Unfinished(nil)
 	if err != nil {
 		r.problem("querying dpkg state: %v", err)
 		return
@@ -366,15 +366,18 @@ func (a *app) doctorAptUnfinished(apt system.Apt, r *report) {
 		return
 	}
 	r.problem("packages in an unfinished dpkg state: %s", strings.Join(bad, ", "))
+	fmt.Fprintln(r.w, "    →", dpkgRecovery(bad))
+}
+
+func dpkgRecovery(bad []string) string {
 	needsFixBroken := slices.ContainsFunc(bad, func(s string) bool {
 		_, st, ok := strings.Cut(s, "(")
 		return ok && (strings.ContainsRune(st, 'H') || strings.ContainsRune(st, 'R'))
 	})
 	if needsFixBroken {
-		fmt.Fprintln(r.w, "    → run 'sudo dpkg --configure -a' and 'sudo apt-get install --fix-broken'")
-	} else {
-		fmt.Fprintln(r.w, "    → run 'sudo dpkg --configure -a'")
+		return "run 'sudo dpkg --configure -a' and 'sudo apt-get install --fix-broken'"
 	}
+	return "run 'sudo dpkg --configure -a'"
 }
 
 // doctorMachineModule compares the machine module with what 'arcus machine'

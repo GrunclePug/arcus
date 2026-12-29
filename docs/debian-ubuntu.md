@@ -41,4 +41,4 @@ Shared modules listing both sets stay quiet. For modules that list packages only
 * **Turning a module off** uses `apt-get remove --no-auto-remove`, which leaves package configuration files, and any transitive dependencies until `arcus clean`. Packages another installed package still needs stay installed and are marked automatic.
 * **`arcus clean`** marks listed and protected packages as manual and removes autoremovable unlisted dependencies in one pass. It keeps unlisted manual packages.
 * **Protected packages**: `apt`, `dpkg`, `sudo`, `sudo-rs` and `systemd` by default. Add the ones you always want to keep to `protected` in [`config.toml`](configuration.md#configtoml).
-* **`arcus doctor`** also reports packages left in an unfinished dpkg state.
+* **Unfinished packages**: if a selected module lists a package that dpkg has left unfinished, `arcus plan` and `arcus apply` stop and name it. Follow the recovery instructions and retry. You can still turn off the module to remove the package. `arcus doctor` reports unfinished packages even when no module lists them.
