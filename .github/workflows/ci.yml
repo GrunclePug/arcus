@@ -63,10 +63,16 @@ jobs:
       - name: Tag matches VERSION
         run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^VERSION = //p' config.mk)"
       - run: make release
+      # "arcus update" installs the release marked as the latest. By default, that
+      # is the one published last, also if a newer tag's job ended before it.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "$GITHUB_REF_NAME" --verify-tag
-          --title "arcus ${GITHUB_REF_NAME#v}" --generate-notes
-          bin/arcus bin/arcus-install bin/sha256sums.txt
+        run: |
+          set -o pipefail
+          newest=$(git ls-remote --tags --refs --sort=-v:refname origin 'v*' | sed -n '1s|.*/||p')
+          latest=false
+          if [ "$GITHUB_REF_NAME" = "$newest" ]; then latest=true; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest="$latest" \
+            --title "arcus ${GITHUB_REF_NAME#v}" --generate-notes \
+            bin/arcus bin/arcus-install bin/sha256sums.txt
