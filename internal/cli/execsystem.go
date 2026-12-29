@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -121,15 +120,10 @@ func (a *app) execSystem(args []string) error {
 		if err != nil {
 			return err
 		}
-		ctx, stop := context.WithCancel(a.ctx)
-		defer stop()
-		r := &report{w: a.stdout, ctx: ctx}
-		r.beforeRepair = func() {
-			if err := h.saveOwner(); err != nil {
-				r.failed(err)
-				stop()
-			}
+		if err := h.saveOwner(); err != nil {
+			return err
 		}
+		r := &report{w: a.stdout, ctx: a.ctx}
 		fmt.Fprintln(a.stdout, "System half:")
 		a.doctorHalf(h, st, true, r)
 		return r.err()

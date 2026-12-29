@@ -6,9 +6,9 @@ arcus keeps its state as readable JSON, in `~/.local/state/arcus` for your user 
 
 A machine has one system half, and arcus plans it from the host file in your home. Planned from another home, such as a temporary `HOME` in a script, every module that home doesn't have on would look turned off. So `/var/lib/arcus/state.json` records the account and the directories it is managed from: the home, `~/.config/arcus` and `~/.local/state/arcus`, or where the [XDG variables](configuration.md#directories) put them. From any other, arcus refuses to change the system or its AUR packages, also with `-y` and `-f`, and the root side checks it again. Dry runs still work, and those that show a plan for the host file (`plan`, and `-n` with `on`, `off`, `apply`, `rebuild` and `rollback`) say that a real run would be refused.
 
-The first root step records it. Until then, on a machine set up with an older arcus, an account that has a config or a host file in the usual place of its home, by its passwd entry, can't use another one. A home that is renamed in the passwd entry too is followed.
+The first root step records it. Until then, on a machine set up with an older arcus, an account that has a config or a host file in the usual place of its home, by its passwd entry, can't use another one. If yours are both elsewhere, `arcus claim` records it at once.
 
-To manage the system from another account or home from now on, set that one up and run `arcus claim` there. It shows what changes and always asks, so there is no `-y`. Then look at `arcus plan`: the next `apply` turns off what the new host file doesn't have on.
+To manage the system from another account or home from now on, also one you renamed, set that one up and run `arcus claim` there. It shows what changes and always asks, so there is no `-y`. Then look at `arcus plan`: the next `apply` turns off what the new host file doesn't have on.
 
 ## The history
 

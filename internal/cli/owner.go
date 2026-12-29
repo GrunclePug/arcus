@@ -76,9 +76,6 @@ func (a *app) allowedOwner(st *state.State) (state.Owner, error) {
 		}
 		return owner, nil
 	}
-	if homeMoved(run, owner) {
-		return run, nil
-	}
 	return run, fmt.Errorf("the system state in %s belongs to another account or home: %s; run arcus as that account with its own HOME and XDG directories, or, to manage this system from here from now on, run 'arcus claim' first",
 		a.paths.SystemState, strings.Join(wrong, ", "))
 }
@@ -100,26 +97,6 @@ func ownerDiff(run, want state.Owner) []string {
 		}
 	}
 	return diff
-}
-
-// homeMoved reports whether run is owner after its home was renamed: the old
-// one is gone, and the passwd entry has the new one.
-func homeMoved(run, owner state.Owner) bool {
-	if run.UID != owner.UID || !filepath.IsAbs(owner.Home) || exists(owner.Home) {
-		return false
-	}
-	home, err := system.Home(run.UID)
-	if err != nil || !filepath.IsAbs(home) {
-		return false
-	}
-	move := func(dir string) string {
-		if rel, ok := strings.CutPrefix(dir, owner.Home+"/"); ok {
-			return filepath.Join(home, rel)
-		}
-		return dir
-	}
-	owner = state.Owner{UID: owner.UID, Home: home, Config: move(owner.Config), State: move(owner.State)}
-	return len(ownerDiff(run, owner)) == 0
 }
 
 // sameDir takes a relative path, which only a damaged record has, for no
@@ -152,7 +129,7 @@ func (a *app) checkRootOwner(h *half) error {
 		return err
 	}
 	owner, err := a.allowedOwner(st)
-	if err == nil && (st.Owner == nil || *st.Owner != owner) {
+	if err == nil && st.Owner == nil {
 		h.owner = &owner
 	}
 	return err
@@ -187,8 +164,11 @@ func (a *app) cmdClaim(args []string) (err error) {
 	if owner, err := a.systemOwner(st); err != nil {
 		diff = []string{"no owner is recorded, and it can't be told: " + err.Error()}
 	} else if diff = ownerDiff(a.runOwner(), owner); len(diff) == 0 {
-		fmt.Fprintf(a.stdout, "The system state in %s already belongs to this account and home.\n", a.paths.SystemState)
-		return nil
+		if st.Owner != nil {
+			fmt.Fprintf(a.stdout, "The system state in %s already belongs to this account and home.\n", a.paths.SystemState)
+			return nil
+		}
+		diff = []string{"no owner is recorded yet"}
 	}
 	fmt.Fprintf(a.stdout, "root  manage the system state in %s from here:\n", a.paths.SystemState)
 	for _, d := range diff {

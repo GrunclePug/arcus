@@ -344,10 +344,10 @@ func TestDoctorStopsWithoutAnOwner(t *testing.T) {
 	must(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
 
-	if err := e.app("").sudo(e.rootDirs("doctor")); err == nil {
-		t.Error("doctor without a recorded owner succeeded")
+	if err := e.app("").sudo(e.rootDirs("doctor")); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Errorf("doctor without a recorded owner: %v", err)
 	}
-	if out := e.out.String(); !strings.Contains(out, "permission denied") || strings.Contains(out, "fixed:") {
+	if out := e.out.String(); strings.Contains(out, "fixed:") {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -381,42 +381,28 @@ func TestSetupsWithoutARecordedOwnerKeepWorking(t *testing.T) {
 	}
 }
 
-// A home that was renamed, in the passwd entry too, is still the same one. So
-// is one that a link leads to.
+// A home that was renamed needs a claim, as it may as well be another one. One
+// that a link still leads to is the same.
 func TestRenamedHome(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		link  bool // the old home is a link to the new one
-		slash string
-	}{
-		{"renamed", false, ""},
-		{"renamed, with a slash", false, "/"},
-		{"with a link", true, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, link := range []bool{false, true} {
+		t.Run("link="+strconv.FormatBool(link), func(t *testing.T) {
 			e := newEnv(t)
 			e.module("sys", "[packages]\npacman = [\"foot\"]\n", nil)
 			must(t, e.run("on", "-y", "sys"))
 			old := e.home
 			e.home = filepath.Join(e.root, "home", "new")
 			must(t, os.Rename(old, e.home))
-			t.Setenv("HOME", e.home+tc.slash)
+			t.Setenv("HOME", e.home)
+			e.sys.SetHome(e.home)
 			e.module("more", "[packages]\npacman = [\"nano\"]\n", nil)
-			want := e.home
-			if tc.link {
+			if link {
 				must(t, os.Symlink(e.home, old))
-				want = old
 			} else {
-				e.refused("on", "-y", "more") // only HOME says so
-				e.sys.SetHome("new")
 				e.refused("on", "-y", "more")
+				must(t, e.app("y\n").run([]string{"claim"}))
 			}
-			e.sys.SetHome(e.home + tc.slash)
 			must(t, e.run("on", "-y", "more"))
 			contains(t, e.sys.Packages(), "foot", "nano")
-			if got := e.state(true).Owner.Home; got != want {
-				t.Errorf("home = %s, want %s", got, want)
-			}
 		})
 	}
 }
@@ -445,6 +431,12 @@ func TestClaim(t *testing.T) {
 	must(t, e.run("on", "-y", "wl-base"))
 	oldHome, owner := e.home, *e.state(true).Owner
 
+	// Without a recorded owner, a claim from the right home records it.
+	e.forgetOwner()
+	must(t, e.app("y\n").run([]string{"claim"}))
+	if got := e.state(true).Owner; got == nil || *got != owner {
+		t.Errorf("owner = %+v, want %+v", got, owner)
+	}
 	must(t, e.run("claim"))
 	if !strings.Contains(e.out.String(), "already belongs") {
 		t.Errorf("claim from the owner's home:\n%s", e.out.String())
