@@ -128,9 +128,17 @@ func TestDetectPackagesFallback(t *testing.T) {
 
 func TestAptChangeFrontend(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/bin/sh\nprintf '%s|%s\\n%s\\n' \"$DEBIAN_FRONTEND\" \"$UCF_FORCE_CONFFOLD\" \"$*\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "apt-get"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	for name, script := range map[string]string{
+		"dpkg": "echo amd64",
+		"apt-get": `case "$*" in
+  "-s "*" install -- replaced:native") echo 'Inst substitute (1)'; exit 0 ;;
+  "-s "*) echo 'Inst pkg [1] (1:2+b1 Debian:13/stable [amd64]) []'; exit 0 ;;
+esac
+printf '%s|%s\n%s\n' "$DEBIAN_FRONTEND" "$UCF_FORCE_CONFFOLD" "$*"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("DEBIAN_FRONTEND", "readline")
@@ -157,6 +165,15 @@ func TestAptChangeFrontend(t *testing.T) {
 		if frontend != tc.frontend || ucf != tc.ucf || strings.Contains(args, " -y ") != tc.yes || hasConfold != tc.wantConfold {
 			t.Errorf("NoConfirm=%v NonInteractive=%v: frontend=%q ucf=%q args=%q", tc.yes, tc.nonInteractive, frontend, ucf, args)
 		}
+		if !strings.HasSuffix(args, " install -- pkg:native=1:2+b1\n") {
+			t.Errorf("args = %q, want the version from the simulation", args)
+		}
+	}
+
+	var out strings.Builder
+	err := (Apt{}).Install(&Runner{Stdout: &out}, []string{"replaced"})
+	if err == nil || !strings.Contains(err.Error(), "would not install replaced") || out.Len() > 0 {
+		t.Errorf("requested package that is virtual by now: %v, ran %q", err, out.String())
 	}
 }
 
@@ -308,7 +325,7 @@ exit "$APT_TEST_EXIT"`,
 	// requested one and those marked manual before don't.
 	want := "apt-get -o APT::Cmd::Pattern-Only=true -o APT::Get::AutomaticRemove::Kernels=false -y" +
 		" --no-auto-remove --no-purge -o APT::Get::CallResolver=false -o APT::Get::Mark-Auto=false -o APT::Get::Only-Upgrade=false" +
-		" install -- dependency:native incoming:native libraries:native missing:native tool:native outgoing:native-\n" +
+		" install -- incoming:native=1 dependency:native=1 libraries:native=2 missing:native=1 tool:native=2 outgoing:native-\n" +
 		"apt-mark -o APT::Cmd::Pattern-Only=true auto -- dependency:native libraries:native\n"
 	for _, exit := range []string{"0", "100"} {
 		t.Setenv("APT_TEST_EXIT", exit)

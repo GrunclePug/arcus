@@ -362,7 +362,7 @@ func TestAptSwapsProviders(t *testing.T) {
 				t.Errorf("installed = %v, want %v", got, want)
 			}
 			changes := e.aptChanges()[before:]
-			if len(changes) != 1 || !strings.HasSuffix(changes[0], " install -- gawk:native mawk:native- tool:native-") {
+			if len(changes) != 1 || !strings.HasSuffix(changes[0], " install -- gawk:native=1 mawk:native- tool:native-") {
 				t.Errorf("transactions = %q, want one", changes)
 			}
 			owned := e.state(true).Owned[state.Apt]

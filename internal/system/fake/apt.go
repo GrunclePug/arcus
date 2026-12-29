@@ -110,6 +110,7 @@ case $op in
     leaving=
     arriving=
     for p in "$@"; do
+      p=${p%%=*}
       case $op:$p in
         install:*-) p=${p%-}; leaving="$leaving ${p%:native}" ;;
         install:*) arriving="$arriving ${p%:native}" ;;
@@ -135,6 +136,7 @@ case $op in
       done
     fi
     for p in "$@"; do
+      p=${p%%=*}
       if [ "$simulate" = 1 ]; then
         case $op:$p in
           install:*-) p=${p%-}; printf 'Remv %s [1]\n' "${p%:native}" ;;

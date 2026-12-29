@@ -406,6 +406,38 @@ test "$(status arcus-extra)" = "ii "
 test "$(status arcus-base)" = "ii "
 apt-mark showauto | grep -Fx arcus-base
 echo "PASS: a package that only its own upgrade needs went, and one that a recommended package needs stayed"
+
+# arcus-next leaves the package lists right before the first apt-get that changes
+# anything, and arcus-other provides its name: nothing changes, neither when it
+# replaces arcus-new nor when it only comes along.
+deb arcus-next 1
+deb arcus-other 1 'Provides: arcus-next'
+cp "$deb_work/Packages" "$deb_work/Packages.full"
+mv /usr/bin/apt-get /usr/bin/apt-get.real
+cat > /usr/bin/apt-get <<EOF
+#!/bin/sh
+case " \$* " in
+	*" -s "* | *" update "*) ;;
+	*)
+		sed -i '/^Package: arcus-next\$/,/^\$/d' "$deb_work/Packages"
+		apt-get.real update -qq ;;
+esac
+exec apt-get.real "\$@"
+EOF
+chmod 755 /usr/bin/apt-get
+for packages in '"arcus-next"' '"arcus-new", "arcus-next"'; do
+	cp "$deb_work/Packages.full" "$deb_work/Packages"
+	apt-get update -qq
+	printf '[packages]\napt = [%s]\n' "$packages" > "$modules/provider/module.toml"
+	if arcus apply -y; then
+		echo "expected APT to refuse a package that left the lists" >&2
+		exit 1
+	fi
+	test "$(status arcus-new)" = "ii "
+	test "$(status arcus-other 2>/dev/null || :)" != "ii "
+done
+mv /usr/bin/apt-get.real /usr/bin/apt-get
+echo "PASS: a listed package that turned virtual right before the run changed nothing"
 GUEST
 	rm -f "$work/cid"
 done

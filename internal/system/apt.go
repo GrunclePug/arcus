@@ -253,14 +253,18 @@ func aptSimulatedRemovals(out, native string) map[string]bool {
 	return packages
 }
 
-func aptSimulatedInstalls(out, native string) map[string]bool {
-	packages := map[string]bool{}
+// aptSimulatedInstalls returns the version of each package that comes, from
+// lines such as "Inst name [old version] (version origin [arch])".
+func aptSimulatedInstalls(out, native string) map[string]string {
+	versions := map[string]string{}
 	for line := range strings.Lines(out) {
-		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "Inst" {
-			packages[aptQueryName(fields[1], native)] = true
+		if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "Inst" {
+			_, rest, _ := strings.Cut(line, " (")
+			version, _, _ := strings.Cut(strings.TrimRight(rest, ")\n"), " ")
+			versions[aptQueryName(fields[1], native)] = version
 		}
 	}
-	return packages
+	return versions
 }
 
 const (
@@ -294,17 +298,18 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 	}
 	var kept []string
 	if len(release) > 0 {
-		closure, removed, err := aptComing(install, release)
+		coming, removed, err := aptComing(install, release)
 		if err == nil {
 			// The whole closure, because recommended packages come along too.
+			closure := slices.Sorted(maps.Keys(coming))
 			kept, err = aptKept(release, aptWithout(closure, release), func(remove []string) error {
 				return checkInstall(install, closure, remove)
 			})
 		}
 		if remove := aptWithout(release, kept); err == nil && len(remove) > 0 {
 			// Again as Exchange does it, without what only these needed.
-			if closure, removed, err = aptClosure(install, remove); err == nil {
-				err = checkInstall(install, closure, remove)
+			if coming, removed, err = aptClosure(install, remove); err == nil {
+				err = checkInstall(install, slices.Sorted(maps.Keys(coming)), remove)
 			}
 		}
 		if err != nil {
@@ -327,8 +332,9 @@ func (a Apt) Check(install, release []string) ([]string, error) {
 }
 
 // aptClosure returns the packages that APT installs or upgrades for install
-// when remove goes, themselves included, and all that it would remove.
-func aptClosure(install, remove []string, options ...string) ([]string, map[string]bool, error) {
+// when remove goes, themselves included, with their versions, and all that it
+// would remove.
+func aptClosure(install, remove []string, options ...string) (map[string]string, map[string]bool, error) {
 	op := slices.Concat([]string{"--no-auto-remove", "--no-purge"}, options, aptInstall)
 	out, err := aptSimulate(op, aptExchangeNames(install, remove))
 	if err != nil {
@@ -338,12 +344,12 @@ func aptClosure(install, remove []string, options ...string) ([]string, map[stri
 	if err != nil {
 		return nil, nil, err
 	}
-	return slices.Sorted(maps.Keys(aptSimulatedInstalls(out, native))), aptSimulatedRemovals(out, native), nil
+	return aptSimulatedInstalls(out, native), aptSimulatedRemovals(out, native), nil
 }
 
 // aptComing is aptClosure with release still installed, but without what only
 // release needs, such as what its own upgrade would bring.
-func aptComing(install, release []string) ([]string, map[string]bool, error) {
+func aptComing(install, release []string) (map[string]string, map[string]bool, error) {
 	marks, cleanup, err := aptReleasedMarks(release)
 	if err != nil {
 		return nil, nil, err
@@ -383,7 +389,7 @@ func checkInstall(install, closure, remove []string) error {
 	}
 	installed := aptSimulatedInstalls(out, native)
 	for _, name := range install {
-		if !installed[aptQueryName(name, native)] {
+		if installed[aptQueryName(name, native)] == "" {
 			skipped = append(skipped, name)
 		}
 	}
@@ -437,7 +443,33 @@ var (
 )
 
 func (Apt) Install(r *Runner, names []string) error {
-	return aptChange(r, aptInstallOnly, aptNames(names))
+	versions, _, err := aptClosure(names, nil)
+	if err != nil {
+		return err
+	}
+	pinned, err := aptPinned(names, versions)
+	if err != nil {
+		return err
+	}
+	return aptChange(r, aptInstallOnly, pinned)
+}
+
+// aptPinned names the packages with the versions that a simulation has just
+// shown. If the package lists change before the run, APT then refuses, where it
+// would install another package for a name that has become virtual.
+func aptPinned(names []string, versions map[string]string) ([]string, error) {
+	pinned := aptNames(names)
+	var missing []string
+	for i, name := range names {
+		if versions[name] == "" {
+			missing = append(missing, name)
+		}
+		pinned[i] += "=" + versions[name]
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("APT would not install %s", strings.Join(missing, " "))
+	}
+	return pinned, nil
 }
 
 // aptWithout returns the names that aren't in drop.
@@ -458,26 +490,27 @@ func aptExchangeNames(install, remove []string) []string {
 // needs a provider they replace never goes without one. It names every
 // package that changes, and APT does exactly that or refuses.
 func (a Apt) Exchange(r *Runner, install, remove []string) error {
-	closure, _, err := aptClosure(install, remove)
+	versions, _, err := aptClosure(install, remove)
 	if err != nil {
 		return err
 	}
-	// The package lists may have changed since the check.
-	if missing := aptWithout(install, closure); len(missing) > 0 {
-		return fmt.Errorf("APT would not install %s", strings.Join(missing, " "))
+	deps := aptWithout(slices.Sorted(maps.Keys(versions)), install)
+	pinned, err := aptPinned(slices.Concat(install, deps), versions)
+	if err != nil {
+		return err
 	}
 	manual, err := a.Explicit()
 	if err != nil {
 		return err
 	}
-	runErr := aptChange(r, aptExchange, aptExchangeNames(closure, remove))
+	runErr := aptChange(r, aptExchange, append(pinned, aptExchangeNames(nil, remove)...))
 	// Being named marked the dependencies manual, also if APT failed halfway.
 	// Mark-Auto=true would drop the new packages that nothing needs instead.
 	installed, err := a.Installed()
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
-	auto := slices.DeleteFunc(aptWithout(closure, install), func(n string) bool { return !installed[n] || manual[n] })
+	auto := slices.DeleteFunc(deps, func(n string) bool { return !installed[n] || manual[n] })
 	if len(auto) == 0 {
 		return runErr
 	}

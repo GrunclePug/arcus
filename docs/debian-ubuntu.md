@@ -33,7 +33,7 @@ Shared modules listing both sets stay quiet. For modules that list packages only
 ## How arcus uses APT
 
 * **Names**: list concrete native or architecture-independent package names in `apt`.
-* **Package lists**: arcus never runs `apt update`, so refresh them yourself before installing new packages.
+* **Package lists**: arcus never runs `apt update`, so refresh them yourself before installing new packages. If they change during a run, and a listed package is gone or has another version than arcus has just seen, APT refuses and no package changes. Run the command again then. arcus names versions for this, so if two repositories have different builds of the same version, APT takes the one listed first, whatever their priorities.
 * **Installing**: APT installs Recommends according to the system's settings, and arcus marks packages it installs or takes over as manual.
 * **Conflicts**: installing a package that conflicts with an installed one outside the same plan is refused when planning, before anything changes. On Arch, the unowned package would be removed.
 * **Replacing a package**: a plan that both installs and removes packages does it in one APT transaction, so one provider can replace another that an installed package needs, such as `mawk` by `gawk`, or one mail server by another. It removes nothing that the plan doesn't show. Dependencies are installed without being listed, also one that another package needs instead of the outgoing one.
