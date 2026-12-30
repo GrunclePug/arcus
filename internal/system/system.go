@@ -745,6 +745,11 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			continue
 		}
 		unitPath, st, err := unitFile(root, dirs, targetBase)
+		// Only root can reach the file. With an alias through the unit's link
+		// the plan still stops here, before "arcus off" changes anything.
+		if !inTree && errors.Is(err, iofs.ErrPermission) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

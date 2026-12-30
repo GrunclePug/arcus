@@ -491,6 +491,9 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	// directory must not abort inventory with EACCES.
 	privDir := filepath.Join(root, "root/private")
 	writeTestFile(t, filepath.Join(privDir, "nested/ext.service"), "[Unit]\n", 0o644)
+	for _, dir := range []string{privDir, filepath.Join(root, "opt/other")} {
+		writeTestFile(t, filepath.Join(dir, "linked.service"), "[Install]\nAlias=direct.service other.service\n", 0o644)
+	}
 	if err := os.Chmod(privDir, 0o000); err != nil {
 		t.Fatal(err)
 	}
@@ -506,9 +509,15 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 		t.Errorf("DisableClosure = %+v, %v", imp, err)
 	}
 
+	// A direct alias of a unit whose file is in such a directory must not abort
+	// inventory either, even if the alias itself leads to a file that can be read.
+	makeTestLink(t, "/root/private/linked.service", filepath.Join(etcSys, "linked.service"))
+	makeTestLink(t, "/root/private/linked.service", filepath.Join(etcSys, "direct.service"))
+	makeTestLink(t, "/opt/other/linked.service", filepath.Join(etcSys, "other.service"))
+
 	got, err := EnabledUnits(root, dirs)
 	if err != nil {
-		t.Fatalf("0600 units must not fail inventory: %v", err)
+		t.Fatalf("EnabledUnits: %v", err)
 	}
 	if want := []string{"secret.service"}; !slices.Equal(keys(got), want) {
 		t.Errorf("got %v, want %v", keys(got), want)
