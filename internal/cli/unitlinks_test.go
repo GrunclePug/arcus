@@ -243,6 +243,25 @@ func TestUnitLinksThatStay(t *testing.T) {
 	})
 }
 
+// systemctl can point the alias directly at the external file or at the
+// unit's link in /etc. In both cases the next plan should be empty, and
+// turning the module off should disable the unit.
+func TestLinkedAliasOnlyUnit(t *testing.T) {
+	e := newEnv(t)
+	e.sys.RealSystemctl()
+	e.writeUnit("opt/ext", "ext.service", service+"Alias=ext-alias.service\n")
+	dir := filepath.Join(e.root, "etc/systemd/system")
+	must(t, os.MkdirAll(dir, 0o755))
+	must(t, os.Symlink("/opt/ext/ext.service", filepath.Join(dir, "ext.service")))
+	e.module("a", unitList("system", "ext.service"), nil)
+
+	must(t, e.run("on", "-y", "a"))
+	e.hasLinks(false, "ext.service", "ext-alias.service")
+	e.nothingToDo()
+	must(t, e.run("off", "-y", "a"))
+	e.hasLinks(false)
+}
+
 // An alias that leads to another unit by now isn't the old file's.
 func TestUnitLinkToAnotherUnitStays(t *testing.T) {
 	e := newEnv(t)

@@ -724,11 +724,8 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 		return nil, err
 	}
 
-	// Pass 2: top-level non-template alias symlinks in dirs[0]. Resolving the
-	// first-hop parent directory inside root accepts merged-/usr targets
-	// (/lib/systemd/system) and alias-only linked units
-	// (alias.service -> /etc/systemd/system/real.service -> /opt/real.service)
-	// while ignoring external linked unit fragments (/opt/ext/custom.conf).
+	// Pass 2: top-level non-template alias symlinks in dirs[0]. Resolve the
+	// first-hop parent inside root to recognize merged-/usr targets too.
 	dirSet := unitDirSet(root, dirs)
 	dir0Rel := toRelInRoot(root, dir0)
 	for _, e := range entries {
@@ -736,22 +733,42 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			continue
 		}
 		linkName := e.Name()
-		targetBase, inTree, ok, err := topLinkFirstHop(root, dir0Rel, filepath.Join(dir0, linkName), dirSet)
+		linkPath := filepath.Join(dir0, linkName)
+		targetBase, inTree, ok, err := topLinkFirstHop(root, dir0Rel, linkPath, dirSet)
 		if err != nil {
 			return nil, err
 		}
-		if !ok || !inTree || targetBase == "" || targetBase == "." || targetBase == ".." || targetBase == "/" || targetBase == linkName || IsTemplate(targetBase) {
+		if !ok || targetBase == "" || targetBase == "." || targetBase == ".." || targetBase == "/" || targetBase == linkName || IsTemplate(targetBase) {
 			continue
 		}
 		if enabled[targetBase] {
 			continue
 		}
 		unitPath, st, err := unitFile(root, dirs, targetBase)
+		// Only root can reach the file. With an alias through the unit's link
+		// the plan still stops here, before "arcus off" changes anything.
+		if !inTree && errors.Is(err, iofs.ErrPermission) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if st != unitFound {
 			continue
+		}
+		// systemd 255 points an alias straight at the external file of a
+		// linked unit. A matching basename alone could be another unit.
+		if !inTree {
+			target, _, devNull, err := resolveInRoot(root, linkPath)
+			if devNull || isBrokenLink(err) || errors.Is(err, iofs.ErrPermission) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if target != unitPath {
+				continue
+			}
 		}
 		inst, err := readInstall(unitPath, "", false)
 		if err != nil {
