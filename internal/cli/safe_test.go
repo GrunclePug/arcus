@@ -115,6 +115,10 @@ func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 				must(e.t, os.Chmod(dir, 0))
 				e.t.Cleanup(func() { os.Chmod(dir, 0o755) })
 			}},
+		{"an own build of what a new package brings along", map[string]string{"app/module.toml": ""},
+			map[string]string{"app/module.toml": "[packages]\npacman = [\"foo\"]\nlocal = [\"lib\"]\n", "app/pkg/lib/PKGBUILD": "pkgname=lib\npkgver=1\npkgrel=1\n"},
+			[]string{"app"}, "replaces lib from the repositories",
+			func(e *env) { e.sys.SetMeta("foo depends lib") }, nil},
 		{"an AppImage in place of the keys", map[string]string{"app/module.toml": ""},
 			map[string]string{"app/module.toml": "[appimages.app]\nurl = \"https://x.org/app\"\nsha256 = \"" + strings.Repeat("0", 64) + "\"\npath = \".ssh/authorized_keys\"\n"},
 			[]string{"app"}, ".ssh/authorized_keys", nil, nil},

@@ -918,7 +918,7 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	}
 	var repo, release []string
 	var removal *plan.Step
-	var local []plan.Step
+	var local []*plan.Step
 	for i := range steps {
 		s := &steps[i]
 		switch s.Op {
@@ -927,7 +927,7 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 		case plan.Remove:
 			removal, release = s, s.Names
 		case plan.InstallLocal:
-			local = append(local, *s)
+			local = append(local, s)
 		}
 	}
 	kept, err := a.packages.Check(repo, release)
@@ -978,7 +978,10 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 	}
 	for _, s := range local {
 		pkg := s.Names[0]
-		info, ok, err := a.localInfo(s)
+		if _, ok := sit.Incoming[pkg]; ok && !sit.Installed[pkg] { // one from the repositories comes first
+			s.Look = []string{"replaces " + pkg + " from the repositories"}
+		}
+		info, ok, err := a.localInfo(*s)
 		if err != nil {
 			return sit, nil, err
 		}
