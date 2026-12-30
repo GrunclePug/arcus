@@ -24,7 +24,18 @@ func TestSensitivePath(t *testing.T) {
 		{"/etc/ssh/sshd_config", "/", "/home/u", true},
 		{"/etc/ssh/sshd_config.d/99-hardening.conf", "/", "/home/u", true},
 		{"/home/u/.ssh/authorized_keys", "/", "/home/u", true},
+		{"/home/u/.ssh/authorized_keys2", "/", "/home/u", true},
 		{"/tmp/root/etc/sudoers.d/arcus", "/tmp/root", "/tmp/home", true},
+		{"/etc/security/access.conf", "/", "/home/u", true},
+		{"/etc/security/access.d/10-ssh.conf", "/", "/home/u", true},
+		{"/etc/security/time.conf", "/", "/home/u", true},
+		{"/etc/nsswitch.conf", "/", "/home/u", true},
+		{"/etc/shells", "/", "/home/u", true},
+		{"/etc/security/limits.conf", "/", "/home/u", false},
+		{"/etc/security/limits.d/10-audio.conf", "/", "/home/u", false},
+		{"/etc/security/faillock.conf", "/", "/home/u", false},
+		{"/etc/polkit-1/rules.d/10-mount.rules", "/", "/home/u", false},
+		{"/etc/login.defs", "/", "/home/u", false},
 		{"/etc/systemd/system/demo.service", "/", "/home/u", false},
 		{"/home/u/.bashrc", "/", "/home/u", false},
 		{"/home/u/.ssh/config", "/", "/home/u", false},
@@ -116,6 +127,8 @@ func TestSurprises(t *testing.T) {
 		{Step{Op: LayerOff, Module: "m"}, ""},
 		{Step{Op: LayerOff, Module: "gone"}, "removes the files of a module that no longer exists"},
 		{Step{Op: "new-op"}, "has a step that needs a look (new-op)"},
+		{Step{Op: InstallLocal, Names: []string{"tool"}, Look: []string{"replaces the installed tool"}}, "replaces the installed tool"},
+		{Step{Op: Restack, Sensitive: []string{"/etc/shells"}}, touchesLogin},
 	} {
 		var want []string
 		if tc.want != "" {
@@ -123,6 +136,9 @@ func TestSurprises(t *testing.T) {
 		}
 		if got := Surprises([]Step{tc.step}, in, "/home/u", "/"); !slices.Equal(got, want) {
 			t.Errorf("Surprises(%s %v) = %q, want %q", tc.step.Op, tc.step.Names, got, want)
+		}
+		if tc.want != "" && len(ReviewReasons([]Step{tc.step}, in, "/home/u", "/")) == 0 {
+			t.Errorf("Enter is a no for %s %v, but an unattended run does it", tc.step.Op, tc.step.Names)
 		}
 	}
 }

@@ -12,8 +12,9 @@ import (
 	"github.com/grunclepug/arcus/internal/state"
 )
 
-// SensitivePath reports whether hostPath targets a privilege or login-critical
-// file where a bad edit under parallel fleet updates could cause lockout.
+// SensitivePath reports whether a mistake in the file at hostPath can lock somebody
+// out. It is no defence against a commit that means harm, which has other ways, so
+// files that only give access, such as polkit rules, aren't on the list.
 func SensitivePath(hostPath, root, home string) bool {
 	if hostPath == "" {
 		return false
@@ -27,17 +28,21 @@ func SensitivePath(hostPath, root, home string) bool {
 		return true
 	case sysPath == "/etc/ssh/sshd_config" || strings.HasPrefix(sysPath, "/etc/ssh/sshd_config.d/"):
 		return true
+	case sysPath == "/etc/security/access.conf" || strings.HasPrefix(sysPath, "/etc/security/access.d/"):
+		return true
+	case sysPath == "/etc/security/time.conf" || sysPath == "/etc/nsswitch.conf" || sysPath == "/etc/shells":
+		return true
 	}
 
 	if home != "" {
 		cleanHome := strings.TrimRight(filepath.ToSlash(filepath.Clean(home)), "/")
 		if rel, ok := strings.CutPrefix(clean, cleanHome+"/"); ok {
-			if rel == ".ssh/authorized_keys" {
+			if rel == ".ssh/authorized_keys" || rel == ".ssh/authorized_keys2" {
 				return true
 			}
 		}
 	}
-	return strings.HasSuffix(clean, "/.ssh/authorized_keys")
+	return strings.HasSuffix(clean, "/.ssh/authorized_keys") || strings.HasSuffix(clean, "/.ssh/authorized_keys2")
 }
 
 // underRoot returns a cleaned host path as it is below a test or chroot root, so
@@ -56,7 +61,7 @@ func underRoot(clean, root string) string {
 // use sudo: besides every SensitivePath, a link in place of a directory of them,
 // such as ~/.ssh, and the account files.
 func decidesLogin(host, root, home string) bool {
-	for _, below := range []string{"", "authorized_keys", "sshd_config", "any"} {
+	for _, below := range []string{"", "authorized_keys", "sshd_config", "access.conf", "any"} {
 		if SensitivePath(filepath.Join(host, below), root, home) {
 			return true
 		}
@@ -97,7 +102,8 @@ const (
 
 // ReviewReasons classifies steps against a default-deny allowlist of routine,
 // non-destructive operations safe for unattended --safe-dot-rev execution.
-// Any returned reason means the plan must not auto-apply (all-or-nothing).
+// Any returned reason means the plan must not auto-apply (all-or-nothing). There
+// is one for every plan with Surprises.
 func ReviewReasons(steps []Step, in Input, home, root string) []string {
 	var reasons []string
 	seen := map[string]bool{}
@@ -111,6 +117,9 @@ func ReviewReasons(steps []Step, in Input, home, root string) []string {
 	for _, s := range steps {
 		for _, p := range slices.Concat(s.Sensitive, loginPaths(s, root, home)) {
 			add(touchesSensitive + p)
+		}
+		for _, what := range s.Look {
+			add(what)
 		}
 		switch s.Op {
 		case Install:

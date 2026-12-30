@@ -8,15 +8,17 @@ import (
 	"testing"
 )
 
-// However a file that decides who can log in or use sudo gets into the plan,
-// apply --safe-dot-rev leaves it to somebody who looks at it.
+// However a file that decides who can log in or use sudo gets into the plan, or one
+// that isn't as arcus left it, apply --safe-dot-rev leaves it to somebody who looks
+// at it.
 func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 	const keys, sudoers = "home/.ssh/authorized_keys", "system/etc/sudoers.d/x"
+	const look = "arcus didn't put there, that changed since or that you can't read"
 	for _, tt := range []struct {
 		name          string
 		before, after map[string]string // files under modules/
 		on            []string
-		refused       string       // the path, or "" if the apply is routine
+		refused       string       // the path or the reason, or "" if the apply is routine
 		first         func(e *env) // before the modules are on
 		meanwhile     func(e *env) // before the apply
 	}{
@@ -87,6 +89,32 @@ func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 		{"a changed account file", map[string]string{"app/module.toml": "", "app/system/etc/group": "1"},
 			map[string]string{"app/system/etc/group": "2"},
 			[]string{"app"}, "etc/group", nil, nil},
+		{"an access.conf", map[string]string{"app/module.toml": ""},
+			map[string]string{"app/system/etc/security/access.conf": "-:ALL:ALL"},
+			[]string{"app"}, "etc/security/access.conf", nil, nil},
+		{"limits", map[string]string{"app/module.toml": ""},
+			map[string]string{"app/system/etc/security/limits.d/app.conf": "1"},
+			[]string{"app"}, "", nil, nil},
+		{"a changed file that somebody edited", map[string]string{"app/module.toml": "", "app/system/etc/app.conf": "1"},
+			map[string]string{"app/system/etc/app.conf": "2"},
+			[]string{"app"}, look, nil,
+			func(e *env) { must(e.t, os.Chmod(filepath.Join(e.root, "etc/app.conf"), 0o600)) }},
+		{"a file that somebody deleted", map[string]string{"app/module.toml": "", "app/home/.apprc": "1"},
+			map[string]string{"app/home/.newrc": "1"},
+			[]string{"app"}, look, nil,
+			func(e *env) { must(e.t, os.Remove(filepath.Join(e.home, ".apprc"))) }},
+		{"a polkit rule where only root can look", map[string]string{"app/module.toml": "", "app/system/etc/app.conf": "1"},
+			map[string]string{"app/system/etc/polkit-1/rules.d/app.rules": "1"},
+			[]string{"app"}, look, nil,
+			func(e *env) {
+				if os.Geteuid() == 0 {
+					e.t.Skip("root can read everything")
+				}
+				dir := filepath.Join(e.root, "etc/polkit-1/rules.d")
+				must(e.t, os.MkdirAll(dir, 0o755))
+				must(e.t, os.Chmod(dir, 0))
+				e.t.Cleanup(func() { os.Chmod(dir, 0o755) })
+			}},
 		{"an AppImage in place of the keys", map[string]string{"app/module.toml": ""},
 			map[string]string{"app/module.toml": "[appimages.app]\nurl = \"https://x.org/app\"\nsha256 = \"" + strings.Repeat("0", 64) + "\"\npath = \".ssh/authorized_keys\"\n"},
 			[]string{"app"}, ".ssh/authorized_keys", nil, nil},

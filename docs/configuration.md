@@ -30,8 +30,12 @@ On a terminal, Enter is a yes if the plan only installs, builds or updates somet
 * disables units, removes links of units, or takes you out of groups
 * touches files that arcus didn't put there, or that aren't exactly as it left them: edited, deleted or replaced since, or files that you can't read. Copies that another module's file covers count too, and so do files that are already there through a link.
 * removes the files of a module that no longer exists
-* touches files that decide who can log in or use sudo: `~/.ssh/authorized_keys`, and in `/etc` the configuration of sudo, PAM and the SSH server, `passwd`, `shadow`, `group` and `gshadow`. A link in place of a directory of these counts too, but arcus doesn't look where a link leads.
+* touches files that decide who can log in or use sudo: `~/.ssh/authorized_keys` and `authorized_keys2`, and in `/etc` the configuration of sudo, PAM and the SSH server, `security/access.conf` and `security/access.d/`, `security/time.conf`, `nsswitch.conf`, `shells`, `passwd`, `shadow`, `group` and `gshadow`. A link in place of a directory of these counts too, but arcus doesn't look where a link leads.
 * can't tell which packages come along
+
+The files that decide about logins are the ones where a mistake can lock you out. Asking about them is no defence against a commit that means harm: [a module can do anything root can](#root-access).
+
+`arcus apply --safe-dot-rev` asks nobody, so it changes nothing if Enter wouldn't be a yes, except that it doesn't check which packages come along. It is stricter besides, for example about a plan that turns a module off, takes a file, a link or a directory away, or installs from the AUR. It judges plans only, and [a pulled `authorized_keys`](modules.md#files) may need none.
 
 `arcus rm` and `arcus claim` always take a typed `y`, and `arcus machine` does when it removes files, or lines from one, which can be your own. What you typed before the question doesn't count. Without a terminal, or with the output sent somewhere else, only a `y` on the input is a yes.
 
