@@ -573,6 +573,37 @@ func TestResolveInRoot(t *testing.T) {
 	}
 }
 
+func TestEnabledUnitsLinkedAlias(t *testing.T) {
+	for _, tt := range []struct {
+		name, link, target string
+		enabled            bool
+	}{
+		{"direct", "alias.service", "/opt/ext/ext.service", true},
+		{"relative", "alias.service", "../../../opt/ext/ext.service", true},
+		{"through the unit", "alias.service", "/etc/systemd/system/ext.service", true},
+		{"same basename", "alias.service", "/opt/other/ext.service", false},
+		{"undeclared", "other.service", "/opt/ext/ext.service", false},
+		{"dangling", "alias.service", "/opt/ext/missing/../ext.service", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			dirs := UnitDirs(root, "", "", false)
+			for _, path := range []string{"opt/ext/ext.service", "opt/other/ext.service"} {
+				writeTestFile(t, filepath.Join(root, path), "[Install]\nAlias=alias.service\n", 0o644)
+			}
+			makeTestLink(t, "/opt/ext/ext.service", filepath.Join(dirs[0], "ext.service"))
+			makeTestLink(t, tt.target, filepath.Join(dirs[0], tt.link))
+			got, err := EnabledUnits(root, dirs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got["ext.service"] != tt.enabled {
+				t.Errorf("enabled = %v, want ext.service enabled = %v", keys(got), tt.enabled)
+			}
+		})
+	}
+}
+
 func TestEnabledUnitsWithSystemctl(t *testing.T) {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		t.Skip("systemctl is not installed")
