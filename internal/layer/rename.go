@@ -67,7 +67,7 @@ func (s *Stacker) CheckRenaming() error {
 // CheckInterrupted reports a restack or a rename that was interrupted in this
 // half. No layer may be turned on or off before it is sorted out.
 func (s *Stacker) CheckInterrupted() error {
-	if err := s.CheckHold(); err != nil {
+	if err := s.CheckRedeploy(); err != nil {
 		return err
 	}
 	return s.CheckRenaming()

@@ -69,6 +69,10 @@ func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 			func(e *env) {
 				must(e.t, os.Rename(filepath.Join(e.home, ".ssh/.arcus/authorized_keys/orig"), filepath.Join(e.home, ".ssh/authorized_keys")))
 			}},
+		{"keys that an older arcus linked", map[string]string{"app/module.toml": "", "app/" + keys: "1"},
+			map[string]string{"other/module.toml": ""},
+			[]string{"app"}, ".ssh/authorized_keys", nil,
+			func(e *env) { e.linkInstead("app", ".ssh/authorized_keys") }},
 		{"a sudoers file that somebody put back, for root's eyes only", map[string]string{"app/module.toml": "", "app/" + sudoers: "1"},
 			map[string]string{"app/system/etc/new.conf": "1"},
 			[]string{"app"}, "etc/sudoers.d/x",

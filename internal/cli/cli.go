@@ -394,6 +394,11 @@ func (a *app) userHalf() *half {
 		filepath.Join(a.paths.XDG.Config, "systemd/user"),
 		filepath.Join(a.paths.XDG.Data, "systemd/user"),
 	}
+	// A link would let a new key in as soon as the dotfiles are pulled.
+	st.CopyFiles = []string{
+		filepath.Join(a.paths.Home, ".ssh/authorized_keys"),
+		filepath.Join(a.paths.Home, ".ssh/authorized_keys2"),
+	}
 	return &half{
 		name:  "user",
 		dir:   a.paths.UserState,
