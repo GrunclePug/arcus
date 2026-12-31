@@ -45,6 +45,8 @@ type Stacker struct {
 	// instead of symlinked when Copy is false (such as user systemd unit
 	// directories).
 	CopyDirs []string
+	// CopyFiles lists host files that are copied like those in CopyDirs.
+	CopyFiles []string
 	// Allowed limits deployments to these directories below Target. Empty
 	// means anywhere below Target.
 	Allowed []string
@@ -193,7 +195,7 @@ func (s *Stacker) hostPathFor(tree, src string) (string, error) {
 
 // copyHost reports whether host is deployed as a copy rather than a symlink.
 func (s *Stacker) copyHost(host string) bool {
-	return s.Copy || slices.Contains(s.CopyDirs, filepath.Dir(host))
+	return s.Copy || slices.Contains(s.CopyDirs, filepath.Dir(host)) || slices.Contains(s.CopyFiles, host)
 }
 
 // OwnData reports whether host lies inside arcus's own data: the state

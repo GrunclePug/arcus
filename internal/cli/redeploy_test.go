@@ -268,3 +268,52 @@ func (e *env) linkInstead(module, rel string) {
 	must(e.t, err)
 	must(e.t, os.WriteFile(filepath.Join(h.layer.StateDir, "ledger", module+".json"), data, 0o644))
 }
+
+// The keys that may log in are copied, so new ones wait for an apply, and an edit
+// of the deployed file isn't lost.
+func TestAuthorizedKeysAreCopied(t *testing.T) {
+	for _, name := range []string{".ssh/authorized_keys", ".ssh/authorized_keys2"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			keys := filepath.Join(e.home, name)
+			e.module("m", "", map[string]string{"home/" + name: "k1"})
+			must(t, e.run("on", "-y", "m"))
+			if info, err := os.Lstat(keys); err != nil || info.Mode() != 0o644 {
+				t.Errorf("mode %v, %v", info, err)
+			}
+			if info, err := os.Stat(filepath.Dir(keys)); err != nil || info.Mode().Perm() != 0o700 {
+				t.Errorf(".ssh: %v, %v", info, err)
+			}
+
+			e.module("m", "", map[string]string{"home/" + name: "k2"})
+			if got := e.read("home/u/" + name); got != "k1" {
+				t.Errorf("before the apply: %q", got)
+			}
+			must(t, e.run("apply", "-y"))
+			if got := e.read("home/u/" + name); got != "k2" {
+				t.Errorf("after the apply: %q", got)
+			}
+
+			// ssh-copy-id adds a key, and it goes into the module after that.
+			must(t, os.WriteFile(keys, []byte("k2 and k3"), 0o600))
+			e.module("m", "", map[string]string{"home/" + name: "k2 and k3"})
+			if err := e.run("apply", "-y"); err == nil || !strings.Contains(err.Error(), "-f") {
+				t.Errorf("apply over an edited file: %v", err)
+			}
+			must(t, e.run("apply", "-y", "-f"))
+			e.nothingToDo()
+			if got := e.read("home/u/" + name); got != "k2 and k3" {
+				t.Errorf("after ssh-copy-id: %q", got)
+			}
+
+			must(t, os.WriteFile(keys, []byte("k3 and mine"), 0o600))
+			if err := e.run("off", "-y", "m"); err == nil || !strings.Contains(err.Error(), "-f") {
+				t.Errorf("off over an edited file: %v", err)
+			}
+			must(t, e.run("off", "-y", "-f", "m"))
+			if got := e.read("home/u/.ssh/.arcus/" + filepath.Base(name) + "/foreign.1"); got != "k3 and mine" {
+				t.Errorf("kept %q", got)
+			}
+		})
+	}
+}
