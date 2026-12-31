@@ -57,7 +57,7 @@ path   = "Applications/Editor.AppImage"
 | `packages.pacman`, `packages.aur` | Packages from the repositories, and from the AUR through your AUR helper |
 | `packages.local` | [Own builds](#own-builds) |
 | `packages.apt` | Packages on [Debian and Ubuntu](debian-ubuntu.md) |
-| `units.system` | System units to enable: concrete units or instances such as `getty@tty1.service`, never bare templates such as `getty@.service` |
+| `units.system` | System units to enable: concrete units or instances such as `getty@tty1.service`, never bare templates such as `getty@.service`. A system or user unit that has no file, or is masked (other than with `--runtime`), is left out with a warning, and every `apply` tries it again |
 | `units.user` | User units to enable, in `$XDG_CONFIG_HOME/systemd/user`. Turning the module off leaves a package's links in `/etc/systemd/user` alone, but with `now = true` it still stops the running unit |
 | `units.now` | Also start the units when they are enabled, and stop them when they are disabled |
 | `appimages.<name>` | [AppImages](#appimages). `path` is relative to `$HOME` and defaults to `Applications/<name>.AppImage` |
