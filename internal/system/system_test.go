@@ -470,8 +470,7 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	dirs := UnitDirs(root, filepath.Join(root, "home/u/.config"), filepath.Join(root, "home/u/.local/share"), false)
 	etcSys := dirs[0]
 
-	// A 0600 unit file with a .wants link is still seen (unitFile is stat-only),
-	// and a 0600 alias-only unit is skipped gracefully without aborting inventory.
+	// A 0600 unit file with a .wants link or an alias is still seen.
 	writeTestFile(t, filepath.Join(etcSys, "secret.service"), "[Install]\nWantedBy=multi-user.target\nAlias=secret-alias.service\n", 0o600)
 	if err := os.Chmod(filepath.Join(etcSys, "secret.service"), 0o000); err != nil {
 		t.Fatal(err)
@@ -487,20 +486,24 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(etcSys, "alias-only-secret.service"), 0o644) })
 	makeTestLink(t, "/etc/systemd/system/alias-only-secret.service", filepath.Join(etcSys, "aos.service"))
 
+	// By its mode, so also for root, even if the file doesn't ask for the alias.
+	writeTestFile(t, filepath.Join(etcSys, "stale-secret.service"), "[Install]\nWantedBy=multi-user.target\n", 0o600)
+	makeTestLink(t, "/etc/systemd/system/stale-secret.service", filepath.Join(etcSys, "old.service"))
+	writeTestFile(t, filepath.Join(etcSys, "off-secret.service"), "[Install]\nAlias=al.service\n", 0o600)
+	makeTestLink(t, "/etc/systemd/system/off-secret.service", filepath.Join(etcSys, "al.service.bak"))
+
 	// An unrelated top-level link whose parent traverses an unreadable external
 	// directory must not abort inventory with EACCES.
 	privDir := filepath.Join(root, "root/private")
 	writeTestFile(t, filepath.Join(privDir, "nested/ext.service"), "[Unit]\n", 0o644)
-	for _, dir := range []string{privDir, filepath.Join(root, "opt/other")} {
-		writeTestFile(t, filepath.Join(dir, "linked.service"), "[Install]\nAlias=direct.service other.service\n", 0o644)
-	}
+	writeTestFile(t, filepath.Join(privDir, "nested/linked.service"), "[Install]\nAlias=direct.service\n", 0o644)
 	if err := os.Chmod(privDir, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(privDir, 0o755) })
 	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "priv-ext.service"))
-	if got, err := RootOnly(root, dirs, "priv-ext.service"); err != nil || got {
-		t.Errorf("RootOnly = %v, %v; want it left to the caller like a missing unit", got, err)
+	if got, err := RootOnly(root, dirs, "priv-ext.service"); err != nil || !got {
+		t.Errorf("RootOnly = %v, %v; want true for a file in a closed directory", got, err)
 	}
 	makeTestLink(t, "/root/private/nested/ext.service", filepath.Join(etcSys, "tpl@x.service"))
 	writeTestFile(t, filepath.Join(etcSys, "tpl@.service"), "[Install]\nWantedBy=multi-user.target\nDefaultInstance=x\n", 0o644)
@@ -509,17 +512,15 @@ func TestEnabledUnitsPermissions(t *testing.T) {
 		t.Errorf("DisableClosure = %+v, %v", imp, err)
 	}
 
-	// A direct alias of a unit whose file is in such a directory must not abort
-	// inventory either, even if the alias itself leads to a file that can be read.
-	makeTestLink(t, "/root/private/linked.service", filepath.Join(etcSys, "linked.service"))
-	makeTestLink(t, "/root/private/linked.service", filepath.Join(etcSys, "direct.service"))
-	makeTestLink(t, "/opt/other/linked.service", filepath.Join(etcSys, "other.service"))
+	// A direct alias of a unit whose file is in such a directory counts.
+	makeTestLink(t, "/root/private/nested/linked.service", filepath.Join(etcSys, "linked.service"))
+	makeTestLink(t, "/root/private/nested/linked.service", filepath.Join(etcSys, "direct.service"))
 
 	got, err := EnabledUnits(root, dirs)
 	if err != nil {
 		t.Fatalf("EnabledUnits: %v", err)
 	}
-	if want := []string{"secret.service"}; !slices.Equal(keys(got), want) {
+	if want := []string{"alias-only-secret.service", "linked.service", "secret.service", "stale-secret.service"}; !slices.Equal(keys(got), want) {
 		t.Errorf("got %v, want %v", keys(got), want)
 	}
 

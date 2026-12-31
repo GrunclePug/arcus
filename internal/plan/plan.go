@@ -1305,11 +1305,11 @@ func ByStage(steps []Step) [][]Step {
 	return groups
 }
 
-// Filter returns the steps of one stage.
-func Filter(steps []Step, stage Stage) []Step {
+// Filter returns the steps of the given stages.
+func Filter(steps []Step, stages ...Stage) []Step {
 	var out []Step
 	for _, s := range steps {
-		if s.Stage == stage {
+		if slices.Contains(stages, s.Stage) {
 			out = append(out, s)
 		}
 	}
@@ -1361,22 +1361,33 @@ func Hash(steps []Step) string {
 // them can have a slash in its name.
 const LinkPrefix = "link/"
 
-// StageHash is the Hash of one root stage that the user and root compare.
+// Shown returns what stands for name, one of the step's, in what was shown.
+func (s Step) Shown(name string) string {
+	switch {
+	case s.Op == Unwant:
+		return LinkPrefix + name
+	case s.Op == Disable && s.Now:
+		return "now/" + name
+	}
+	return name
+}
+
+// StageHash is the Hash of the root steps that the user and root compare.
 // shown are the units that the user's steps enable or disable and the
 // conflicting packages that they remove. Root may find fewer of them to disable
 // or remove: it reads unit files that the user can't, and an earlier removal can
-// take a package along. So only those that weren't shown count, and what is
-// enabled again after a disable doesn't.
+// take a package along. So only those that weren't shown count. What is enabled
+// again after a disable doesn't, and neither does what only changes the records.
 func StageHash(steps []Step, shown []string) string {
 	var hashed []Step
 	for _, s := range steps {
 		switch s.Op {
-		case ReEnable:
+		case ReEnable, HandOver:
 			continue
 		case Disable, RemoveConflicting:
-			s.Names = slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return slices.Contains(shown, n) })
+			s.Names = slices.DeleteFunc(slices.Clone(s.Names), func(n string) bool { return slices.Contains(shown, s.Shown(n)) })
 			s.Kept, s.Changes = nil, nil
-			if s.Op == RemoveConflicting && len(s.Names) == 0 {
+			if len(s.Names) == 0 {
 				continue
 			}
 		}

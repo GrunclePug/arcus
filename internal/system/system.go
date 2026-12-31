@@ -680,10 +680,10 @@ func parseSrcInfo(info, pkg, arch string) Package {
 // EnabledUnits returns the concrete units enabled in dirs[0] (from UnitDirs):
 // symlinks inside *.wants, *.requires and *.upholds directories, plus
 // top-level non-template alias symlinks named in the target unit's [Install]
-// Alias= section. Masks (/dev/null or 0-byte unit files) and dangling links
-// whose unit file or template does not exist in dirs are skipped. Alias-only
-// template instances are not supported. All symlink resolution is confined to
-// root (empty defaults to "/").
+// Alias= section, or any if only root can read that. Masks (/dev/null or
+// 0-byte unit files) and dangling links whose unit file or template does not
+// exist in dirs are skipped. Alias-only template instances are not supported.
+// All symlink resolution is confined to root (empty defaults to "/").
 func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 	enabled := map[string]bool{}
 	if len(dirs) == 0 {
@@ -738,18 +738,13 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !ok || targetBase == "" || targetBase == "." || targetBase == ".." || targetBase == "/" || targetBase == linkName || IsTemplate(targetBase) {
+		if !ok || filepath.Ext(linkName) != filepath.Ext(targetBase) || targetBase == linkName || IsTemplate(targetBase) {
 			continue
 		}
 		if enabled[targetBase] {
 			continue
 		}
 		unitPath, st, err := unitFile(root, dirs, targetBase)
-		// Only root can reach the file. With an alias through the unit's link
-		// the plan still stops here, before "arcus off" changes anything.
-		if !inTree && errors.Is(err, iofs.ErrPermission) {
-			continue
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -760,10 +755,10 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 		// linked unit. A matching basename alone could be another unit.
 		if !inTree {
 			target, _, devNull, err := resolveInRoot(root, linkPath)
-			if devNull || isBrokenLink(err) || errors.Is(err, iofs.ErrPermission) {
+			if devNull || isBrokenLink(err) {
 				continue
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, iofs.ErrPermission) {
 				return nil, err
 			}
 			if target != unitPath {
@@ -771,13 +766,11 @@ func EnabledUnits(root string, dirs []string) (map[string]bool, error) {
 			}
 		}
 		inst, err := readInstall(unitPath, "", false)
-		if err != nil {
-			if errors.Is(err, iofs.ErrPermission) {
-				continue
-			}
+		if err != nil && !errors.Is(err, iofs.ErrPermission) {
 			return nil, err
 		}
-		if slices.Contains(inst.alias, linkName) {
+		// If only root can read the file, the link has to do, as in pass 1.
+		if err != nil || inst.rootOnly || slices.Contains(inst.alias, linkName) {
 			enabled[targetBase] = true
 		}
 	}
@@ -798,8 +791,8 @@ func unitDirSet(root string, dirs []string) map[string]bool {
 
 // topLinkFirstHop inspects the first hop of symlink linkPath in dirs[0] and
 // reports its target basename and whether its first-hop parent directory lies
-// inside dirSet, where it may be missing. Masks (/dev/null), unreadable parents
-// and other missing ones return ok = false.
+// inside dirSet, where it may be missing. Masks (/dev/null) and other missing
+// ones return ok = false.
 func topLinkFirstHop(root, dir0Rel, linkPath string, dirSet map[string]bool) (targetBase string, inTree, ok bool, err error) {
 	rawTarget, err := os.Readlink(linkPath)
 	if errors.Is(err, iofs.ErrNotExist) {
@@ -822,13 +815,13 @@ func topLinkFirstHop(root, dir0Rel, linkPath string, dirSet map[string]bool) (ta
 	if isBrokenLink(perr) && dirSet[parentPath] {
 		return filepath.Base(firstRel), true, true, nil // gone with its last file
 	}
-	if pdev || isBrokenLink(perr) || errors.Is(perr, iofs.ErrPermission) {
+	if pdev || isBrokenLink(perr) {
 		return "", false, false, nil
 	}
-	if perr != nil {
+	if perr != nil && !errors.Is(perr, iofs.ErrPermission) {
 		return "", false, false, perr
 	}
-	inTree = pfi.IsDir() && (dirSet[resolvedParent] || dirSet[parentPath])
+	inTree = perr == nil && pfi.IsDir() && (dirSet[resolvedParent] || dirSet[parentPath])
 	return filepath.Base(firstRel), inTree, true, nil
 }
 
@@ -1000,7 +993,7 @@ func isUnitFileName(name string) bool {
 // and clean teardown. Missing or masked auxiliary targets are ignored when
 // other installable targets exist, matching systemctl enable; cycles and
 // static-only closures never count as enabled. Unreadable (permission denied)
-// unit files are skipped, matching EnabledUnits' alias pass.
+// unit files are skipped.
 func IndirectEnabled(root string, dirs []string, enabled map[string]bool, candidates []string) (all, any map[string]bool, err error) {
 	root = cleanRoot(root)
 	all = map[string]bool{}
@@ -1436,14 +1429,10 @@ func RootOnly(root string, dirs []string, unit string) (bool, error) {
 		if st != unitFound {
 			continue
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return false, err
-		}
-		if info.Mode().Perm()&0o004 == 0 {
+		inst, err := readInstall(path, instanceOf(u), IsTemplate(u))
+		if errors.Is(err, iofs.ErrPermission) || inst.rootOnly {
 			return true, nil
 		}
-		inst, err := readInstall(path, instanceOf(u), IsTemplate(u))
 		if err != nil {
 			return false, err
 		}
@@ -1614,6 +1603,10 @@ func lookupUnit(root string, dirs []string, moved map[string]string, name string
 			if isBrokenLink(rerr) {
 				return "", unitBroken, nil
 			}
+			if errors.Is(rerr, iofs.ErrPermission) {
+				// In a directory that only root can enter, so reading it fails too.
+				return resolved, unitFound, nil
+			}
 			if rerr != nil {
 				return "", unitNotFound, rerr
 			}
@@ -1694,6 +1687,7 @@ func splitRawPath(p string) []string {
 // clamping relative escapes and prefixing unprefixed absolute targets with
 // root so sandboxed roots never touch the host filesystem. Any symlink
 // resolving to /dev/null (directly or via relative ..) returns devNull = true.
+// If a path can't be looked at, resolved is that path.
 func resolveInRoot(root, p string) (resolved string, info os.FileInfo, devNull bool, err error) {
 	root = cleanRoot(root)
 	rel := stripRootPrefix(root, p)
@@ -1720,7 +1714,7 @@ func resolveInRoot(root, p string) (resolved string, info os.FileInfo, devNull b
 		host := fromRelInRoot(root, nextRel)
 		fi, lerr := os.Lstat(host)
 		if lerr != nil {
-			return "", nil, false, lerr
+			return host, nil, false, lerr
 		}
 		if fi.Mode()&iofs.ModeSymlink != 0 {
 			hops++
@@ -1773,6 +1767,7 @@ type installSection struct {
 	requiredBy      []string
 	upheldBy        []string
 	defaultInstance string
+	rootOnly        bool // by the file's mode, so that root gets the same answer
 }
 
 func (s installSection) hasDirectInstall() bool {
@@ -1863,7 +1858,7 @@ func readInstall(path, initialInst string, isTemplate bool) (installSection, err
 	if len(data) > maxUnitBytes {
 		return installSection{}, fmt.Errorf("%s exceeds %d bytes", path, maxUnitBytes)
 	}
-	var s installSection
+	s := installSection{rootOnly: fi.Mode().Perm()&0o004 == 0}
 	curInst := initialInst
 	install := false
 	for _, line := range logicalLines(string(data)) {

@@ -11,6 +11,7 @@ import (
 	"github.com/grunclepug/arcus/internal/layer"
 	"github.com/grunclepug/arcus/internal/plan"
 	"github.com/grunclepug/arcus/internal/state"
+	"github.com/grunclepug/arcus/internal/system"
 )
 
 // Before 0.19.0 a package could be recorded as a repository package and as an
@@ -466,8 +467,7 @@ func TestEditedFileDuringTheRun(t *testing.T) {
 	}
 }
 
-// What only root can read stops the first root step, and the error says which
-// steps before it have run.
+// Root looks at what only it can read before anything is turned off.
 func TestEditedFileThatOnlyRootReads(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses file mode bits")
@@ -480,54 +480,36 @@ func TestEditedFileThatOnlyRootReads(t *testing.T) {
 	must(t, e.run("on", "-y", "m"))
 	private := filepath.Join(e.root, "etc/private")
 	must(t, os.WriteFile(filepath.Join(private, "a.conf"), []byte("mine"), 0o644))
-	must(t, os.Chmod(private, 0))
-	t.Cleanup(func() { _ = os.Chmod(private, 0o755) })
-	run := func(args ...string) error {
-		e.out.Reset()
-		a := e.app("")
-		sudo := a.sudo
-		a.sudo = func(args []string) error {
-			must(t, os.Chmod(private, 0o755))
-			return errors.Join(sudo(args), os.Chmod(private, 0))
-		}
-		return a.run(args)
-	}
+	run := e.closed(private)
 
 	err := run("off", "-y", "m")
 	if !errors.Is(err, layer.ErrForeign) {
 		t.Fatalf("off = %v, want a refusal", err)
 	}
-	for _, want := range []string{"system teardown steps failed (already done: user teardown): ", filepath.Join(private, "a.conf")} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("off = %v, want %q in it", err, want)
-		}
+	if !strings.Contains(err.Error(), filepath.Join(private, "a.conf")) || strings.Contains(err.Error(), "already done") {
+		t.Errorf("off = %v, want the file named and nothing done", err)
 	}
-	if strings.Contains(err.Error(), "nothing was changed") {
-		t.Errorf("off = %v, but the home half is off", err)
+	if got := e.read("home/u/.mrc"); got != "rc" {
+		t.Errorf(".mrc = %q, want it still deployed", got)
 	}
-	if got := e.read("home/u/.mrc"); got != "<missing>" {
-		t.Errorf(".mrc = %q, want it gone", got)
-	}
-	lacks(t, e.sys.Units(true), "m.service")
+	contains(t, e.sys.Units(true), "m.service")
 	contains(t, e.sys.Units(false), "m.service")
 	contains(t, e.sys.Groups(), "video")
 	if got := e.read("etc/b.conf"); got != "b" {
 		t.Errorf("b.conf = %q, want it still deployed", got)
 	}
 
-	// The host file still lists m, so apply puts back what went.
-	must(t, run("apply", "-y"))
-	if got := e.read("home/u/.mrc"); got != "rc" {
-		t.Errorf(".mrc = %q after apply", got)
-	}
-	contains(t, e.sys.Units(true), "m.service")
-
 	// A redeploy comes after the packages, but stops before them.
-	e.module("m", manifest+"[packages]\npacman = [\"foo\"]\n", map[string]string{"system/etc/b.conf": "new"})
-	if err := run("apply", "-y"); !errors.Is(err, layer.ErrForeign) || strings.Contains(err.Error(), "already done") {
-		t.Errorf("apply = %v, want a refusal with nothing done", err)
+	for _, from := range []string{"pacman", "aur", "local"} {
+		e.module("m", manifest+"[packages]\n"+from+" = [\"foo\"]\n", map[string]string{"system/etc/b.conf": "new", "pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n"})
+		if err := run("apply", "-y"); !errors.Is(err, layer.ErrForeign) || strings.Contains(err.Error(), "already done") {
+			t.Errorf("%s: apply = %v, want a refusal with nothing done", from, err)
+		}
+		lacks(t, e.sys.Packages(), "foo")
 	}
-	lacks(t, e.sys.Packages(), "foo")
+	if n := e.count("makepkg --"); n != 0 {
+		t.Errorf("built %d times, want no build", n)
+	}
 
 	must(t, run("off", "-y", "-f", "m"))
 	must(t, os.Chmod(private, 0o755))
@@ -536,4 +518,51 @@ func TestEditedFileThatOnlyRootReads(t *testing.T) {
 	}
 	lacks(t, e.sys.Units(false), "m.service")
 	e.nothingToDo()
+}
+
+// closed closes path to all but the root half of the commands that it returns a
+// function for.
+func (e *env) closed(path string) func(args ...string) error {
+	must(e.t, os.Chmod(path, 0))
+	e.t.Cleanup(func() { _ = os.Chmod(path, 0o755) })
+	return func(args ...string) error {
+		e.out.Reset()
+		a := e.app("")
+		sudo := a.sudo
+		a.sudo = func(args []string) error {
+			must(e.t, os.Chmod(path, 0o700))
+			return errors.Join(sudo(args), os.Chmod(path, 0))
+		}
+		return a.run(args)
+	}
+}
+
+// A unit linked from a directory that only root can enter works like any other, whether
+// a module lists it or not.
+func TestUnitFromAClosedDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file mode bits")
+	}
+	for _, install := range []string{"WantedBy=multi-user.target\n", "Alias=al.service\n", "Also=o.service\n"} {
+		t.Run(install, func(t *testing.T) {
+			e := newEnv(t)
+			e.sys.RealSystemctl()
+			e.systemUnit("o.service", wanted, 0o644)
+			e.writeUnit("opt/p", "x.service", service+install)
+			must(t, (&system.Runner{}).Enable(false, []string{"/opt/p/x.service"}, false))
+			e.module("x", unitList("system", "x.service"), map[string]string{"home/.xrc": "x"})
+			e.module("m", unitList("system", "o.service"), map[string]string{"home/.mrc": "m"})
+			run := e.closed(filepath.Join(e.root, "opt/p"))
+			links := e.unitLinks(false)
+			for _, args := range []string{"on -y m", "off -y m", "on -y x", "on -y m", "off -y m"} {
+				must(t, run(strings.Fields(args)...))
+			}
+			e.hasLinks(false, links...)
+			if !strings.HasPrefix(install, "Also") { // which apply enables every time
+				e.nothingToDo()
+			}
+			must(t, run("off", "-y", "x"))
+			e.hasLinks(false)
+		})
+	}
 }

@@ -421,6 +421,10 @@ func (a *app) change(o *opts, create bool, edit func(*host.File) error) (err err
 			return errors.New("cancelled, nothing was changed")
 		}
 	}
+	// Before begin, so that a refused run has no entry in the history.
+	if err := a.checkAsRoot(steps, in, o); err != nil {
+		return err
+	}
 	if len(steps) > 0 || hostChanged {
 		if err := a.begin(); err != nil {
 			return err
@@ -1466,6 +1470,41 @@ func describe(s plan.Step) string {
 	return s.Op
 }
 
+// rootStage runs the steps of one root stage through one sudo call. With "check" for
+// the stage, root only plans the system stages.
+func (a *app) rootStage(stage string, group []plan.Step, in plan.Input, o *opts) error {
+	var local, shown []string
+	for _, s := range group {
+		switch s.Op {
+		case plan.InstallLocal:
+			local = append(local, s.Names...)
+		case plan.Enable, plan.Disable, plan.RemoveConflicting, plan.Unwant:
+			for _, n := range s.Names {
+				shown = append(shown, s.Shown(n))
+			}
+		}
+	}
+	args := rootArgs("stage", stage, plan.StageHash(group, shown),
+		a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
+		strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
+		"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
+	return a.sudo(append(args, in.Desired...))
+}
+
+// checkAsRoot has root check its system steps before anything changes, as it may see
+// more unit and layer files than the plan could. If a stage of root's comes first, that
+// already plans them all and checks the layers.
+func (a *app) checkAsRoot(steps []plan.Step, in plan.Input, o *opts) error {
+	sys := plan.Filter(steps, plan.SystemTeardown, plan.SystemSetup)
+	if len(sys) == 0 || steps[0].Stage.Root() {
+		return nil
+	}
+	if err := a.rootStage("check", sys, in, o); err != nil {
+		return fmt.Errorf("root's check failed, so nothing was changed: %w", err)
+	}
+	return nil
+}
+
 // execute runs the steps stage by stage: user stages in this process, root
 // stages through one sudo call each. An error names the stages before it, whose
 // changes stay.
@@ -1489,25 +1528,7 @@ func (a *app) execute(steps []plan.Step, in plan.Input, o *opts) error {
 			}
 		}
 		if stage.Root() {
-			var local, shown []string
-			for _, s := range group {
-				switch s.Op {
-				case plan.InstallLocal:
-					local = append(local, s.Names...)
-				case plan.Enable, plan.Disable, plan.RemoveConflicting:
-					shown = append(shown, s.Names...)
-				case plan.Unwant:
-					for _, n := range s.Names {
-						shown = append(shown, plan.LinkPrefix+n)
-					}
-				}
-			}
-			args := rootArgs("stage", strconv.Itoa(int(stage)), plan.StageHash(group, shown),
-				a.paths.Home, a.paths.Config, a.paths.Cache, a.paths.UserState,
-				strconv.FormatBool(o.force), strconv.FormatBool(o.nonInteractive), strconv.FormatBool(o.safeDotRev != ""),
-				"local="+strings.Join(local, ","), "rebuild="+strings.Join(a.rebuild, ","), "shown="+strings.Join(shown, ","))
-			args = append(args, in.Desired...)
-			if err := a.sudo(args); err != nil {
+			if err := a.rootStage(strconv.Itoa(int(stage)), group, in, o); err != nil {
 				return failed(stage, err)
 			}
 			done = append(done, stage.Name())

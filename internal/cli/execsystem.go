@@ -198,6 +198,11 @@ func (a *app) resolvedRootInput(names []string) (plan.Input, error) {
 }
 
 func (a *app) execRootStage(args []string) error {
+	// A check comes before any stage and goes as far as the first change.
+	check := args[0] == "check"
+	if check {
+		args[0] = strconv.Itoa(int(plan.SystemSetup))
+	}
 	stage, err := parseRootStage(args[0])
 	if err != nil {
 		return err
@@ -297,7 +302,11 @@ func (a *app) execRootStage(args []string) error {
 	if err := h.layer.CheckTeardown(layersOff(steps, sit.State.Modules), sit.State.Modules, force); err != nil {
 		return err
 	}
-	steps = plan.Filter(steps, stage)
+	if check {
+		steps = plan.Filter(steps, plan.SystemTeardown, plan.SystemSetup)
+	} else {
+		steps = plan.Filter(steps, stage)
+	}
 	if safe {
 		if reasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root); len(reasons) > 0 {
 			return fmt.Errorf("needs review: %s", strings.Join(reasons, "; "))
@@ -306,7 +315,7 @@ func (a *app) execRootStage(args []string) error {
 	if plan.StageHash(steps, shown) != hash {
 		return errors.New("the root steps changed since the plan was shown; this stage did not run, run the command again")
 	}
-	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil {
+	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil || check {
 		return err
 	}
 	if err := h.saveOwner(); err != nil {
