@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/grunclepug/arcus/internal/plan"
 )
 
 // However a file that decides who can log in or use sudo gets into the plan, or one
@@ -125,33 +127,8 @@ func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)
-			repo := t.TempDir()
-			cfg := filepath.Join(repo, "config", "arcus")
-			commit := func(files map[string]string) string {
-				for name, data := range files {
-					name = filepath.Join(cfg, "modules", name)
-					must(t, os.MkdirAll(filepath.Dir(name), 0o755))
-					if to, ok := strings.CutPrefix(data, "-> "); ok {
-						must(t, os.Symlink(to, name))
-					} else {
-						must(t, os.WriteFile(name, []byte(data), 0o644))
-					}
-				}
-				var out []byte
-				for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-qm", "x"}, {"rev-parse", "HEAD"}} {
-					cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
-					cmd.Dir = repo
-					var err error
-					if out, err = cmd.CombinedOutput(); err != nil {
-						t.Fatalf("git %v: %v\n%s", args, err, out)
-					}
-				}
-				return strings.TrimSpace(string(out))
-			}
+			commit := e.dotfiles()
 			commit(tt.before)
-			link := filepath.Join(e.home, ".config", "arcus")
-			must(t, os.RemoveAll(link))
-			must(t, os.Symlink(cfg, link))
 			if tt.first != nil {
 				tt.first(e)
 			}
@@ -181,4 +158,91 @@ func TestSafeDotRevRefusesSensitiveFilesOfARedeploy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// dotfiles makes ~/.config/arcus a git checkout and returns a function that commits
+// files under modules/ there.
+func (e *env) dotfiles() func(files map[string]string) string {
+	t := e.t
+	t.Helper()
+	repo := t.TempDir()
+	cfg := filepath.Join(repo, "config", "arcus")
+	link := filepath.Join(e.home, ".config", "arcus")
+	must(t, os.RemoveAll(link))
+	must(t, os.Symlink(cfg, link))
+	return func(files map[string]string) string {
+		for name, data := range files {
+			name = filepath.Join(cfg, "modules", name)
+			must(t, os.MkdirAll(filepath.Dir(name), 0o755))
+			if to, ok := strings.CutPrefix(data, "-> "); ok {
+				must(t, os.Symlink(to, name))
+			} else {
+				must(t, os.WriteFile(name, []byte(data), 0o644))
+			}
+		}
+		var out []byte
+		for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-qm", "x"}, {"rev-parse", "HEAD"}} {
+			cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
+			cmd.Dir = repo
+			var err error
+			if out, err = cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		return strings.TrimSpace(string(out))
+	}
+}
+
+// A file that the packages of a run bring along, or whose mode they change, doesn't
+// stop the run halfway, unless it decides who can log in or use sudo.
+func TestSafeDotRevAfterThePackages(t *testing.T) {
+	const login = "etc/ssh/sshd_config.d/app.conf"
+	for from, stage := range map[string]plan.Stage{"pacman": plan.Packages, "local": plan.LocalPackages} {
+		for _, gone := range []bool{false, true} {
+			e := newEnv(t)
+			commit := e.dotfiles()
+			commit(map[string]string{"app/module.toml": "", "app/system/etc/app.conf": "1", "app/system/" + login: "1"})
+			must(t, e.run("on", "-y", "app"))
+			rev := commit(map[string]string{
+				"app/module.toml": "[packages]\n" + from + " = [\"foo\"]\n", "app/pkg/foo/PKGBUILD": "pkgname=foo\npkgver=1\npkgrel=1\n",
+				"app/system/etc/foo.conf": "ours",
+			})
+			err := e.onStage(stage, nil, func() {
+				must(t, os.WriteFile(filepath.Join(e.root, "etc/foo.conf"), []byte("packaged"), 0o644))
+				must(t, os.Chmod(filepath.Join(e.root, "etc/app.conf"), 0o600))
+				if gone {
+					must(t, os.Remove(filepath.Join(e.root, login)))
+				}
+			}, "apply", "--non-interactive", "--safe-dot-rev", rev)
+			if gone {
+				if err == nil || !strings.Contains(err.Error(), "needs review") || !strings.Contains(err.Error(), login) {
+					t.Errorf("%s: got %v, want a refusal that names %s", from, err, login)
+				}
+				continue
+			}
+			must(t, err)
+			if got, kept := e.read("etc/foo.conf"), e.read("etc/.arcus/foo.conf/orig"); got != "ours" || kept != "packaged" {
+				t.Errorf("%s: foo.conf = %q, kept = %q", from, got, kept)
+			}
+			e.nothingToDo()
+		}
+	}
+}
+
+// An own build that replaces what came along with a package says so if the plan couldn't.
+func TestSafeDotRevWarnsOfAnUnforeseenReplacement(t *testing.T) {
+	e := newEnv(t)
+	commit := e.dotfiles()
+	commit(map[string]string{"app/module.toml": ""})
+	must(t, e.run("on", "-y", "app"))
+	rev := commit(map[string]string{
+		"app/module.toml":      "[packages]\npacman = [\"foo\"]\nlocal = [\"lib\"]\n",
+		"app/pkg/lib/PKGBUILD": "pkgname=lib\npkgver=1\npkgrel=1\n",
+	})
+	must(t, e.onStage(plan.Packages, nil, func() { e.sys.SetPackages(append(e.sys.Packages(), "lib")...) },
+		"apply", "--non-interactive", "--safe-dot-rev", rev))
+	if out := e.out.String(); strings.Count(out, "warning: the own build replaces the installed lib, which the plan didn't show\n") != 1 {
+		t.Errorf("no warning, or more than one:\n%s", out)
+	}
+	e.nothingToDo()
 }

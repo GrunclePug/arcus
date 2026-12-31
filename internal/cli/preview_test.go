@@ -20,7 +20,7 @@ func (e *env) onStage(stage plan.Stage, before, after func(), args ...string) er
 	sudo := a.sudo
 	a.sudo = func(args []string) error {
 		cmd, err := rootProtocol.Parse(args)
-		hit := err == nil && cmd.Op == "stage" && cmd.Operands[0] == strconv.Itoa(int(stage))
+		hit := err == nil && cmd.Op == "stage" && cmd.Operands[0] == strconv.Itoa(int(stage)) && cmd.Operands[1] != "probe"
 		if hit && before != nil {
 			before()
 		}
