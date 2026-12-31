@@ -1851,7 +1851,7 @@ func (a *app) add(st *state.State, steps []plan.Step, remove []string, r *system
 		}
 	case plan.Enable:
 		for _, s := range steps {
-			if runErr = r.Enable(kind == state.UserUnits, s.Names, s.Now); runErr != nil {
+			if runErr = a.enable(kind == state.UserUnits, s, r); runErr != nil {
 				break
 			}
 			enableSucceeded++
@@ -1954,6 +1954,36 @@ func (a *app) add(st *state.State, steps []plan.Step, remove []string, r *system
 		}
 	}
 	return errors.Join(runErr, save())
+}
+
+// enable enables the units of s. When systemctl can't enable one of them, it
+// enables none, so those that have no file or are masked are then left out with a
+// warning.
+func (a *app) enable(user bool, s plan.Step, r *system.Runner) error {
+	runErr := r.Enable(user, s.Names, s.Now)
+	if runErr == nil {
+		return nil
+	}
+	var rest []string
+	for _, n := range s.Names {
+		file, err := system.UnitFile(a.root, a.unitDirs(user), nil, n)
+		if err != nil {
+			return errors.Join(runErr, err)
+		}
+		// arcus doesn't look in every directory that systemctl does.
+		if file != "" || r.Enable(user, []string{n}, false) == nil {
+			rest = append(rest, n)
+			continue
+		}
+		fmt.Fprintf(a.stderr, "warning: %s, which %s lists, has no unit file or is masked; it isn't enabled\n", n, s.Module)
+	}
+	switch len(rest) {
+	case 0:
+		return nil
+	case len(s.Names):
+		return runErr
+	}
+	return r.Enable(user, rest, s.Now)
 }
 
 // asShown refuses a removal step if what reconciling ownership releases is no

@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -404,5 +405,85 @@ func TestDisableThatRestoringUndoes(t *testing.T) {
 		must(t, os.Chmod(unit, 0))
 		must(t, e.onStage(plan.SystemTeardown, func() { must(t, os.Chmod(unit, 0o644)) }, nil, "on", "-y", "c"))
 		contains(t, e.sys.Units(false), "g.service", "s.service", "p.service", "s.socket")
+	})
+}
+
+// A listed unit that has no file, or that somebody masked, doesn't stop a run
+// halfway: it is left out with a warning, and the other units are enabled.
+func TestUnitThatCannotBeEnabled(t *testing.T) {
+	const x, other = "multi-user.target.wants/x.service", "multi-user.target.wants/other.service"
+	for _, how := range []string{"no file", "masked"} {
+		for _, user := range []bool{false, true} {
+			_, _, lib, who := scope(user)
+			t.Run(how+", "+scopeName(user), func(t *testing.T) {
+				e := newEnv(t)
+				e.sys.RealSystemctl()
+				e.writeUnit(lib, "x.service", wanted)
+				e.writeUnit(lib, "other.service", wanted)
+				e.module("a", "", map[string]string{"home/.rc": "a"})
+				e.module("m", unitList(scopeName(user), "x.service"), nil)
+				e.module("b", "conflicts = [\"a\"]\n", map[string]string{"home/.rc": "b"})
+				must(t, e.run("on", "-y", "a"))
+				must(t, e.run("on", "-y", "m"))
+
+				file, etc := filepath.Join(e.root, lib, "x.service"), filepath.Join(e.root, "etc/systemd/system")
+				if user {
+					etc = filepath.Join(e.root, "home/u/.config/systemd/user")
+				}
+				must(t, os.Remove(filepath.Join(etc, x)))
+				left := []string{other}
+				if how == "masked" {
+					must(t, os.Symlink("/dev/null", filepath.Join(etc, "x.service")))
+					left = append(left, "x.service")
+				} else {
+					must(t, os.Remove(file))
+				}
+				e.module("m", unitList(scopeName(user), "x.service", "other.service"), nil)
+
+				warning := "warning: x.service, which m lists, has no unit file or is masked; it isn't enabled"
+				must(t, e.run("on", "-y", "b"))
+				e.planned(warning, true)
+				e.hasLinks(user, left...)
+				if got := e.hostModules(); !slices.Equal(got, []string{"m", "b"}) {
+					t.Errorf("modules = %q", got)
+				}
+
+				// The plan keeps the unit until it can be enabled.
+				must(t, e.run("apply", "-y"))
+				e.planned(who+"  enable "+scopeName(user)+" units for m: x.service", true)
+				e.planned(warning, true)
+				if how == "masked" {
+					must(t, os.Remove(filepath.Join(etc, "x.service")))
+				} else {
+					e.writeUnit(lib, "x.service", wanted)
+				}
+				must(t, e.run("apply", "-y"))
+				e.planned(warning, false)
+				e.hasLinks(user, other, x)
+				e.nothingToDo()
+			})
+		}
+	}
+
+	t.Run("fails for another reason", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("x.service", wanted, 0o644)
+		e.module("m", unitList("system", "x.service", "gone.service"), nil)
+		e.sys.FailEnable("x.service", "gone.service")
+		if err := e.run("on", "-y", "m"); err == nil {
+			t.Errorf("on m succeeded:\n%s", e.out.String())
+		}
+		e.planned("warning: gone.service, which m lists, has no unit file or is masked; it isn't enabled", true)
+	})
+
+	// arcus doesn't look for units in every directory that systemctl does.
+	t.Run("unit that only systemctl finds", func(t *testing.T) {
+		e := newEnv(t)
+		e.sys.FailEnable("gone.service")
+		e.module("m", unitList("system", "gone.service", "elsewhere.service"), nil)
+		must(t, e.run("on", "-y", "m"))
+		contains(t, e.sys.Units(false), "elsewhere.service")
+		e.planned("warning: elsewhere.service, which m lists, has no unit file or is masked; it isn't enabled", false)
+		e.planned("warning: gone.service, which m lists, has no unit file or is masked; it isn't enabled", true)
 	})
 }
