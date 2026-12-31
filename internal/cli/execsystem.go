@@ -307,13 +307,19 @@ func (a *app) execRootStage(args []string) error {
 	} else {
 		steps = plan.Filter(steps, stage)
 	}
-	if safe {
-		if reasons := plan.ReviewReasons(steps, in, a.paths.Home, a.root); len(reasons) > 0 {
-			return fmt.Errorf("needs review: %s", strings.Join(reasons, "; "))
-		}
-	}
 	if plan.StageHash(steps, shown) != hash {
 		return errors.New("the root steps changed since the plan was shown; this stage did not run, run the command again")
+	}
+	if safe {
+		// The review before the run had neither of these, so they came up meanwhile.
+		for _, s := range steps {
+			if len(s.Sensitive) > 0 {
+				return fmt.Errorf("needs review: touches sensitive path: %s", strings.Join(s.Sensitive, ", "))
+			}
+			if s.Op == plan.InstallLocal && len(s.Look) > 0 {
+				fmt.Fprintf(a.stderr, "warning: the own build %s, which the plan didn't show\n", strings.Join(s.Look, ", "))
+			}
+		}
 	}
 	if err := plan.CheckBatch(sit, steps, a.rebuild); err != nil || check {
 		return err
