@@ -32,8 +32,8 @@ It restores which modules are on, not old package versions or old module content
 
 ## Interrupted runs
 
-arcus writes a ledger to disk before every file change. Ctrl-C rolls back cleanly.
+arcus writes a ledger to disk before every file change. Ctrl-C rolls back cleanly, or lets a redeploy that is already replacing files finish.
 
-* **A crash or power loss** can cut a redeploy short in a way that leaves its bookkeeping behind. `plan` and `apply` then stop until you run `arcus doctor --fix`, then `arcus apply`.
+* **A crash or power loss** can cut a redeploy short. Each of its files is then still there, as the old or the new one. Only a file that arcus covers for the first time and can't hard-link may already be in `.arcus`. `plan` and `apply` stop until you run `arcus doctor --fix`, which finishes the redeploy, or undoes it if it had only prepared the new files. Then run `arcus apply`.
 * **An interrupted `arcus mv`** is finished by running the same command again. Until then `plan` and `apply` stop, and `arcus doctor` shows it.
 * **A lock in the history**, left by a killed arcus, makes the next commands warn. `arcus doctor --fix` removes it.

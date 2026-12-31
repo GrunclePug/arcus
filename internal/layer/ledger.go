@@ -58,6 +58,8 @@ type Ledger struct {
 	Status      string   `json:"status"`
 	Entries     []Entry  `json:"entries"`
 	CreatedDirs []string `json:"created_dirs,omitempty"`
+
+	Redeploy *redeployment `json:"redeploy,omitempty"` // only in RedeployLedger
 }
 
 func (l *Ledger) find(host string) int {

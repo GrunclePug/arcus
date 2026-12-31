@@ -71,10 +71,6 @@ type Stacker struct {
 	// Warn receives non-fatal diagnostics. Defaults to slog.
 	Warn func(format string, args ...any)
 
-	// holding is set between Hold and Release. A hold an interrupted
-	// restack left on disk is released by doctor, never by a turn-off.
-	holding bool
-
 	// CrashHook, when set, runs between the individual changes of an
 	// operation. Tests panic from it to simulate a crash at that point.
 	CrashHook func()
@@ -318,9 +314,6 @@ func (s *Stacker) ActivateVerified(ctx context.Context, module string, activeSta
 	if err != nil {
 		return err
 	}
-	if err := s.yieldHeldDirs(module); err != nil {
-		return err
-	}
 
 	// Phase 1: plan and pre-flight every path before touching anything.
 	plan, err := s.planActivation(module, below, activeStack, true, nil, nil, nil)
@@ -488,6 +481,48 @@ func (s *Stacker) Preview(module string, activeStack, currentStack []string, fre
 		return nil, err
 	}
 	return s.planActivation(module, below, currentStack, false, freed, off, restacked)
+}
+
+// PreviewFrom is Preview for each layer of target from the one at pos on. Those of
+// them that are in currentStack come off first, after the modules in off.
+func (s *Stacker) PreviewFrom(pos int, target, currentStack []string, freed, off map[string]bool) ([][]Entry, error) {
+	restacked := map[string]bool{}
+	for _, name := range target[pos:] {
+		if slices.Contains(currentStack, name) {
+			restacked[name] = true
+		}
+	}
+	var layers [][]Entry
+	files := map[string]string{} // the module of each
+	for i := pos; i < len(target); i++ {
+		free, off := maps.Clone(freed), maps.Clone(off)
+		for _, above := range target[i:] {
+			if restacked[above] {
+				off[above] = true
+				if err := s.Frees(above, nil, free); err != nil {
+					return nil, err
+				}
+			}
+		}
+		entries, err := s.Preview(target[i], target[:i], currentStack, free, off, restacked)
+		if err != nil {
+			return nil, err
+		}
+		layers = append(layers, entries)
+		for _, e := range entries {
+			files[e.Host] = target[i]
+		}
+	}
+	for i, entries := range layers {
+		for _, e := range entries {
+			for dir := filepath.Dir(e.Host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+				if by, ok := files[dir]; ok {
+					return nil, fmt.Errorf("cannot place %q of %q: %q has a file at %q", e.Host, target[pos+i], by, dir)
+				}
+			}
+		}
+	}
+	return layers, nil
 }
 
 // Frees adds to freed the paths that taking module's entries for hosts off
@@ -857,7 +892,7 @@ func (c splices) stay(e Entry) string {
 }
 
 // LedgerCollisions returns the sorted names of modules whose ledgers (excluding
-// HoldLedger) record any Host or Backup path at, below, or above host, once
+// RedeployLedger) record any Host or Backup path at, below, or above host, once
 // the layers of stack that are in off are gone.
 func (s *Stacker) LedgerCollisions(host string, stack []string, off map[string]bool) ([]string, error) {
 	names, err := s.ListLedgers()
@@ -866,7 +901,7 @@ func (s *Stacker) LedgerCollisions(host string, stack []string, off map[string]b
 	}
 	// Bottom to top, as backups go up. The ledgers outside the stack take none
 	// over, so they go first.
-	names = append(slices.DeleteFunc(names, func(n string) bool { return n == HoldLedger || slices.Contains(stack, n) }), stack...)
+	names = append(slices.DeleteFunc(names, func(n string) bool { return n == RedeployLedger || slices.Contains(stack, n) }), stack...)
 	hosts := s.hostAliases(host)
 	carried := splices{}
 	var hits []string
@@ -1081,7 +1116,7 @@ func (s *Stacker) backupInventory(module string, currentStack []string, preview 
 	}
 	ledgers := make(map[string]*Ledger, len(names))
 	for _, name := range names {
-		if name == HoldLedger || (name == module && (!off[name] || !inStack[name])) {
+		if name == RedeployLedger || (name == module && (!off[name] || !inStack[name])) {
 			continue
 		}
 		l, err := s.LoadLedger(name)
@@ -1808,8 +1843,8 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		}
 	}
 
-	if err := s.dropCreatedDirs(l, stack); err != nil {
-		return err
+	if err := s.removeCreatedDirs(l, stack); err != nil {
+		s.Warn("%v", err)
 	}
 	s.crashPoint()
 	return s.removeLedger(module)
@@ -1879,142 +1914,6 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 		}
 	}
 	return nil
-}
-
-// HoldLedger is the ledger that keeps the directories of the layers a
-// restack turns off until the layers are on again. Module names start with a
-// letter or digit, so no module can have it. Doctor releases a hold that an
-// interrupted restack left.
-const HoldLedger = "_restack"
-
-// Hold makes the deactivations that follow keep the directories their layers
-// created, for Release to sort out once the layers are on again. A restack
-// would otherwise replace every directory its layers created with a new one,
-// and programs watching the old one (a shell's plugin folder, an app's
-// preset folder) lose track of it or crash. A hold an interrupted restack
-// left must be released by doctor first.
-func (s *Stacker) Hold() error {
-	if err := s.CheckHold(); err != nil {
-		return err
-	}
-	if err := s.saveLedger(&Ledger{Module: HoldLedger, Status: StatusActive}); err != nil {
-		return err
-	}
-	s.holding = true
-	return nil
-}
-
-// HoldPath is the hold ledger's file, for a message that tells the user how
-// to give a hold up by hand.
-func (s *Stacker) HoldPath() string { return s.ledgerPath(HoldLedger) }
-
-// CheckHold reports a hold an interrupted restack left. Turning layers on or
-// off before doctor releases it would lose track of the held directories.
-func (s *Stacker) CheckHold() error {
-	l, err := s.LoadLedger(HoldLedger)
-	if err != nil {
-		return fmt.Errorf("%w; run 'arcus doctor --fix'", err)
-	}
-	if l != nil {
-		return fmt.Errorf("a restack of the %s files was interrupted; run 'arcus doctor --fix' first", s.Subdir)
-	}
-	return nil
-}
-
-// Release ends a hold. Each held directory that still holds files passes to
-// a ledger with files or directories in it, whether that layer is on or was
-// interrupted, and the empty ones are removed, as the deactivations would
-// have done. If a directory can be neither handed over nor removed, the hold
-// stays for the next 'arcus doctor --fix'.
-func (s *Stacker) Release() error {
-	s.holding = false
-	hold, err := s.LoadLedger(HoldLedger)
-	if err != nil || hold == nil {
-		return err
-	}
-	names, err := s.ListLedgers()
-	if err != nil {
-		return err
-	}
-	others, err := s.loadStack(slices.DeleteFunc(names, func(n string) bool { return n == HoldLedger }))
-	if err != nil {
-		return err
-	}
-	if err := s.removeCreatedDirs(hold, others); err != nil {
-		return err
-	}
-	s.crashPoint()
-	return s.removeLedger(HoldLedger)
-}
-
-// dropCreatedDirs gives up the directories a layer being turned off created:
-// to the hold during a restack, otherwise by removing them.
-func (s *Stacker) dropCreatedDirs(l *Ledger, stack []*Ledger) error {
-	if !s.holding {
-		if err := s.removeCreatedDirs(l, stack); err != nil {
-			s.Warn("%v", err)
-		}
-		return nil
-	}
-	hold, err := s.LoadLedger(HoldLedger)
-	if err != nil {
-		return err
-	}
-	if hold == nil {
-		return fmt.Errorf("the %s ledger is gone during a restack", HoldLedger)
-	}
-	for _, dir := range l.CreatedDirs {
-		if !slices.Contains(hold.CreatedDirs, dir) {
-			hold.CreatedDirs = append(hold.CreatedDirs, dir)
-		}
-	}
-	return s.saveLedger(hold)
-}
-
-// yieldHeldDirs removes the empty held directories where the module now
-// deploys a file, so a module that turned a directory into a file restacks
-// as it would without the hold. It runs before Activate's pre-flight, which
-// is safe only because it removes nothing but empty directories (rmdir) and
-// never below a symlinked parent.
-func (s *Stacker) yieldHeldDirs(module string) error {
-	if !s.holding {
-		return nil
-	}
-	hold, err := s.LoadLedger(HoldLedger)
-	if err != nil || hold == nil || len(hold.CreatedDirs) == 0 {
-		return err
-	}
-	tree := s.tree(module)
-	if tree == "" {
-		return nil
-	}
-	treeExists, err := statExists(tree)
-	if err != nil || !treeExists {
-		return err
-	}
-	var yielded []string
-	err = walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		host, err := s.hostPathFor(tree, src)
-		if err != nil {
-			return err
-		}
-		dirs := slices.DeleteFunc(slices.Clone(hold.CreatedDirs), func(dir string) bool { return !isWithin(dir, host) })
-		slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
-		for _, dir := range dirs {
-			if link, perr := s.parentLink(dir); link == "" && perr == nil && syscall.Rmdir(dir) == nil {
-				yielded = append(yielded, dir)
-			}
-		}
-		return nil
-	})
-	if err != nil || len(yielded) == 0 {
-		return err
-	}
-	hold.CreatedDirs = slices.DeleteFunc(hold.CreatedDirs, func(dir string) bool { return slices.Contains(yielded, dir) })
-	return s.saveLedger(hold)
 }
 
 // removeCreatedDirs deletes directories this layer created, deepest first,
@@ -2208,7 +2107,7 @@ func verifyExistingDirForRename(path string) error {
 // already at newName, or miss an orphan/interrupted ledger referencing backups
 // of oldName. It is for a rename that hasn't begun.
 func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []string) error {
-	if err := s.CheckHold(); err != nil {
+	if err := s.CheckRedeploy(); err != nil {
 		return err
 	}
 	oldL, err := s.LoadLedger(oldName)
@@ -2247,7 +2146,7 @@ func (s *Stacker) CheckRenameLedgers(oldName, newName string, activeStack []stri
 		return err
 	}
 	for _, name := range names {
-		if name == HoldLedger || name == oldName {
+		if name == RedeployLedger || name == oldName {
 			continue
 		}
 		other, err := s.LoadLedger(name)

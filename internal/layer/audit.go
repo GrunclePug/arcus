@@ -235,7 +235,7 @@ func (s *Stacker) DanglingBackups() (dangling, foreignAsides []string, err error
 		return nil, nil, err
 	}
 	for _, name := range ledgers {
-		if name == HoldLedger {
+		if name == RedeployLedger {
 			continue
 		}
 		tags[name] = true

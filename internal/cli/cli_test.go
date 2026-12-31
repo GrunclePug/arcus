@@ -3053,107 +3053,34 @@ func (e *env) loadedHalf(system bool) *half {
 	return a.userHalf()
 }
 
-// A restack interrupted in either half stops plan and apply until doctor
-// releases it; after that the layers converge and turn off cleanly.
-func TestInterruptedRestackNeedsDoctor(t *testing.T) {
-	for _, system := range []bool{false, true} {
-		for _, at := range []string{"after an off", "after the last on"} {
-			t.Run(fmt.Sprintf("system=%v/%s", system, at), func(t *testing.T) {
-				e := newEnv(t)
-				e.module("a", "", map[string]string{"home/.config/a/x": "a", "system/etc/a/x": "a"})
-				e.module("b", "", map[string]string{"home/.config/b/y": "b", "system/etc/b/y": "b"})
-				pristine := e.snapshot()
-				must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"a\", \"b\"]\n"), 0o644))
-				must(t, e.run("apply", "-y"))
-
-				h := e.loadedHalf(system)
-				st, err := h.loadState()
-				must(t, err)
-				must(t, h.layer.Hold())
-				must(t, h.layer.Deactivate(e.ctx, "b", st.Modules, false))
-				st.Modules = slices.DeleteFunc(st.Modules, func(m string) bool { return m == "b" })
-				if at == "after the last on" {
-					must(t, h.layer.Activate(e.ctx, "b", st.Modules))
-					st.Modules = append(st.Modules, "b")
-				}
-				must(t, st.Save(h.statePath()))
-
-				stuck := e.snapshot()
-				for _, args := range [][]string{{"plan"}, {"apply", "-y"}} {
-					if err := e.run(args...); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
-						t.Fatalf("%v = %v, want the doctor hint", args, err)
-					}
-				}
-				assertSame(t, stuck, e.snapshot())
-
-				_ = e.run("doctor", "-fix") // non-zero while the host file still needs apply
-				if _, err := os.Stat(h.layer.HoldPath()); !errors.Is(err, iofs.ErrNotExist) {
-					t.Fatalf("hold after doctor --fix: %v\n%s", err, e.out.String())
-				}
-				must(t, e.run("apply", "-y"))
-				must(t, e.run("off", "-y", "a"))
-				must(t, e.run("off", "-y", "b"))
-				assertSame(t, pristine, e.snapshot())
-			})
-		}
+// cutRedeploy leaves what a redeploy leaves that is cut short right away.
+func (e *env) cutRedeploy(system bool) {
+	dir := e.home + "/.local/state/arcus/ledger"
+	if system {
+		dir = e.root + "/var/lib/arcus/ledger"
 	}
+	must(e.t, os.MkdirAll(dir, 0o755))
+	must(e.t, os.WriteFile(filepath.Join(dir, layer.RedeployLedger+".json"), []byte(`{"version":1,"module":"_restack","status":"activating"}`), 0o644))
 }
 
-// A system hold that appears after apply checked for one, left by another
-// run with its own user state, stops the root stage before it plans.
-func TestRootStageRechecksTheHold(t *testing.T) {
+// A redeploy of system files that another run, with its own user state, left
+// unfinished after apply checked for one stops the root stage before it plans.
+func TestRootStageRechecksTheRedeploy(t *testing.T) {
 	e := newEnv(t)
 	e.module("a", "", map[string]string{"system/etc/a/x": "a"})
 	must(t, os.WriteFile(e.hostPath(), []byte("modules = [\"a\"]\n"), 0o644))
-	hold := e.loadedHalf(true).layer.HoldPath()
 
 	a := e.app("")
 	sudo := a.sudo
 	a.sudo = func(args []string) error {
-		must(t, os.MkdirAll(filepath.Dir(hold), 0o755))
-		must(t, os.WriteFile(hold, []byte(`{"version":1,"module":"_restack","status":"active"}`), 0o644))
+		e.cutRedeploy(true)
 		return sudo(args)
 	}
 	if err := a.run([]string{"apply", "-y"}); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
 		t.Fatalf("apply = %v, want the doctor hint from the root stage", err)
 	}
 	if got := e.read("etc/a/x"); got != "<missing>" {
-		t.Errorf("etc/a/x = %q, deployed despite the hold", got)
-	}
-}
-
-// doctor releases a hold before it finishes an interrupted turn-off, so a
-// directory the turn-off created around a held one isn't stranded, whatever
-// the module's name sorts like.
-func TestDoctorReleasesTheHoldFirst(t *testing.T) {
-	for _, x := range []string{"a", "0a"} {
-		t.Run(x, func(t *testing.T) {
-			e := newEnv(t)
-			e.module("base", "", map[string]string{"home/.config/app/base": "base"})
-			e.module(x, "", map[string]string{"home/.config/app/eq/x": "x"})
-			e.module("zb", "", map[string]string{"home/.config/app/eq/deep/y": "y"})
-			pristine := e.snapshot()
-			must(t, os.WriteFile(e.hostPath(), []byte(fmt.Sprintf("modules = [\"base\", %q, \"zb\"]\n", x)), 0o644))
-			must(t, e.run("apply", "-y"))
-
-			// A restack from x died while turning x off.
-			h := e.loadedHalf(false)
-			st, err := h.loadState()
-			must(t, err)
-			must(t, h.layer.Hold())
-			must(t, h.layer.Deactivate(e.ctx, "zb", st.Modules, false))
-			st.Modules = slices.DeleteFunc(st.Modules, func(m string) bool { return m == "zb" })
-			must(t, st.Save(h.statePath()))
-			ledger := filepath.Join(h.layer.StateDir, "ledger", x+".json")
-			data, err := os.ReadFile(ledger)
-			must(t, err)
-			must(t, os.WriteFile(ledger, bytes.Replace(data, []byte(`"status": "active"`), []byte(`"status": "deactivating"`), 1), 0o644))
-
-			_ = e.run("doctor", "-fix")
-			must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
-			must(t, e.run("apply", "-y"))
-			assertSame(t, pristine, e.snapshot())
-		})
+		t.Errorf("etc/a/x = %q, deployed despite that", got)
 	}
 }
 
@@ -4916,16 +4843,16 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 			t.Fatalf("mv onto stale user state err = %v", err)
 		}
 
-		// Active system hold ledger also refuses before sudo.
+		// A redeploy of system files that was cut short also refuses before sudo.
 		e2 := newEnv(t)
 		e2.module("old", "", map[string]string{"home/.oldrc": "x\n"})
-		must(t, layer.NewSystem(e2.root, filepath.Join(e2.root, "var/lib/arcus"), nil).Hold())
+		e2.cutRedeploy(true)
 		sudosBefore := e2.sudos
 		if err := e2.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
-			t.Fatalf("mv with system hold err = %v, want doctor --fix refusal", err)
+			t.Fatalf("mv with a cut redeploy err = %v, want doctor --fix refusal", err)
 		}
 		if e2.sudos != sudosBefore {
-			t.Errorf("mv called sudo despite system hold (%d -> %d)", sudosBefore, e2.sudos)
+			t.Errorf("mv called sudo despite a cut redeploy (%d -> %d)", sudosBefore, e2.sudos)
 		}
 	})
 
@@ -5036,17 +4963,17 @@ func TestMvRefusesLedgerAnomaliesAndKeepsRetry(t *testing.T) {
 			t.Fatalf("renameHalf onto stale system state err = %v", err)
 		}
 
-		// User-half hold ledger is caught even when old has no user records (!inUser).
+		// One of the user half is caught even when old has no user records (!inUser).
 		e6 := newEnv(t)
 		e6.module("old", "", map[string]string{"system/etc/old.conf": "old\n"})
 		must(t, e6.run("on", "-y", "old"))
-		must(t, layer.NewHome(e6.home, filepath.Join(e6.home, ".local/state/arcus"), nil).Hold())
+		e6.cutRedeploy(false)
 		sudosBefore = e6.sudos
 		if err := e6.run("mv", "old", "new"); err == nil || !strings.Contains(err.Error(), "doctor --fix") {
-			t.Fatalf("mv with user hold and !inUser err = %v, want doctor --fix refusal", err)
+			t.Fatalf("mv with a cut user redeploy and !inUser err = %v, want doctor --fix refusal", err)
 		}
 		if e6.sudos != sudosBefore {
-			t.Errorf("mv called sudo despite user hold (%d -> %d)", sudosBefore, e6.sudos)
+			t.Errorf("mv called sudo despite a cut redeploy (%d -> %d)", sudosBefore, e6.sudos)
 		}
 	})
 }

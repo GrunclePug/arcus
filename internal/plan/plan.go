@@ -66,7 +66,7 @@ func (s Stage) Root() bool {
 const (
 	LayerOff = "layer-off"
 	LayerOn  = "layer-on"
-	Restack  = "restack" // the layer of Module and every layer above it go off, then Names come on in order
+	Restack  = "restack" // the layer of Module and every layer above it are redeployed, in the order of Names
 	Remove   = "remove"  // packages
 	Install  = "install"
 	Disable  = "disable" // units
@@ -2674,22 +2674,12 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	}
 	var restackDigests map[string]string
 	placed := map[string]string{}
-	for j := from; j < len(target); j++ {
-		name := target[j]
-		free := maps.Clone(freed)
-		off := maps.Clone(offBase)
-		for _, above := range target[j:] {
-			if restacked[above] {
-				off[above] = true
-				if err := h.Layer.Frees(above, nil, free); err != nil {
-					return p, err
-				}
-			}
-		}
-		entries, err := h.Layer.Preview(name, target[:j], h.State.Modules, free, off, restacked)
-		if err != nil {
-			return p, err
-		}
+	layers, err := h.Layer.PreviewFrom(from, target, h.State.Modules, freed, offBase)
+	if err != nil {
+		return p, err
+	}
+	for j, entries := range layers {
+		name := target[from+j]
 		var digest string
 		if setup == SystemSetup {
 			digest = layer.EntriesDigest(entries)

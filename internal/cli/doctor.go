@@ -92,7 +92,7 @@ func (r *report) err() error {
 
 // cmdDoctor audits both halves, the host file, the machine and the state
 // history. With --fix it applies only repairs that are provably safe:
-// releasing what an interrupted restack held, rolling back interrupted
+// finishing an interrupted redeploy, rolling back interrupted
 // activations, finishing interrupted teardowns, forgetting resources
 // removed outside arcus and removing the history's stale locks. It never
 // deletes a file arcus did not create, except a home-half bytecode cache
@@ -586,27 +586,26 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		r.problem("%v", err)
 		return
 	}
+	if err := h.layer.CheckRedeploy(); err != nil {
+		r.fixable("a redeploy of the %s files was interrupted", h.name)
+		if !fix || !r.repairing() {
+			return // until then the ledgers don't match the files
+		}
+		if err := h.layer.FinishRedeploy(func(stack []string) error {
+			st.Modules = stack
+			return st.Save(h.statePath())
+		}); err != nil {
+			r.failed(err)
+			return
+		}
+		r.repaired("finished it, or undid it if it hadn't replaced a file yet")
+	}
 	ledgers, err := h.layer.ListLedgers()
 	if err != nil {
 		r.problem("%v", err)
 		return
 	}
-	// The hold goes first: a turn-off finished before it would find a held
-	// subdirectory keeping its own directory non-empty and lose track of it.
-	if slices.Contains(ledgers, layer.HoldLedger) {
-		r.fixable("a restack of the %s layers was interrupted and kept the directories they created", h.name)
-		if fix && r.repairing() {
-			if err := h.layer.Release(); err != nil {
-				r.failed(fmt.Errorf("%w (removing %s by hand gives the held directories up)", err, h.layer.HoldPath()))
-				return
-			}
-			r.repaired("gave them to the layers using them and removed the empty ones")
-		}
-	}
 	for _, name := range ledgers {
-		if name == layer.HoldLedger {
-			continue
-		}
 		l, err := h.layer.LoadLedger(name)
 		if err != nil {
 			r.problem("%v", err)

@@ -72,7 +72,7 @@ path   = "Applications/Editor.AppImage"
 * **Covered files**: when a module replaces an existing file or stacks over another module, the covered file is kept in `.arcus/<file>/` beside it. That directory is removed once it is empty after a turn-off.
 * **Never deployed**: Python bytecode caches (`__pycache__/`) in `home/` and `system/`. The next `apply` removes those an earlier version deployed, and in `home/` also ones Python has rewritten since.
 
-When a module that's on changes, `apply` redeploys it and the modules above it, and keeps the directories their files live in, so programs watching them keep working.
+When a module that's on changes, `apply` redeploys it and the modules above it. It replaces only the files that differ, each in one step, so a file is never missing in between, and keeps their directories, so programs watching those keep working.
 
 ## Packages on Arch
 

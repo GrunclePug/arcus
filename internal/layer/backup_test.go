@@ -509,8 +509,8 @@ func TestDanglingBackupsDualLayoutAndForeignAsides(t *testing.T) {
 		sb.moduleFile("p", "f", "from p")
 		must(t, sb.activate("p")) // references .arcus/f/orig
 
-		// Create a HoldLedger (_restack) to verify HoldLedger is not treated as a backup tag.
-		must(t, sb.s.Hold())
+		// The record of a redeploy is no module, so its name is no backup tag.
+		must(t, sb.s.saveLedger(&Ledger{Module: RedeployLedger, Status: StatusActive}))
 
 		// Plant grouped dangling backups, grouped foreign asides (including a dir),
 		// legacy dangling backups, legacy direct + buried foreign asides, and
@@ -531,10 +531,10 @@ func TestDanglingBackupsDualLayoutAndForeignAsides(t *testing.T) {
 			sb.hostFile("f.p.arcus-foreign", "legacy buried aside"),
 			sb.hostFile("f.p.1.arcus-foreign.2", "legacy buried aside 2"),
 		}
-		// Ignored: user files, temp links, HoldLedger name, unrelated sidecars.
+		// Ignored: user files, temp links, RedeployLedger name, unrelated sidecars.
 		sb.hostFile(".arcus/f/notes.txt", "user note")
 		sb.hostFile(".arcus/f/p.arcus-tmp", "temp")
-		sb.hostFile(".arcus/f/"+HoldLedger, "not a module tag")
+		sb.hostFile(".arcus/f/"+RedeployLedger, "not a module tag")
 		sb.hostFile("f.foreign", "not a legacy aside")
 		sb.hostFile("f.unrelated", "unrelated")
 

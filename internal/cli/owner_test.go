@@ -301,7 +301,7 @@ func TestRefusedRootCallRecordsNoOwner(t *testing.T) {
 	}{
 		{"stage", nil, func(e *env) []string { return e.stageArgs(bad, "sys") }},
 		{"stage, unresolved", nil, func(e *env) []string { return e.stageArgs(bad, "nope") }},
-		{"stage, interrupted", func(e *env) { must(e.t, e.loadedHalf(true).layer.Hold()) }, func(e *env) []string { return e.stageArgs(bad, "sys") }},
+		{"stage, interrupted", func(e *env) { e.cutRedeploy(true) }, func(e *env) []string { return e.stageArgs(bad, "sys") }},
 		{"clean", nil, func(e *env) []string { return e.rootDirs("clean", bad, "sys") }},
 		{"machine", nil, func(e *env) []string { return e.rootDirs("machine", bad) }},
 		{"mv", nil, func(e *env) []string { return e.rootDirs("mv", "nope", "new", "/nope", "/new") }},
@@ -339,7 +339,7 @@ func TestDoctorStopsWithoutAnOwner(t *testing.T) {
 	e.wlBase()
 	must(t, e.run("on", "-y", "wl-base"))
 	e.forgetOwner()
-	must(t, e.loadedHalf(true).layer.Hold())
+	e.cutRedeploy(true)
 	dir := filepath.Join(e.root, "var/lib/arcus")
 	must(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
