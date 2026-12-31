@@ -293,6 +293,11 @@ func TestEnterGoesByThePlan(t *testing.T) {
 			if !strings.Contains(e.out.String(), tt.ask) || e.questions() != 1 {
 				t.Errorf("asked otherwise than %q:\n%s", tt.ask, e.out.String())
 			}
+			odd, login := strings.Contains(tt.ask, "arcus didn't put there"), strings.Contains(tt.ask, "log in")
+			login = login && !strings.Contains(e.out.String(), " home links ") // the step names those
+			if (odd || login) != strings.Contains(e.out.String(), "Files that need a look:\n        /") {
+				t.Errorf("the plan has to name files if the question is about some, and only then:\n%s", e.out.String())
+			}
 			if yes := tt.ask == routine; yes && err != nil || !yes && (err == nil || !strings.Contains(err.Error(), "cancelled")) {
 				t.Fatalf("Enter: %v\n%s", err, e.out.String())
 			}
@@ -306,6 +311,64 @@ func TestEnterGoesByThePlan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The plan ends with the files that make it ask, and why. That is only for whoever
+// reads it: the JSON and its hash stay the same.
+func TestPlanNamesFilesThatNeedALook(t *testing.T) {
+	for tree, dir := range map[string]string{"home": "home/u", "system/etc": "etc"} {
+		t.Run(tree, func(t *testing.T) {
+			e := newEnv(t)
+			at, changed := filepath.Join(e.root, dir), "changed since arcus put it there"
+			if tree == "home" {
+				changed = "no longer the link that arcus put there"
+			}
+			must(t, os.WriteFile(at+"/back", []byte("mine"), 0o644))
+			must(t, os.WriteFile(at+"/taken", []byte("mine"), 0o644))
+			e.module("a", "", map[string]string{tree + "/back": "1", tree + "/gone": "1", tree + "/covered": "1", tree + "/same": "1"})
+			e.module("b", "", map[string]string{tree + "/covered": "2"})
+			must(t, e.run("on", "-y", "a"))
+			must(t, os.Remove(at+"/covered"))
+			must(t, e.run("on", "-y", "b"))
+			must(t, os.Rename(at+"/.arcus/back/orig", at+"/back"))
+			must(t, os.Remove(at+"/gone"))
+			e.module("a", "", map[string]string{tree + "/new": "1", tree + "/taken": "1"})
+
+			must(t, e.run("plan"))
+			want := "Files that need a look:"
+			for _, f := range []string{
+				"covered (deleted before another module's file came there)",
+				"back (" + changed + ")",
+				"gone (deleted since arcus put it there)",
+				"taken (something is in the way)",
+			} {
+				want += "\n        " + at + "/" + f
+			}
+			if out := e.out.String(); !strings.HasSuffix(out, want+"\n") {
+				t.Errorf("got\n%s\nwant at the end\n%s", out, want)
+			}
+			must(t, e.run("apply", "-n", "--json"))
+			if strings.Contains(e.out.String(), "arcus put") {
+				t.Errorf("in the JSON:\n%s", e.out.String())
+			}
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can read everything")
+		}
+		e := newEnv(t)
+		dir := filepath.Join(e.root, "etc/sudoers.d")
+		e.module("a", "", map[string]string{"system/etc/sudoers.d/a": "1"})
+		must(t, e.run("on", "-y", "a"))
+		e.module("a", "", map[string]string{"system/etc/sudoers.d/new": "1"})
+		must(t, os.Chmod(dir, 0))
+		t.Cleanup(func() { os.Chmod(dir, 0o755) })
+		must(t, e.run("plan"))
+		if out := e.out.String(); !strings.HasSuffix(out, "look:\n        "+dir+"/a (you can't read it)\n        "+dir+"/new (you can't read it)\n        "+dir+"/a (decides who can log in or use sudo)\n        "+dir+"/new (decides who can log in or use sudo)\n") {
+			t.Errorf("got\n%s", out)
+		}
+	})
 }
 
 // --yes-to-routine is a yes to what Enter would be a yes to, and asks about the

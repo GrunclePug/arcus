@@ -1331,6 +1331,7 @@ func (a *app) printPlan(steps []plan.Step) {
 		fmt.Fprintln(a.stdout, "Nothing to do.")
 		return
 	}
+	var odd []string
 	for _, s := range steps {
 		who := "user"
 		if s.Stage.Root() {
@@ -1358,6 +1359,16 @@ func (a *app) printPlan(steps []plan.Step) {
 			if diffHalf != nil && strings.HasPrefix(c, "~ ") {
 				a.printDiff(diffHalf, c[2:])
 			}
+		}
+		odd = append(odd, s.Odd...)
+		for _, f := range s.Sensitive {
+			odd = append(odd, f+" (decides who can log in or use sudo)")
+		}
+	}
+	if len(odd) > 0 {
+		fmt.Fprintln(a.stdout, "Files that need a look:")
+		for _, f := range odd {
+			fmt.Fprintf(a.stdout, "        %s\n", sanitizeTerminal(f))
 		}
 	}
 }
