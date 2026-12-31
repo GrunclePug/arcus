@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/grunclepug/arcus/internal/appimage"
 	"github.com/grunclepug/arcus/internal/layer"
@@ -131,6 +132,8 @@ type Step struct {
 	// Look says what needs a look before a yes and doesn't show from the
 	// operation (see Surprises). It isn't part of the hash either.
 	Look []string `json:"-"`
+	// Odd are the files that made the layer steps of this half need one, and why.
+	Odd []string `json:"-"`
 	// Sensitive are the paths that decide who can log in or use sudo among those
 	// that the layer steps of this half change or a new module has. It isn't part
 	// of the hash either.
@@ -2724,44 +2727,59 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	if from < len(kept) {
 		p.on = []Step{{Stage: setup, Op: Restack, Module: kept[from], Names: target[from:], Changes: changes, Digests: restackDigests}}
 	}
-	look, sensitive, err := layersLook(h, target[:from], placed, changed, setup == SystemSetup)
+	look, odd, sensitive, err := layersLook(h, target[:from], placed, changed, setup == SystemSetup)
 	if err != nil {
 		return p, err
 	}
 	// It is about all of these steps, so the first one says it.
 	if len(p.off) > 0 {
-		p.off[0].Look, p.off[0].Sensitive = look, sensitive
+		p.off[0].Look, p.off[0].Odd, p.off[0].Sensitive = look, odd, sensitive
 	} else if len(p.on) > 0 {
-		p.on[0].Look, p.on[0].Sensitive = look, sensitive
+		p.on[0].Look, p.on[0].Odd, p.on[0].Sensitive = look, odd, sensitive
 	}
 	return p, nil
 }
 
-// layersLook says whether the layer steps of one half need a look, and which of
-// the paths that they change are sensitive. They need one unless each of these
-// paths is new, with nothing there, or still holds exactly what arcus put there,
-// and so does the backup of each file that another layer covers.
+// layersLook says whether the layer steps of one half need a look, for which files,
+// and which of the paths that they change are sensitive. They need one unless each
+// of these paths is new, with nothing there, or still holds exactly what arcus put
+// there, and so does the backup of each file that another layer covers.
 // stay are the layers that stay in place, placed names the layer that each path
 // gets its file from otherwise, and changed are the paths that a module's change
 // is about or that a new module has.
-func layersLook(h Half, stay []string, placed map[string]string, changed []string, system bool) (look, sensitive []string, err error) {
+func layersLook(h Half, stay []string, placed map[string]string, changed []string, system bool) (look, odd, sensitive []string, err error) {
 	type deployed struct {
 		by string
 		e  layer.Entry
 	}
 	before := map[string]deployed{}
-	asLeft := true
+	check := func(e layer.Entry, at string) {
+		if h.Layer.Deployed(e, at) {
+			return
+		}
+		why := "changed since arcus put it there"
+		if at == "" { // it was gone already when another layer covered it
+			at, why = e.Host, "deleted before another module's file came there"
+		} else if info, err := os.Lstat(at); errors.Is(err, iofs.ErrNotExist) {
+			why = "deleted since arcus put it there"
+		} else if errors.Is(err, iofs.ErrPermission) || err == nil && info.Mode().IsRegular() && e.Kind == layer.KindCopy && syscall.Access(at, 4) != nil { // 4 is R_OK
+			why = "you can't read it"
+		} else if e.Kind == layer.KindLink {
+			why = "no longer the link that arcus put there"
+		}
+		odd = append(odd, fmt.Sprintf("%s (%s)", at, why))
+	}
 	for _, name := range h.State.Modules {
 		l, err := h.Layer.LoadLedger(name)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if l == nil {
 			continue
 		}
 		for _, e := range l.Entries {
-			if was, ok := before[e.Host]; ok && !slices.Contains(stay, was.by) && !h.Layer.Deployed(was.e, e.Backup) {
-				asLeft = false
+			if was, ok := before[e.Host]; ok && !slices.Contains(stay, was.by) {
+				check(was.e, e.Backup)
 			}
 			before[e.Host] = deployed{name, e}
 		}
@@ -2778,20 +2796,23 @@ func layersLook(h Half, stay []string, placed map[string]string, changed []strin
 	}
 	slices.Sort(changed)
 	changed = slices.Compact(changed)
-	if !asLeft || slices.ContainsFunc(changed, func(host string) bool {
+	for _, host := range changed {
 		if was, ok := before[host]; ok {
-			return !h.Layer.Deployed(was.e, host)
+			check(was.e, host)
+		} else if _, err := os.Lstat(host); errors.Is(err, iofs.ErrPermission) {
+			odd = append(odd, host+" (you can't read it)")
+		} else if !errors.Is(err, iofs.ErrNotExist) {
+			odd = append(odd, host+" (something is in the way)")
 		}
-		_, err := os.Lstat(host)
-		return !errors.Is(err, iofs.ErrNotExist)
-	}) {
+	}
+	if len(odd) > 0 {
 		look = []string{"touches files that arcus didn't put there, that changed since or that you can't read"}
 	}
 	root, home := "", h.Layer.Target
 	if system {
 		root, home = home, ""
 	}
-	return look, slices.DeleteFunc(changed, func(host string) bool { return !decidesLogin(host, root, home) }), nil
+	return look, odd, slices.DeleteFunc(changed, func(host string) bool { return !decidesLogin(host, root, home) }), nil
 }
 
 // Listed returns the packages that a desired module lists for this host,

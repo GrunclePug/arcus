@@ -33,6 +33,8 @@ On a terminal, Enter is a yes if the plan only installs, builds or updates somet
 * touches files that decide who can log in or use sudo: `~/.ssh/authorized_keys` and `authorized_keys2`, and in `/etc` the configuration of sudo, PAM and the SSH server, `security/access.conf` and `security/access.d/`, `security/time.conf`, `nsswitch.conf`, `shells`, `passwd`, `shadow`, `group` and `gshadow`. A link in place of a directory of these counts too, but arcus doesn't look where a link leads.
 * can't tell which packages come along
 
+The plan ends with a list of the files that it asks about, each with the reason.
+
 The files that decide about logins are the ones where a mistake can lock you out. Asking about them is no defence against a commit that means harm: [a module can do anything root can](#root-access).
 
 `arcus apply --safe-dot-rev` asks nobody, so it changes nothing if Enter wouldn't be a yes, except that it goes on when it can't tell which packages come along. It is stricter besides, for example about a plan that takes a file, a link or a directory away or installs from the AUR. It judges the plan, before the run. A file that turns up during it where a module has one, such as a config file that one of the packages brings, is kept as a backup and replaced, as in any other run. The run still stops if a deployed file that it would replace was edited meanwhile, or if one in `/etc` that decides about logins was changed or deleted. If a package came along that arcus couldn't foresee, and it has the name of an own build, the own build replaces it with a warning.
