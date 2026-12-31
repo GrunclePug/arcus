@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -502,19 +501,6 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		t.Skip("root bypasses file mode bits")
 	}
 	const m, sockets = "[units]\nsystem = [\"foo.service\"]\n", "[Install]\nWantedBy=sockets.target\n"
-	// runner returns what runs arcus with a path that only its root half reads.
-	runner := func(e *env, path string) func(args ...string) error {
-		return func(args ...string) error {
-			e.out.Reset()
-			a := e.app("")
-			sudo := a.sudo
-			a.sudo = func(args []string) error {
-				must(e.t, os.Chmod(path, 0o700))
-				return errors.Join(sudo(args), os.Chmod(path, 0))
-			}
-			return a.run(args)
-		}
-	}
 	// onlyEnables checks for the one step that such a file leaves in every plan.
 	onlyEnables := func(e *env, unit string) {
 		e.t.Helper()
@@ -528,12 +514,12 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		t.Run("socket enabled "+strconv.FormatBool(enabled), func(t *testing.T) {
 			e := newEnv(t)
 			e.systemUnit("foo.socket", sockets, 0o644)
-			run := runner(e, e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0))
+			run := e.closed(e.systemUnit("foo.service", "[Install]\nAlso=foo.socket\n", 0))
 			if enabled {
 				e.sys.SetUnits(false, "foo.socket")
 			}
 			e.module("m", m, nil)
-			e.module("other", "[units]\nsystem = [\"foo.socket\"]\nnow = true\n", nil)
+			e.module("other", "[units]\nsystem = [\"foo.socket\"]\nnow = true\n", map[string]string{"home/.rc": "rc"})
 
 			must(t, run("on", "-y", "m"))
 			contains(t, e.state(true).Owned[state.SystemUnits]["m"], "foo.service")
@@ -574,7 +560,7 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		e := newEnv(t)
 		e.systemUnit("foo.service", "[Install]\nAlso=foo.socket foo.timer\n", 0o644)
 		e.systemUnit("foo.socket", sockets, 0o644)
-		run := runner(e, e.systemUnit("foo.timer", "[Install]\nWantedBy=timers.target\n", 0))
+		run := e.closed(e.systemUnit("foo.timer", "[Install]\nWantedBy=timers.target\n", 0))
 		e.sys.SetUnits(false, "foo.socket")
 		e.module("m", m, nil)
 		must(t, run("on", "-y", "m"))
@@ -584,9 +570,24 @@ func TestRootOnlyUnitFile(t *testing.T) {
 		lacks(t, e.sys.Units(false), "foo.socket", "foo.timer")
 	})
 
+	t.Run("with an instance that no module lists", func(t *testing.T) {
+		e := newEnv(t)
+		e.systemUnit("oth@.service", wanted+"DefaultInstance=one\n", 0o644)
+		run := e.closed(e.systemUnit("foo.service", wanted+"Also=oth@.service\n", 0))
+		e.module("m", m, map[string]string{"home/.rc": "rc"})
+		must(t, run("on", "-y", "m"))
+		e.sys.SetUnits(false, "foo.service", "oth@two.service")
+		if err := run("off", "-y", "m"); err == nil || !strings.Contains(err.Error(), "would also disable unmanaged oth@two.service") {
+			t.Errorf("off = %v, want a refusal", err)
+		}
+		if got := e.read("home/u/.rc"); got != "rc" {
+			t.Errorf(".rc = %q, want it still deployed", got)
+		}
+	})
+
 	t.Run("an ordinary unit", func(t *testing.T) {
 		e := newEnv(t)
-		run := runner(e, e.systemUnit("foo.service", "[Install]\nWantedBy=multi-user.target\n", 0))
+		run := e.closed(e.systemUnit("foo.service", "[Install]\nWantedBy=multi-user.target\n", 0))
 		e.module("m", m, nil)
 		must(t, run("on", "-y", "m"))
 		e.nothingToDo()

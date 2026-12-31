@@ -2070,16 +2070,18 @@ func TestRestackPreFlightKeptModules(t *testing.T) {
 // Root may find less to disable or remove than the plan showed, never more.
 func TestStageHash(t *testing.T) {
 	disable := func(names, kept []string) Step {
-		return Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: names, Kept: kept, Changes: kept, Now: true}
+		return Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: names, Kept: kept, Changes: kept}
 	}
 	conflict := func(names ...string) Step {
 		return Step{Stage: Packages, Op: RemoveConflicting, Names: names, Changes: names}
 	}
+	stop := Step{Stage: SystemTeardown, Op: Disable, Module: "a", Names: []string{"a"}, Now: true}
 	restore := Step{Stage: SystemTeardown, Op: ReEnable, Names: []string{"c.service"}}
 	unwant := func(names ...string) Step {
 		return Step{Stage: Packages, Op: Unwant, Of: state.SystemUnits, Names: names}
 	}
 	install := Step{Stage: Packages, Op: Install, Names: []string{"foo"}}
+	handOver := Step{Stage: SystemTeardown, Op: HandOver, Of: state.SystemUnits, Changes: []string{"a"}}
 	for _, tc := range []struct {
 		name       string
 		user, root []Step
@@ -2089,6 +2091,10 @@ func TestStageHash(t *testing.T) {
 		{"unit kept by root", []Step{disable([]string{"a", "b"}, nil)}, []Step{disable([]string{"b"}, []string{"a"})}, []string{"a", "b"}, true},
 		{"unit kept by the plan", []Step{disable([]string{"a"}, []string{"b"})}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
 		{"unit that wasn't shown", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a", "b"}, nil)}, []string{"a"}, false},
+		{"units all gone", []Step{disable([]string{"a"}, nil)}, []Step{handOver}, []string{"a"}, true},
+		{"units to stop all gone", []Step{stop}, []Step{handOver}, []string{"now/a"}, true},
+		{"unit to stop, not shown", []Step{disable([]string{"a"}, nil)}, []Step{stop}, []string{"a"}, false},
+		{"unit only root sees enabled", []Step{handOver}, []Step{disable([]string{"a"}, nil)}, nil, false},
 		{"unit enabled again", []Step{disable([]string{"a"}, nil)}, []Step{disable([]string{"a"}, nil), restore}, []string{"a"}, true},
 		{"conflict gone", []Step{conflict("lib", "old"), install}, []Step{conflict("old"), install}, []string{"lib", "old"}, true},
 		{"conflicts all gone", []Step{conflict("lib"), install}, []Step{install}, []string{"lib"}, true},
